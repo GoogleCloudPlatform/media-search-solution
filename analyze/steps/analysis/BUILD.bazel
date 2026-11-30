@@ -31,6 +31,7 @@ go_library(
         "//analyze/common",
         "//pkg/cloud",
         "//pkg/model",
+        "@com_google_cloud_go_bigquery//:bigquery",
         "@org_golang_google_api//iterator",
         "@org_golang_google_genai//:genai",
     ],

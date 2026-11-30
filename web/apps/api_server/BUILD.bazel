@@ -36,6 +36,7 @@ go_library(
         "//pkg/workflow",
         "@com_github_gin_contrib_cors//:cors",
         "@com_github_gin_gonic_gin//:gin",
+        "@com_github_google_uuid//:uuid",
         "@io_opentelemetry_go_contrib_instrumentation_github_com_gin_gonic_gin_otelgin//:otelgin",
     ],
 )

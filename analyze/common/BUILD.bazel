@@ -14,7 +14,7 @@
 #
 # Author: kingman (Charlie Wang)
 
-load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "common",
@@ -36,4 +36,10 @@ go_library(
         "@io_opentelemetry_go_otel_metric//:metric",
         "@org_golang_google_genai//:genai",
     ],
+)
+
+go_test(
+    name = "common_test",
+    srcs = ["command_step_config_test.go"],
+    embed = [":common"],
 )
