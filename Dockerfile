@@ -16,7 +16,7 @@
 
 # Stage 1: The Builder
 # This stage uses a Go image, installs Bazel, and builds our application.
-FROM golang:1.21-bookworm AS builder
+FROM golang:1.26-bookworm AS builder
 
 # Install Bazel via Bazelisk (pinned + checksum-verified). Bazelisk downloads the
 # exact Bazel release named in .bazelversion. The previous apt-based install broke
