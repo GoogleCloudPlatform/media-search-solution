@@ -44,3 +44,14 @@ Here you should see the media file ID, and the segment sequence number.
 0192aa4e-e375-7f26-aaec-ebe4fb4d803b - 19
 0192aa4e-e375-7f26-aaec-ebe4fb4d803b - 28
 ```
+
+## Unit & security guard tests (no cloud resources required)
+
+```shell
+go test ./analyze/common/ ./test/security/
+```
+
+`test/security` statically scans the Go sources and fails if `exec.Command`
+receives `strings.Split`/`strings.Fields` output, or if a SQL string literal
+interpolates a value with a `fmt` verb (bind values with
+`bigquery.QueryParameter` instead).

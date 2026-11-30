@@ -45,7 +45,13 @@ func (s *SearchService) FindSegments(ctx context.Context, query string, maxResul
 	contents := []*genai.Content{
 		genai.NewContentFromText(query, genai.RoleUser),
 	}
-	searchEmbeddings, _ := s.EmbeddingModel.EmbedContent(ctx, s.ModelName, contents, nil)
+	searchEmbeddings, err := s.EmbeddingModel.EmbedContent(ctx, s.ModelName, contents, nil)
+	if err != nil {
+		return out, fmt.Errorf("failed to embed search query: %w", err)
+	}
+	if searchEmbeddings == nil || len(searchEmbeddings.Embeddings) == 0 {
+		return out, fmt.Errorf("embedding model %s returned no embeddings for search query", s.ModelName)
+	}
 
 	fqEmbeddingTable := strings.Replace(s.BigqueryClient.Dataset(s.DatasetName).Table(s.EmbeddingTable).FullyQualifiedName(), ":", ".", -1)
 

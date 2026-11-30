@@ -48,8 +48,14 @@ func NewContentLengthCommandConfig(basicRunConfig *common.BasicRunConfig, stepKe
 }
 
 func (config *ContentLengthCommandConfig) contentLengthStepLogic(inputFileFullPath string) (string, error) {
-	args := fmt.Sprintf(config.ArgsStringTemplate, inputFileFullPath)
-	cmd := exec.Command(config.CommandPath, strings.Split(args, common.CommandSeparator)...)
+	if err := common.ValidateMediaPath(inputFileFullPath); err != nil {
+		log.Fatalf("invalid input file: %v", err)
+	}
+	args, err := common.BuildCommandArgs(config.ArgsStringTemplate, inputFileFullPath)
+	if err != nil {
+		log.Fatalf("error building ffprobe arguments: %v", err)
+	}
+	cmd := exec.Command(config.CommandPath, args...)
 	cmd.Stderr = os.Stderr
 	output, err := cmd.Output()
 	if err != nil {

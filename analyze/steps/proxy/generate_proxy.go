@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	common "github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
@@ -54,14 +55,28 @@ func NewProxyCommandConfig(basicRunConfig *common.BasicRunConfig, stepKey, comma
 }
 
 func (config *ProxyCommandConfig) proxyStepLogic(inputFileFullPath string) (string, error) {
+	if err := common.ValidateMediaPath(inputFileFullPath); err != nil {
+		log.Fatalf("invalid input file: %v", err)
+	}
 	file, err := os.Open(inputFileFullPath)
 	if err != nil {
 		log.Fatalf("error opening input file %s: %v", inputFileFullPath, err)
 	}
-	tempFile, _ := os.CreateTemp("", TempFilePrefix)
+	defer file.Close()
+	tempFile, err := os.CreateTemp("", TempFilePrefix)
+	if err != nil {
+		log.Fatalf("error creating temp file: %v", err)
+	}
+	tempFile.Close()
 
-	args := fmt.Sprintf(config.ArgsStringTemplate, file.Name(), config.TargetWidth, tempFile.Name())
-	cmd := exec.Command(config.CommandPath, strings.Split(args, common.CommandSeparator)...)
+	if _, err := strconv.Atoi(config.TargetWidth); err != nil {
+		log.Fatalf("OUTPUT_WIDTH must be an integer, got %q", config.TargetWidth)
+	}
+	args, err := common.BuildCommandArgs(config.ArgsStringTemplate, file.Name(), config.TargetWidth, tempFile.Name())
+	if err != nil {
+		log.Fatalf("error building ffmpeg arguments: %v", err)
+	}
+	cmd := exec.Command(config.CommandPath, args...)
 	cmd.Stderr = os.Stderr
 
 	if err := cmd.Run(); err != nil {
