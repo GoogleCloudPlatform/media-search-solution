@@ -38,8 +38,10 @@ func (s *MediaService) GetFQN() string {
 
 // Get returns a media object by id, or an error if it doesn't exist
 func (s *MediaService) Get(ctx context.Context, id string) (media *model.Media, err error) {
-	queryText := fmt.Sprintf(QryFindMediaById, s.GetFQN(), id)
-	q := s.BigqueryClient.Query(queryText)
+	q := s.BigqueryClient.Query(fmt.Sprintf(QryFindMediaById, s.GetFQN()))
+	q.Parameters = []bigquery.QueryParameter{
+		{Name: "id", Value: id},
+	}
 	itr, err := q.Read(ctx)
 	if err != nil {
 		return media, err
@@ -52,9 +54,11 @@ func (s *MediaService) Get(ctx context.Context, id string) (media *model.Media, 
 
 // GetSegment returns a segment in a specified media type by its sequence number
 func (s *MediaService) GetSegment(ctx context.Context, id string, segmentSequence int) (segment *model.Segment, err error) {
-	fqMediaTableName := strings.Replace(s.BigqueryClient.Dataset(s.DatasetName).Table(s.MediaTable).FullyQualifiedName(), ":", ".", -1)
-	queryText := fmt.Sprintf(QryGetSegment, fqMediaTableName, id, segmentSequence)
-	q := s.BigqueryClient.Query(queryText)
+	q := s.BigqueryClient.Query(fmt.Sprintf(QryGetSegment, s.GetFQN()))
+	q.Parameters = []bigquery.QueryParameter{
+		{Name: "id", Value: id},
+		{Name: "sequence", Value: segmentSequence},
+	}
 	itr, err := q.Read(ctx)
 	if err != nil {
 		return segment, err

@@ -23,6 +23,7 @@ import (
 	"log"
 	"strings"
 
+	"cloud.google.com/go/bigquery"
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
 	"google.golang.org/api/iterator"
@@ -53,9 +54,10 @@ func generateEmbeddingsLogicFunc(config *common.GenaiStepConfig) func() (string,
 		// 1. Query BigQuery for the persisted Media object
 		fqMediaTableName := strings.Replace(bqClient.Dataset(bqDataset).Table(bqMediaTable).FullyQualifiedName(), ":", ".", -1)
 
-		q := bqClient.Query(fmt.Sprintf("SELECT * FROM `%s` WHERE id = '%s'",
-			fqMediaTableName,
-			mediaID))
+		q := bqClient.Query(fmt.Sprintf("SELECT * FROM `%s` WHERE id = @id", fqMediaTableName))
+		q.Parameters = []bigquery.QueryParameter{
+			{Name: "id", Value: mediaID},
+		}
 
 		it, err := q.Read(config.BasicRunConfig.Ctx)
 		if err != nil {

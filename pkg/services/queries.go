@@ -16,8 +16,13 @@
 
 package services
 
+// Query templates. The only fmt verb permitted inside a quoted/compared
+// position is the server-controlled, backtick-quoted table FQN (and the
+// numeric top_k / server-generated float literals in QrySequenceKnn).
+// All user-influenced values MUST be bound as named query parameters
+// (@name) via bigquery.QueryParameter — never interpolated with fmt.
 const (
 	QrySequenceKnn   = "SELECT base.media_id, base.sequence_number FROM VECTOR_SEARCH(TABLE `%s`, 'embeddings', (SELECT [ %s ] as embed), top_k => %d, distance_type => 'EUCLIDEAN') ORDER BY distance asc"
-	QryFindMediaById = "SELECT * from `%s` WHERE id = '%s'"
-	QryGetSegment    = "SELECT sequence, start, `end`, script FROM `%s`, UNNEST(segments) as s WHERE id = '%s' and s.sequence = %d"
+	QryFindMediaById = "SELECT * FROM `%s` WHERE id = @id"
+	QryGetSegment    = "SELECT sequence, start, `end`, script FROM `%s`, UNNEST(segments) as s WHERE id = @id AND s.sequence = @sequence"
 )

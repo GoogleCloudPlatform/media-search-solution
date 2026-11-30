@@ -22,7 +22,16 @@ import (
 
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
+
+// isValidMediaId reports whether id is a well-formed media identifier.
+// Media IDs are UUIDs generated in model.NewMedia; rejecting anything else
+// at the edge is defense in depth on top of parameterized BigQuery queries.
+func isValidMediaId(id string) bool {
+	_, err := uuid.Parse(id)
+	return err == nil
+}
 
 func MediaRouter(r *gin.RouterGroup) {
 	media := r.Group("/media")
@@ -82,6 +91,10 @@ func MediaRouter(r *gin.RouterGroup) {
 
 		media.GET("/:id", func(c *gin.Context) {
 			id := c.Param("id")
+			if !isValidMediaId(id) {
+				c.Status(400)
+				return
+			}
 			out, err := state.mediaService.Get(c, id)
 			if err != nil {
 				c.Status(404)
@@ -92,6 +105,10 @@ func MediaRouter(r *gin.RouterGroup) {
 
 		media.GET("/:id/segments/:segment_id", func(c *gin.Context) {
 			id := c.Param("id")
+			if !isValidMediaId(id) {
+				c.Status(400)
+				return
+			}
 			segmentId, err := strconv.Atoi(c.Param("segment_id"))
 			if err != nil {
 				c.Status(400)
