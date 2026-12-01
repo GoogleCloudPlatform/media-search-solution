@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library")
+load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 
 go_library(
     name = "analyze_workflow_lib",
@@ -44,4 +44,10 @@ go_binary(
     ],
     embed = [":analyze_workflow_lib"],
     visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "analysis_test",
+    srcs = ["analysis_helpers_test.go"],
+    embed = [":analyze_workflow_lib"],
 )
