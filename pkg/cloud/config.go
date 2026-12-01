@@ -69,6 +69,19 @@ type PromptTemplate struct {
 type VertexAiEmbeddingModel struct {
 	Model                string `toml:"model"`                   // The name of the Vertex AI embedding model.
 	MaxRequestsPerMinute int    `toml:"max_requests_per_minute"` // The maximum number of requests allowed per minute.
+	// OutputDimensionality optionally truncates the embedding vector (Matryoshka
+	// representation). 0 means "model default" (e.g. 3072 for gemini-embedding-2).
+	// Query and document embeddings must use the same model and dimensionality.
+	OutputDimensionality int32 `toml:"output_dimensionality"`
+}
+
+// EmbedContentConfig returns the request config for this embedding model, or
+// nil when no override is configured.
+func (m VertexAiEmbeddingModel) EmbedContentConfig() *genai.EmbedContentConfig {
+	if m.OutputDimensionality <= 0 {
+		return nil
+	}
+	return &genai.EmbedContentConfig{OutputDimensionality: genai.Ptr(m.OutputDimensionality)}
 }
 
 // VertexAiLLMModel represents the configuration for a Vertex AI large language model (LLM).

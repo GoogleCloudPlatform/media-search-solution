@@ -92,6 +92,7 @@ func InitState(ctx context.Context) {
 		MediaTable:     mediaTableName,
 		EmbeddingTable: embeddingTableName,
 		ModelName:      config.EmbeddingModels["multi-lingual"].Model,
+		EmbedConfig:    config.EmbeddingModels["multi-lingual"].EmbedContentConfig(),
 	}
 
 	state.mediaService = &services.MediaService{

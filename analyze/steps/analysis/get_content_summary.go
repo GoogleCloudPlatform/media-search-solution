@@ -24,6 +24,7 @@ import (
 	"log"
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
@@ -375,13 +376,29 @@ func convertSecondsToHHMMSS(secondsStr string) string {
 	return convertIntSecondsToHHMMSS(s)
 }
 
+// timeToSeconds parses a timestamp produced by the model. It accepts
+// HH:MM:SS (the format requested in the prompts) and MM:SS, which newer
+// models sometimes return for short clips even when HH:MM:SS is requested.
 func timeToSeconds(ts string) (int, error) {
-	var h, m, s int
-	_, err := fmt.Sscanf(ts, "%d:%d:%d", &h, &m, &s)
-	if err != nil {
-		return 0, fmt.Errorf("invalid time format '%s': %w", ts, err)
+	parts := strings.Split(strings.TrimSpace(ts), ":")
+	if len(parts) < 2 || len(parts) > 3 {
+		return 0, fmt.Errorf("invalid time format '%s': expected HH:MM:SS or MM:SS", ts)
 	}
-	return h*3600 + m*60 + s, nil
+	vals := make([]int, len(parts))
+	for i, p := range parts {
+		v, err := strconv.Atoi(p)
+		if err != nil || v < 0 {
+			return 0, fmt.Errorf("invalid time format '%s': %q is not a non-negative integer", ts, p)
+		}
+		if i > 0 && v > 59 {
+			return 0, fmt.Errorf("invalid time format '%s': %q out of range", ts, p)
+		}
+		vals[i] = v
+	}
+	if len(vals) == 2 {
+		return vals[0]*60 + vals[1], nil
+	}
+	return vals[0]*3600 + vals[1]*60 + vals[2], nil
 }
 
 func validateContentSummary(summary *model.MediaSummary, videoLength int) error {
