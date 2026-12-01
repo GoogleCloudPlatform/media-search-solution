@@ -321,3 +321,19 @@ There are several scenarios where a re-run of media analysis is necessary:
     - Files residing in both the "High-res" and "Low-res" buckets.
     - Associated media file records from the BigQuery data table.
 3. Re-upload the original media file to the "High-res" bucket. This action will initiate analysis using the most current prompt.
+
+## 7. Upgrading an Existing Deployment to a New Embedding Model
+
+Search only compares vectors produced by the embedding model configured in `configs/.env.toml` (`[embedding_models.multi-lingual]`), because vectors from different models or dimensionalities are not comparable. Release 1.2.0 switches the default from `text-embedding-005` to `gemini-embedding-2` (768 dimensions). After upgrading an existing deployment, **search returns no results for previously processed media until their segments are re-embedded**.
+
+Backfill the missing embeddings with the `reembed` tool (safe to re-run; it only processes segments that have no embedding for the target model, and leaves existing rows untouched):
+
+```bash
+# Show how many segments need new embeddings
+go run ./tools/reembed -project=$PROJECT_ID -dry-run
+
+# Generate and insert them
+go run ./tools/reembed -project=$PROJECT_ID
+```
+
+The `-model` and `-output-dimensionality` flags must match `embedding_models.multi-lingual` in `configs/.env.toml` (defaults: `gemini-embedding-2`, `768`). To keep using the previous model instead, set `model = "text-embedding-005"` and remove `output_dimensionality` in that section.
