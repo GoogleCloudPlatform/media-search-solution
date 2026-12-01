@@ -18,14 +18,15 @@
 # This stage uses a Go image, installs Bazel, and builds our application.
 FROM golang:1.21-bookworm AS builder
 
-# Install Bazel and other dependencies
-# Using 'bookworm' which is Debian 12
-RUN apt-get update && apt-get install -y --no-install-recommends apt-transport-https curl gnupg build-essential && \
-    curl -fsSL https://bazel.build/bazel-release.pub.gpg | gpg --dearmor > /etc/apt/trusted.gpg.d/bazel.gpg && \
-    echo "deb [arch=amd64] https://storage.googleapis.com/bazel-apt stable jdk1.8" | tee /etc/apt/sources.list.d/bazel.list && \
-    apt-get update && \
-    apt-get install -y bazel && \
-    # Clean up apt lists to reduce image size
+# Install Bazel via Bazelisk (pinned + checksum-verified). Bazelisk downloads the
+# exact Bazel release named in .bazelversion. The previous apt-based install broke
+# when https://bazel.build/bazel-release.pub.gpg started returning 404.
+ARG BAZELISK_VERSION=v1.31.0
+ARG BAZELISK_SHA256=37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl build-essential && \
+    curl -fsSL -o /usr/local/bin/bazel "https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}/bazelisk-linux-amd64" && \
+    echo "${BAZELISK_SHA256}  /usr/local/bin/bazel" | sha256sum -c - && \
+    chmod +x /usr/local/bin/bazel && \
     rm -rf /var/lib/apt/lists/*
 
 # Set the working directory inside the container
@@ -34,6 +35,9 @@ WORKDIR /src
 # Copy the entire project context into the container.
 # For more optimized builds, you could copy only necessary files (WORKSPACE, BUILD, go.mod, etc.) first.
 COPY . .
+
+# Record the Bazel version actually used (resolved from .bazelversion).
+RUN bazel --version
 
 # Build the api_server binary for a Linux environment.
 # This command produces a statically-linked binary.
