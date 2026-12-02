@@ -18,25 +18,29 @@
 import {Box, Grid2, Typography} from "@mui/material";
 import {Segment} from "../shared/model";
 
+// Parses "HH:MM:SS" or "MM:SS" into seconds. Returns undefined for anything
+// else so a malformed timestamp never produces NaN in the media fragment URL.
+export const timestampToSeconds = (ts: string): number | undefined => {
+    const parts = ts.trim().split(':').map((p) => Number(p));
+    if (parts.length < 2 || parts.length > 3 || parts.some((n) => !Number.isInteger(n) || n < 0)) {
+        return undefined;
+    }
+    return parts.reduce((total, n) => total * 60 + n, 0);
+};
+
+// Model output sometimes contains literal "\n" escape sequences instead of
+// real newlines; normalize both so the script renders as separate lines.
+export const normalizeScript = (script: string): string =>
+    script.replace(/\\n/g, '\n');
+
 const SegmentData = ({url, segment}: { url: string, segment: Segment }) => {
-
-    const formatScript = (val: string): string => {
-        return val.replace("\n", "<br/>")
-    }
-
-    const GetStartTimeInSeconds = (): number => {
-        const parts = segment.start.split(':');
-        return parseInt(parts[0])*60*60 + parseInt(parts[1])*60 + parseInt(parts[2]);
-    }
-
-    const GetEndTimeInSeconds = (): number => {
-        const parts = segment.end.split(':');
-        return parseInt(parts[0])*60*60 + parseInt(parts[1])*60 + parseInt(parts[2]);
-    }
+    const start = timestampToSeconds(segment.start);
+    const end = timestampToSeconds(segment.end);
+    const fragment = start === undefined ? '' : `#t=${start}${end === undefined ? '' : `,${end}`}`;
 
     return (
         <>
-            <Grid2 size={6}>
+            <Grid2 size={{xs: 12, md: 6}}>
                 <Grid2 container spacing={2}>
                     <Grid2 size={4} sx={{fontWeight: 800}}>Sequence</Grid2>
                     <Grid2 size={4} sx={{fontWeight: 800}}>Start</Grid2>
@@ -47,16 +51,22 @@ const SegmentData = ({url, segment}: { url: string, segment: Segment }) => {
                     <Grid2 size={4}>{segment.end}</Grid2>
                 </Grid2>
             </Grid2>
-            <Grid2 size={6} >
-                <Box sx={{display: 'flex', flex: 1, flexGrow: 1, justifyContent: 'center', justifyItems: 'center', alignItems: 'center', alignContent: 'center', padding: 2}}>
-                <video controls style={{border: '1px solid #4285F4  ', borderRadius: '10px', boxShadow: '1px 1px 6px 1px #666'}}>
-                    <source src={`${url}#t=${GetStartTimeInSeconds()},${GetEndTimeInSeconds()}`} type="video/mp4" />
-                </video>
+            <Grid2 size={{xs: 12, md: 6}} sx={{minWidth: 0}}>
+                <Box sx={{display: 'flex', justifyContent: 'center', alignItems: 'center', padding: 2, minWidth: 0}}>
+                    {/* width/maxWidth keep the player inside its grid cell; without them the
+                        video renders at its intrinsic width and overlaps the segment table. */}
+                    <video controls preload="metadata"
+                           style={{width: '100%', maxWidth: '100%', height: 'auto', border: '1px solid #4285F4', borderRadius: '10px', boxShadow: '1px 1px 6px 1px #666'}}>
+                        <source src={`${url}${fragment}`} type="video/mp4"/>
+                    </video>
                 </Box>
             </Grid2>
-            <Grid2 size={12} sx={{textAlign: 'left'}}><Typography component="div" variant="body2">
-                <div dangerouslySetInnerHTML={{__html: formatScript(segment.script)}}/>
-            </Typography></Grid2>
+            <Grid2 size={12} sx={{textAlign: 'left'}}>
+                {/* Rendered as text (not HTML): the script is model-generated content. */}
+                <Typography component="div" variant="body2" sx={{whiteSpace: 'pre-line'}}>
+                    {normalizeScript(segment.script)}
+                </Typography>
+            </Grid2>
         </>)
 };
 
