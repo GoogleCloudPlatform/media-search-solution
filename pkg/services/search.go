@@ -68,6 +68,7 @@ func (s *SearchService) FindSegments(ctx context.Context, query string, maxResul
 	q := s.BigqueryClient.Query(queryText)
 	q.Parameters = []bigquery.QueryParameter{
 		{Name: "model_name", Value: s.ModelName},
+		{Name: "dims", Value: len(stringArray)},
 	}
 	itr, err := q.Read(ctx)
 	if err != nil {

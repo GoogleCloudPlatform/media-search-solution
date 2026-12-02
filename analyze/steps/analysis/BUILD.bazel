@@ -29,6 +29,7 @@ go_library(
     visibility = ["//visibility:private"],
     deps = [
         "//analyze/common",
+        "//pkg/batch",
         "//pkg/cloud",
         "//pkg/model",
         "@com_google_cloud_go_bigquery//:bigquery",

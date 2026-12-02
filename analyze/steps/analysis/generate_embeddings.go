@@ -25,6 +25,7 @@ import (
 
 	"cloud.google.com/go/bigquery"
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
+	"github.com/GoogleCloudPlatform/media-search-solution/pkg/batch"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
 	"google.golang.org/api/iterator"
 	"google.golang.org/genai"
@@ -100,9 +101,9 @@ func generateEmbeddingsLogicFunc(config *common.GenaiStepConfig) func() (string,
 
 		// 3. Insert embeddings into BigQuery in batches of at most insertBatchSize rows.
 		inserter := bqClient.Dataset(bqDataset).Table(bqEmbeddingTable).Inserter()
-		for i, b := range batchBounds(len(toInsert), insertBatchSize) {
+		for i, b := range batch.Bounds(len(toInsert), insertBatchSize) {
 			if err := inserter.Put(config.BasicRunConfig.Ctx, toInsert[b[0]:b[1]]); err != nil {
-				return "", fmt.Errorf("failed to insert batch %d of embeddings into BigQuery: %w", i+1, err)
+				return "", fmt.Errorf("inserting batch %d of embeddings into BigQuery: %w", i+1, err)
 			}
 		}
 
@@ -112,16 +113,6 @@ func generateEmbeddingsLogicFunc(config *common.GenaiStepConfig) func() (string,
 
 // insertBatchSize is the maximum number of rows per BigQuery streaming insert.
 const insertBatchSize = 100
-
-// batchBounds splits n items into consecutive [start, end) ranges of at most
-// size items. It always covers every item, including a final partial batch.
-func batchBounds(n, size int) [][2]int {
-	var out [][2]int
-	for start := 0; start < n; start += size {
-		out = append(out, [2]int{start, min(start+size, n)})
-	}
-	return out
-}
 
 func getMediaId(config *common.GenaiStepConfig) string {
 	inputParameter := []string{

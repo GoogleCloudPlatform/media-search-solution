@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Embedding persistence dropped the final partial batch for media with more than 100 segments.
 - Segment timestamp validation now accepts `MM:SS` in addition to `HH:MM:SS` (returned by newer models for short clips).
 - Search no longer loops forever on a BigQuery iterator error.
-- Embedding rate-limit setting used a TOML key (`MaxRequestsPerMinute`) that never matched the config field; it is now `max_requests_per_minute`.
+- Renamed the embedding rate-limit TOML key from `MaxRequestsPerMinute` to `max_requests_per_minute` to match the config field. Note: this setting is not yet enforced by the pipeline.
 
 ## [1.1.0] - 2025-11-12
 

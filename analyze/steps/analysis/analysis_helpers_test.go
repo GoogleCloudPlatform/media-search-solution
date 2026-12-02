@@ -17,7 +17,6 @@
 package main
 
 import (
-	"reflect"
 	"testing"
 )
 
@@ -41,33 +40,6 @@ func TestTimeToSeconds(t *testing.T) {
 	for _, bad := range []string{"", "12", "aa:bb", "00:60", "00:00:60", "1:2:3:4", "-1:00", "00:5x"} {
 		if got, err := timeToSeconds(bad); err == nil {
 			t.Errorf("timeToSeconds(%q) = %d, nil; want error", bad, got)
-		}
-	}
-}
-
-func TestBatchBounds(t *testing.T) {
-	cases := []struct {
-		n, size int
-		want    [][2]int
-	}{
-		{0, 100, nil},
-		{1, 100, [][2]int{{0, 1}}},
-		{100, 100, [][2]int{{0, 100}}},
-		// Regression: the previous loop (range n/size) dropped the final partial batch.
-		{250, 100, [][2]int{{0, 100}, {100, 200}, {200, 250}}},
-		{201, 100, [][2]int{{0, 100}, {100, 200}, {200, 201}}},
-	}
-	for _, c := range cases {
-		got := batchBounds(c.n, c.size)
-		if !reflect.DeepEqual(got, c.want) {
-			t.Errorf("batchBounds(%d, %d) = %v; want %v", c.n, c.size, got, c.want)
-		}
-		covered := 0
-		for _, b := range got {
-			covered += b[1] - b[0]
-		}
-		if covered != c.n {
-			t.Errorf("batchBounds(%d, %d) covers %d items; want %d", c.n, c.size, covered, c.n)
 		}
 	}
 }

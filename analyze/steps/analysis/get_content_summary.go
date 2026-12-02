@@ -382,16 +382,16 @@ func convertSecondsToHHMMSS(secondsStr string) string {
 func timeToSeconds(ts string) (int, error) {
 	parts := strings.Split(strings.TrimSpace(ts), ":")
 	if len(parts) < 2 || len(parts) > 3 {
-		return 0, fmt.Errorf("invalid time format '%s': expected HH:MM:SS or MM:SS", ts)
+		return 0, fmt.Errorf("invalid time format %q: expected HH:MM:SS or MM:SS", ts)
 	}
 	vals := make([]int, len(parts))
 	for i, p := range parts {
 		v, err := strconv.Atoi(p)
 		if err != nil || v < 0 {
-			return 0, fmt.Errorf("invalid time format '%s': %q is not a non-negative integer", ts, p)
+			return 0, fmt.Errorf("invalid time format %q: %q is not a non-negative integer", ts, p)
 		}
 		if i > 0 && v > 59 {
-			return 0, fmt.Errorf("invalid time format '%s': %q out of range", ts, p)
+			return 0, fmt.Errorf("invalid time format %q: %q out of range", ts, p)
 		}
 		vals[i] = v
 	}
