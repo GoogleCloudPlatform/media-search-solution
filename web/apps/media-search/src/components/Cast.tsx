@@ -19,6 +19,11 @@ import React from "react";
 import {CastMember} from "../shared/model";
 
 const Cast = ({cast}: { cast: CastMember[] }) => {
+    // Non-narrative content (stock footage, news, sports) has no cast; don't
+    // render an empty table for it.
+    if (!cast || cast.length === 0) {
+        return null;
+    }
     return (
         <React.Fragment>
             <Typography variant="h6">Cast</Typography>
