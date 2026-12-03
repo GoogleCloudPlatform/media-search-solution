@@ -25,6 +25,7 @@ import (
 
 	"cloud.google.com/go/bigquery"
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
+	"github.com/GoogleCloudPlatform/media-search-solution/pkg/batch"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
 	"google.golang.org/api/iterator"
 	"google.golang.org/genai"
@@ -77,14 +78,15 @@ func generateEmbeddingsLogicFunc(config *common.GenaiStepConfig) func() (string,
 		numberOfSegments := len(media.Segments)
 		toInsert := make([]*model.SegmentEmbedding, 0, numberOfSegments)
 		embeddingModel := config.GenaiRunConfig.GenAIEmbedding
-		modelName := config.GenaiRunConfig.CloudConfig.EmbeddingModels["multi-lingual"].Model
+		embeddingCfg := config.GenaiRunConfig.CloudConfig.EmbeddingModels["multi-lingual"]
+		modelName := embeddingCfg.Model
 		for _, segment := range media.Segments {
 			segmentEmbedding := model.NewSegmentEmbedding(media.Id, segment.SequenceNumber, modelName)
 			contents := []*genai.Content{
 				genai.NewContentFromText(segment.Script, genai.RoleUser),
 			}
 
-			resp, err := embeddingModel.EmbedContent(config.BasicRunConfig.Ctx, modelName, contents, nil)
+			resp, err := embeddingModel.EmbedContent(config.BasicRunConfig.Ctx, modelName, contents, embeddingCfg.EmbedContentConfig())
 			if err != nil {
 				return "", fmt.Errorf("failed to generate embedding for segment %d: %w", segment.SequenceNumber, err)
 			}
@@ -97,26 +99,20 @@ func generateEmbeddingsLogicFunc(config *common.GenaiStepConfig) func() (string,
 			toInsert = append(toInsert, segmentEmbedding)
 		}
 
-		// 3. Insert embeddings into BigQuery
+		// 3. Insert embeddings into BigQuery in batches of at most insertBatchSize rows.
 		inserter := bqClient.Dataset(bqDataset).Table(bqEmbeddingTable).Inserter()
-		if numberOfSegments > 100 {
-			for i := range numberOfSegments / 100 {
-				start := i * 100
-				end := min((i+1)*100, numberOfSegments)
-				if err := inserter.Put(config.BasicRunConfig.Ctx, toInsert[start:end]); err != nil {
-					return "", fmt.Errorf("failed to insert %dth batch ofembeddings into BigQuery: %w", i+1, err)
-				}
-			}
-
-		} else {
-			if err := inserter.Put(config.BasicRunConfig.Ctx, toInsert); err != nil {
-				return "", fmt.Errorf("failed to insert embeddings into BigQuery: %w", err)
+		for i, b := range batch.Bounds(len(toInsert), insertBatchSize) {
+			if err := inserter.Put(config.BasicRunConfig.Ctx, toInsert[b[0]:b[1]]); err != nil {
+				return "", fmt.Errorf("inserting batch %d of embeddings into BigQuery: %w", i+1, err)
 			}
 		}
 
 		return fmt.Sprintf("generated and persisted embeddings for %d segments", len(toInsert)), nil
 	}
 }
+
+// insertBatchSize is the maximum number of rows per BigQuery streaming insert.
+const insertBatchSize = 100
 
 func getMediaId(config *common.GenaiStepConfig) string {
 	inputParameter := []string{

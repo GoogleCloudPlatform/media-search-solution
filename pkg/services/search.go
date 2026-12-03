@@ -33,6 +33,9 @@ type SearchService struct {
 	BigqueryClient *bigquery.Client
 	EmbeddingModel *genai.Models
 	ModelName      string
+	// EmbedConfig must match the config used when the segment embeddings were
+	// generated (same OutputDimensionality); nil means model default.
+	EmbedConfig    *genai.EmbedContentConfig
 	DatasetName    string
 	MediaTable     string
 	EmbeddingTable string
@@ -45,7 +48,7 @@ func (s *SearchService) FindSegments(ctx context.Context, query string, maxResul
 	contents := []*genai.Content{
 		genai.NewContentFromText(query, genai.RoleUser),
 	}
-	searchEmbeddings, err := s.EmbeddingModel.EmbedContent(ctx, s.ModelName, contents, nil)
+	searchEmbeddings, err := s.EmbeddingModel.EmbedContent(ctx, s.ModelName, contents, s.EmbedConfig)
 	if err != nil {
 		return out, fmt.Errorf("failed to embed search query: %w", err)
 	}
@@ -63,6 +66,10 @@ func (s *SearchService) FindSegments(ctx context.Context, query string, maxResul
 	queryText := fmt.Sprintf(QrySequenceKnn, fqEmbeddingTable, strings.Join(stringArray, ","), maxResults)
 
 	q := s.BigqueryClient.Query(queryText)
+	q.Parameters = []bigquery.QueryParameter{
+		{Name: "model_name", Value: s.ModelName},
+		{Name: "dims", Value: len(stringArray)},
+	}
 	itr, err := q.Read(ctx)
 	if err != nil {
 		return out, err
@@ -74,7 +81,10 @@ func (s *SearchService) FindSegments(ctx context.Context, query string, maxResul
 		if err == iterator.Done {
 			break
 		}
+		if err != nil {
+			return out, fmt.Errorf("reading vector search results: %w", err)
+		}
 		out = append(out, r)
 	}
-	return out, err
+	return out, nil
 }

@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Models:** All agent models now use `gemini-3.8-flash` (previously `gemini-2.5-flash` / `gemini-2.5-pro`; `critical-pro` was mislabeled and pointed at `gemini-2.5-flash`).
+- **Embeddings:** Default embedding model is now `gemini-embedding-2` with a new `output_dimensionality` setting (default `768`, matching the previous `text-embedding-005` vector size). Existing deployments must re-embed: see "Upgrading an Existing Deployment to a New Embedding Model" in the README.
+- **Search:** `VECTOR_SEARCH` is restricted to embeddings from the configured model (`model_name`), so vectors from different models are never compared.
+
+### Added
+
+- `tools/reembed`: idempotent backfill of segment embeddings for a new embedding model.
+
+### Fixed
+
+- Embedding persistence dropped the final partial batch for media with more than 100 segments.
+- Segment timestamp validation now accepts `MM:SS` in addition to `HH:MM:SS` (returned by newer models for short clips).
+- Search no longer loops forever on a BigQuery iterator error.
+- Renamed the embedding rate-limit TOML key from `MaxRequestsPerMinute` to `max_requests_per_minute` to match the config field. Note: this setting is not yet enforced by the pipeline.
+
 ## [1.1.0] - 2025-11-12
 
 ### Added
