@@ -98,11 +98,8 @@ func planAudioChunks(durationMs, maxMs, overlapMs int64, silences []Interval) []
 				best, mid = s.EndMs-s.StartMs, m
 			}
 		}
-		end := mid + overlapMs/2
-		if end > durationMs {
-			end = durationMs
-		}
-		out = append(out, Interval{start, end})
+		// mid <= target, so end <= start+maxMs < durationMs: no clamp needed.
+		out = append(out, Interval{start, mid + overlapMs/2})
 		start = mid - overlapMs/2
 	}
 	return append(out, Interval{start, durationMs})

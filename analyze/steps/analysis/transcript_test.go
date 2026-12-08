@@ -41,6 +41,18 @@ func TestPlanAudioChunks(t *testing.T) {
 			[]Interval{{0, 802_500}, {787_500, 1_627_500}, {1_612_500, 2_000_000}},
 		},
 		{"negative overlap is treated as zero", 1_000_000, 600_000, -5_000, nil, []Interval{{0, 600_000}, {600_000, 1_000_000}}},
+		{
+			"silence after the target is ignored", 2_000_000, 840_000, 15_000,
+			[]Interval{{835_000, 845_000}},
+			[]Interval{{0, 840_000}, {825_000, 1_665_000}, {1_650_000, 2_000_000}},
+		},
+		{
+			// With 70 s chunks the search minute reaches back to 2.5 s; a silence at or before start+overlap
+			// (15 s) would make an almost empty first chunk, so it's ignored and the cut stays at the target.
+			"silence at or before start+overlap is ignored", 200_000, 70_000, 15_000,
+			[]Interval{{9_000, 11_000}, {14_000, 16_000}},
+			[]Interval{{0, 70_000}, {55_000, 125_000}, {110_000, 180_000}, {165_000, 200_000}},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -68,8 +80,19 @@ func TestPlanAudioChunksLongFilm(t *testing.T) {
 func TestStitchChunks(t *testing.T) {
 	chunks := []Interval{{0, 100_000}, {85_000, 200_000}} // seam midpoint 92.5 s
 	words := [][]Word{
-		{{Text: "a", StartMs: 90_000, EndMs: 90_100}, {Text: "b", StartMs: 92_400, EndMs: 92_450}, {Text: "c", StartMs: 95_000, EndMs: 95_100}},
-		{{Text: "B", StartMs: 92_450, EndMs: 92_500}, {Text: "b", StartMs: 92_550, EndMs: 92_600}, {Text: "d", StartMs: 99_000, EndMs: 99_100}, {Text: "bad", StartMs: -1, EndMs: 99_000}},
+		{
+			{Text: "a", StartMs: 90_000, EndMs: 90_100},
+			{Text: "word", StartMs: 92_400, EndMs: 92_450},
+			{Text: "c", StartMs: 95_000, EndMs: 95_100}, // after the midpoint: chunk 1 owns it
+		},
+		{
+			{Text: "early", StartMs: 92_000, EndMs: 92_100}, // before the midpoint: chunk 0 owns it
+			{Text: "WORD", StartMs: 92_550, EndMs: 92_600},  // same word, other case, 150 ms later: duplicate
+			{Text: "go", StartMs: 96_000, EndMs: 96_100},
+			{Text: "go", StartMs: 96_200, EndMs: 96_300}, // exactly 200 ms later: kept
+			{Text: "go", StartMs: 96_399, EndMs: 96_450}, // 199 ms later: duplicate
+			{Text: "bad", StartMs: -1, EndMs: 99_000},    // broken time: counted, not silently filtered
+		},
 	}
 	var report GuardReport
 	got := stitchChunks(chunks, words, &report)
@@ -77,12 +100,11 @@ func TestStitchChunks(t *testing.T) {
 	for _, w := range got {
 		texts = append(texts, w.Text)
 	}
-	// "a b" from chunk 0 (before the midpoint); "b" at 92.55 s duplicates "b" at 92.4 s and is dropped; "d" from chunk 1.
-	if want := []string{"a", "b", "d"}; !slices.Equal(texts, want) {
+	if want := []string{"a", "word", "go", "go"}; !slices.Equal(texts, want) {
 		t.Errorf("stitchChunks(...) words = %v, want %v", texts, want)
 	}
-	if report.Duplicates != 1 || report.BrokenTimes != 1 {
-		t.Errorf("stitchChunks(...) report = %+v, want Duplicates=1 BrokenTimes=1", report)
+	if want := (GuardReport{Duplicates: 2, BrokenTimes: 1}); report != want {
+		t.Errorf("stitchChunks(...) report = %+v, want %+v", report, want)
 	}
 }
 
@@ -110,6 +132,13 @@ func TestApplyGuards(t *testing.T) {
 	if r2.TooLittleText {
 		t.Errorf("applyGuards(3 words) report.TooLittleText = true, want false")
 	}
+
+	var r3 GuardReport
+	got = applyGuards([]Word{{Text: "max", StartMs: 0, EndMs: maxWordMs}, {Text: "over", StartMs: 0, EndMs: maxWordMs + 1}}, 10_000, &r3)
+	if len(got) != 1 || got[0].Text != "max" || r3.BrokenTimes != 1 {
+		t.Errorf("applyGuards(words of %d and %d ms) = %+v, BrokenTimes=%d; want only the %d ms word kept, BrokenTimes=1",
+			maxWordMs, maxWordMs+1, got, r3.BrokenTimes, maxWordMs)
+	}
 }
 
 func TestBuildUtterances(t *testing.T) {
@@ -126,6 +155,27 @@ func TestBuildUtterances(t *testing.T) {
 		{ID: "U2", StartMs: 800, EndMs: 900, Speaker: "a", Text: "New"},
 		{ID: "U3", StartMs: 900, EndMs: 1000, Speaker: "b", Text: "speaker"},
 		{ID: "U4", StartMs: 1500, EndMs: 1600, Speaker: "b", Text: "pause"},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("buildUtterances(...) = %+v, want %+v", got, want)
+	}
+}
+
+func TestBuildUtterancesThresholds(t *testing.T) {
+	w := []Word{
+		{Text: "a", StartMs: 0, EndMs: 100},
+		{Text: "b", StartMs: 449, EndMs: 500},     // 349 ms pause: same utterance
+		{Text: "c", StartMs: 850, EndMs: 900},     // 350 ms pause: new utterance
+		{Text: "end.", StartMs: 900, EndMs: 1000}, // sentence end
+		{Text: "x", StartMs: 1149, EndMs: 1200},   // 149 ms after a sentence end: same utterance
+		{Text: "stop.", StartMs: 1200, EndMs: 1300},
+		{Text: "y", StartMs: 1450, EndMs: 1500}, // 150 ms after a sentence end: new utterance
+	}
+	got := buildUtterances(w)
+	want := []Utterance{
+		{ID: "U1", StartMs: 0, EndMs: 500, Text: "a b"},
+		{ID: "U2", StartMs: 850, EndMs: 1300, Text: "c end. x stop."},
+		{ID: "U3", StartMs: 1450, EndMs: 1500, Text: "y"},
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("buildUtterances(...) = %+v, want %+v", got, want)
@@ -231,7 +281,11 @@ func TestParseSilences(t *testing.T) {
 		"[silencedetect @ 0x] silence_start: 1.5",
 		"[silencedetect @ 0x] silence_end: 2.25 | silence_duration: 0.75",
 		"[silencedetect @ 0x] silence_end: 3.0 | silence_duration: 0.1", // no open start: ignored
-		"[silencedetect @ 0x] silence_start: 9.0",                       // never closed: ignored
+		"[silencedetect @ 0x] silence_start: 5.0",
+		"[silencedetect @ 0x] silence_end: 5.0 | silence_duration: 0", // end == start: ignored
+		"[silencedetect @ 0x] silence_start: 7.0",
+		"[silencedetect @ 0x] silence_end: 6.5 | silence_duration: 0", // end before start: ignored
+		"[silencedetect @ 0x] silence_start: 9.0",                     // never closed: ignored
 	}, "\n")
 	got := parseSilences(stderr)
 	if want := []Interval{{0, 500}, {1500, 2250}}; !slices.Equal(got, want) {

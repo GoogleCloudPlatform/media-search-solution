@@ -72,6 +72,11 @@ func TestGenerateMultiModalResponse(t *testing.T) {
 			&scriptedGenerator{resps: []*genai.GenerateContentResponse{nil, textResponse("ok")}, errs: []error{apiErr, nil}},
 			"ok", false, 2,
 		},
+		{
+			"response with no candidates is retried",
+			&scriptedGenerator{resps: []*genai.GenerateContentResponse{{UsageMetadata: &genai.GenerateContentResponseUsageMetadata{}}, textResponse("ok")}, errs: []error{nil, nil}},
+			"ok", false, 2,
+		},
 		{"nil response without error is retried", &scriptedGenerator{resps: []*genai.GenerateContentResponse{nil, textResponse("ok")}, errs: []error{nil, nil}}, "ok", false, 2},
 		{"response without usage metadata", &scriptedGenerator{resps: []*genai.GenerateContentResponse{{Candidates: textResponse("ok").Candidates}}, errs: []error{nil}}, "ok", false, 1},
 		{

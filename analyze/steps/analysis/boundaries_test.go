@@ -98,6 +98,33 @@ func TestBuildCandidates(t *testing.T) {
 	}
 }
 
+func TestBuildCandidatesCollapseAndQuantize(t *testing.T) {
+	pauseUtts := []Utterance{{StartMs: 10_000, EndMs: 15_000}, {StartMs: 16_000, EndMs: 20_000}} // pause 15000-16000
+	tests := []struct {
+		name     string
+		cuts     []int64
+		silences []Interval
+		utts     []Utterance
+		fps      FrameRate
+		want     []Candidate
+	}{
+		{"earlier better kind kept over a silence 400 ms later", []int64{30_000}, []Interval{{30_200, 30_600}}, nil, FrameRate{}, []Candidate{{30_000, KindCut}}},
+		{"later better kind replaces a silence 300 ms earlier", []int64{30_300}, []Interval{{29_800, 30_200}}, nil, FrameRate{}, []Candidate{{30_300, KindCut}}},
+		{"points 500 ms apart are both kept", []int64{30_000}, []Interval{{30_300, 30_700}}, nil, FrameRate{}, []Candidate{{30_000, KindCut}, {30_500, KindSilence}}},
+		{"cut+gap beats a plain cut 400 ms later in the same pause", []int64{15_200, 15_600}, nil, pauseUtts, FrameRate{}, []Candidate{{15_200, KindCutGap}}},
+		// At 24000/1001 fps, 5000 and 5020 ms both round to frame 120 (5005 ms) and collapse.
+		{"real frame rate: quantized before de-duplication", []int64{5_000, 5_020, 7_000}, nil, nil, fps24, []Candidate{{5_005, KindCut}, {7_007, KindCut}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildCandidates(tc.cuts, tc.silences, tc.utts, 300, 60_000, tc.fps)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("buildCandidates(cuts=%v, silences=%v, fps=%v) = %v, want %v", tc.cuts, tc.silences, tc.fps, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestSnapBoundary(t *testing.T) {
 	cands := []Candidate{{9000, KindSilence}, {10200, KindGap}, {10600, KindGap}, {11400, KindCut}}
 	tests := []struct {
@@ -128,25 +155,59 @@ func TestMergeBoundaries(t *testing.T) {
 	tests := []struct {
 		name string
 		in   []Boundary
-		want []int64
+		want []Boundary
 	}{
-		{"unsorted input is sorted", []Boundary{{Ms: 500_000, Kind: KindCut}, {Ms: 100_000, Kind: KindCut}}, []int64{100_000, 500_000}},
-		{"near the start or end is dropped", []Boundary{{Ms: 1999, Kind: KindCut}, {Ms: 2000, Kind: KindCut}, {Ms: dur - 2000, Kind: KindCut}, {Ms: dur - 1999, Kind: KindCut}}, []int64{2000, dur - 2000}},
-		{"exact duplicate collapses", []Boundary{{Ms: 50_000, Window: 0, Kind: KindCut}, {Ms: 50_000, Window: 0, Kind: KindCut}}, []int64{50_000}},
-		{"seam: neighbouring windows within 4 s, later better wins", []Boundary{{Ms: 268_000, Window: 0, Kind: KindModel}, {Ms: 271_000, Window: 1, Kind: KindCut}}, []int64{271_000}},
-		{"seam: earlier better wins", []Boundary{{Ms: 268_000, Window: 0, Kind: KindCut}, {Ms: 271_000, Window: 1, Kind: KindGap}}, []int64{268_000}},
-		{"seam: equal kind, smaller snap distance wins", []Boundary{{Ms: 268_000, Window: 0, Kind: KindGap, SnapDist: 900}, {Ms: 271_000, Window: 1, Kind: KindGap, SnapDist: 100}}, []int64{271_000}},
-		{"same window 3 s apart: both kept", []Boundary{{Ms: 500_000, Window: 1, Kind: KindGap}, {Ms: 503_000, Window: 1, Kind: KindGap}}, []int64{500_000, 503_000}},
-		{"shorter than min segment: better kept", []Boundary{{Ms: 400_000, Window: 1, Kind: KindGap}, {Ms: 401_000, Window: 1, Kind: KindCut}}, []int64{401_000}},
+		{
+			"unsorted input is sorted",
+			[]Boundary{{Ms: 500_000, Window: 1, Kind: KindCut, SnapDist: 10}, {Ms: 100_000, Window: 0, Kind: KindGap, SnapDist: 20}},
+			[]Boundary{{Ms: 100_000, Window: 0, Kind: KindGap, SnapDist: 20}, {Ms: 500_000, Window: 1, Kind: KindCut, SnapDist: 10}},
+		},
+		{
+			"near the start or end is dropped",
+			[]Boundary{{Ms: 1999, Kind: KindCut}, {Ms: 2000, Kind: KindCut}, {Ms: dur - 2000, Kind: KindGap}, {Ms: dur - 1999, Kind: KindCut}},
+			[]Boundary{{Ms: 2000, Kind: KindCut}, {Ms: dur - 2000, Kind: KindGap}},
+		},
+		{
+			"exact duplicate collapses to the first",
+			[]Boundary{{Ms: 50_000, Window: 0, Kind: KindCut, SnapDist: 5}, {Ms: 50_000, Window: 0, Kind: KindCut, SnapDist: 5}},
+			[]Boundary{{Ms: 50_000, Window: 0, Kind: KindCut, SnapDist: 5}},
+		},
+		{
+			"seam: neighbouring windows within 4 s, later better wins",
+			[]Boundary{{Ms: 268_000, Window: 0, Kind: KindModel}, {Ms: 271_000, Window: 1, Kind: KindCut, SnapDist: 300}},
+			[]Boundary{{Ms: 271_000, Window: 1, Kind: KindCut, SnapDist: 300}},
+		},
+		{
+			"seam: earlier better wins",
+			[]Boundary{{Ms: 268_000, Window: 0, Kind: KindCut, SnapDist: 700}, {Ms: 271_000, Window: 1, Kind: KindGap}},
+			[]Boundary{{Ms: 268_000, Window: 0, Kind: KindCut, SnapDist: 700}},
+		},
+		{
+			"seam: equal kind, smaller snap distance wins",
+			[]Boundary{{Ms: 268_000, Window: 0, Kind: KindGap, SnapDist: 900}, {Ms: 271_000, Window: 1, Kind: KindGap, SnapDist: 100}},
+			[]Boundary{{Ms: 271_000, Window: 1, Kind: KindGap, SnapDist: 100}},
+		},
+		{
+			"seam: exactly 4 s apart is not merged",
+			[]Boundary{{Ms: 268_000, Window: 0, Kind: KindGap}, {Ms: 272_000, Window: 1, Kind: KindCut}},
+			[]Boundary{{Ms: 268_000, Window: 0, Kind: KindGap}, {Ms: 272_000, Window: 1, Kind: KindCut}},
+		},
+		{
+			"same window 3 s apart: both kept",
+			[]Boundary{{Ms: 500_000, Window: 1, Kind: KindGap}, {Ms: 503_000, Window: 1, Kind: KindSilence}},
+			[]Boundary{{Ms: 500_000, Window: 1, Kind: KindGap}, {Ms: 503_000, Window: 1, Kind: KindSilence}},
+		},
+		{
+			"shorter than min segment: better kept",
+			[]Boundary{{Ms: 400_000, Window: 1, Kind: KindGap, SnapDist: 50}, {Ms: 401_000, Window: 1, Kind: KindCut, SnapDist: 400}},
+			[]Boundary{{Ms: 401_000, Window: 1, Kind: KindCut, SnapDist: 400}},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var got []int64
-			for _, b := range mergeBoundaries(slices.Clone(tc.in), seam, minSeg, dur) {
-				got = append(got, b.Ms)
-			}
+			got := mergeBoundaries(slices.Clone(tc.in), seam, minSeg, dur)
 			if !slices.Equal(got, tc.want) {
-				t.Errorf("mergeBoundaries(%v) = %v, want %v", tc.in, got, tc.want)
+				t.Errorf("mergeBoundaries(%+v) = %+v, want %+v", tc.in, got, tc.want)
 			}
 		})
 	}
