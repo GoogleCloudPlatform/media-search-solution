@@ -38,6 +38,9 @@ type InputObjects struct {
 	ContentLength  int
 	ContentSummary *model.MediaSummary
 	Segments       []*model.Segment
+	ObjectName     string // bucket/object of the analyzed media; source of the stable media ID
+	FrameRate      string
+	TranscriptUri  string
 }
 
 func persist_analysis_result(genaiRunConfig *common.GenaiRunConfig) {
@@ -58,6 +61,9 @@ func persistResultLogicFunc(config *common.GenaiStepConfig) func() (string, erro
 		}
 
 		for _, segment := range inputObjects.Segments {
+			if segment.EndMs > 0 {
+				continue // exact times from the windowed segmentation
+			}
 			segment.Start = correctTimestamp(segment.Start, inputObjects.ContentLength)
 			segment.End = correctTimestamp(segment.End, inputObjects.ContentLength)
 		}
@@ -83,7 +89,9 @@ func writeToBigQuery(config *common.GenaiRunConfig, persistObj *model.Media) (st
 
 }
 func createPersistObj(inputObjects *InputObjects) *model.Media {
-	media := model.NewMedia(inputObjects.ContentSummary.Title)
+	// The ID comes from the analyzed object, not the model-generated title:
+	// two different files that get the same title must not share an ID.
+	media := model.NewMedia(inputObjects.ObjectName)
 	media.Title = inputObjects.ContentSummary.Title
 	media.Category = inputObjects.ContentSummary.Category
 	media.Summary = inputObjects.ContentSummary.Summary
@@ -95,6 +103,8 @@ func createPersistObj(inputObjects *InputObjects) *model.Media {
 	media.Rating = inputObjects.ContentSummary.Rating
 	media.Cast = append(media.Cast, inputObjects.ContentSummary.Cast...)
 	media.Segments = append(media.Segments, inputObjects.Segments...)
+	media.FrameRate = inputObjects.FrameRate
+	media.TranscriptUri = inputObjects.TranscriptUri
 	return media
 }
 
@@ -109,6 +119,12 @@ func getInputObjects(config *common.GenaiRunConfig) (*InputObjects, error) {
 	contentSummary := &model.MediaSummary{}
 	json.Unmarshal([]byte(inputValues[common.CONTENT_SUMMARY_STEP]), contentSummary)
 	inpubObjects.ContentSummary = contentSummary
+	inpubObjects.ObjectName = config.BasicRunConfig.InputBucket + "/" + config.BasicRunConfig.InputFile
+	if probe, err := loadProbe(&config.BasicRunConfig); err == nil {
+		inpubObjects.FrameRate = probe.FrameRate
+	}
+	utts, transcriptUri := loadTranscript(&config.BasicRunConfig)
+	inpubObjects.TranscriptUri = transcriptUri
 
 	segmentStepKeys := make([]string, len(contentSummary.SegmentTimeStamps))
 	segments := make([]*model.Segment, 0)
@@ -128,6 +144,15 @@ func getInputObjects(config *common.GenaiRunConfig) (*InputObjects, error) {
 		if segment.SequenceNumber == 0 {
 			log.Printf("Warning: Segment for step %s has sequence number 0. Overwriting with %d.", stepKey, i+1)
 			segment.SequenceNumber = i + 1
+		}
+		// The summary step's time span is authoritative for the segment's times.
+		if span := contentSummary.SegmentTimeStamps[i]; span != nil && span.EndMs > 0 {
+			segment.Start, segment.End = span.Start, span.End
+			segment.StartMs, segment.EndMs = span.StartMs, span.EndMs
+			segment.BoundarySource = span.Source
+			if utts != nil {
+				segment.Transcript = transcriptText(utts, span.StartMs, span.EndMs)
+			}
 		}
 		if segment.Script == "" {
 			log.Printf("Warning: Segment for step %s has empty script. Skipping.", stepKey)

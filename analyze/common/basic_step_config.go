@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"time"
 
 	"cloud.google.com/go/storage"
 )
@@ -71,10 +72,16 @@ func (config *BasicStepConfig) UpdateGCSObjectMetadata(metadata map[string]strin
 		Metadata: metadata,
 	}
 	obj := storageClient.Bucket(config.BasicRunConfig.InputBucket).Object(config.BasicRunConfig.InputFile)
-	if _, err := obj.Update(config.BasicRunConfig.Ctx, objectUpdate); err != nil {
-		return "", fmt.Errorf("failed to update object metadata: %v", err)
+	// Steps can run in parallel and GCS limits mutations per object, so retry
+	// a failed metadata patch a few times with backoff.
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		if _, err = obj.Update(config.BasicRunConfig.Ctx, objectUpdate); err == nil {
+			return config.StepKey, nil
+		}
+		time.Sleep(time.Duration(1<<attempt) * time.Second)
 	}
-	return config.StepKey, nil
+	return "", fmt.Errorf("failed to update object metadata: %v", err)
 }
 
 func (config *BasicStepConfig) RunStep() {

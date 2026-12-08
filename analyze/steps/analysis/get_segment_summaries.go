@@ -45,6 +45,7 @@ func getSegmentSummariesLogicFunc(config *common.GenaiStepConfig) func() (string
 			common.CONTENT_SUMMARY_STEP,
 		}
 		inputValues := config.BasicRunConfig.GetStepsOutput(dependentSteps)
+		utts, _ := loadTranscript(config.BasicRunConfig)
 
 		contentSummaryObj := &model.MediaSummary{}
 		if err := json.Unmarshal([]byte(inputValues[common.CONTENT_SUMMARY_STEP]), &contentSummaryObj); err != nil {
@@ -146,7 +147,7 @@ func getSegmentSummariesLogicFunc(config *common.GenaiStepConfig) func() (string
 				}()
 				stepKey := getSegmentSummaryStepKey(segmentIndex)
 				log.Printf("Generating summary for segment %d", segmentIndex+1)
-				output, err := get_segment_summary(config.GenaiRunConfig, contentSummaryObj, inputValues[common.CONTENT_TYPE_STEP], segmentIndex)
+				output, err := get_segment_summary(config.GenaiRunConfig, contentSummaryObj, inputValues[common.CONTENT_TYPE_STEP], segmentIndex, utts)
 				resultsChan <- result{stepKey: stepKey, output: output, err: err}
 			}(segmentIndex)
 		}

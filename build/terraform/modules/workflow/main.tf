@@ -187,6 +187,12 @@ resource "google_workflows_workflow" "analyze_workflow" {
       - init:
           assign:
             - input_file: $${event.data.bucket + "/" + event.data.name}
+      # The analysis job writes derived data (transcripts, boundary candidates)
+      # under _derived/ in this bucket; don't analyze those objects.
+      - skip_derived:
+          switch:
+            - condition: $${text.match_regex(event.data.name, "^_derived/")}
+              return: "skipped derived object"
       - run_job:
           call: googleapis.run.v1.namespaces.jobs.run
           args:

@@ -125,6 +125,34 @@ type ContentType struct {
 	DefaultType    string   `toml:"default_type"`    // The default content type to use if none is matched.
 }
 
+// Transcription configures the optional transcript step of the analysis job.
+type Transcription struct {
+	Enabled bool `toml:"enabled"` // Run the transcript step.
+	// Model is a Gemini transcription model served through generateContent, for
+	// example gemini-3.5-transcribe. It is called on the client's location
+	// (global by default); it is not available in every region.
+	Model           string   `toml:"model"`
+	LanguageCodes   []string `toml:"language_codes"`    // Optional BCP-47 hints; empty means auto-detect.
+	Diarization     bool     `toml:"diarization"`       // Request speaker labels (unverified; not used for search).
+	MaxChunkSeconds int      `toml:"max_chunk_seconds"` // Longest audio chunk per request (word timestamps cap files at 15 min).
+	OverlapSeconds  int      `toml:"overlap_seconds"`   // Overlap between audio chunks, stitched at the midpoint.
+}
+
+// Segmentation configures how the summary step splits media into segments.
+type Segmentation struct {
+	// Mode is "windowed" (overlapping windows, seam merge, boundary snapping) or
+	// "chunked" (legacy back-to-back 300 s chunks).
+	Mode           string `toml:"mode"`
+	WindowSeconds  int    `toml:"window_seconds"`   // Window length for the summary model.
+	OverlapSeconds int    `toml:"overlap_seconds"`  // Overlap between consecutive windows.
+	SnapWindowMs   int    `toml:"snap_window_ms"`   // Max distance to move a boundary to a cut, speech gap or silence.
+	SeamMergeMs    int    `toml:"seam_merge_ms"`    // Boundaries from neighbouring windows closer than this are merged.
+	MinSegmentMs   int    `toml:"min_segment_ms"`   // Boundaries that would create shorter segments are dropped.
+	SceneThreshold string `toml:"scene_threshold"`  // ffmpeg scene-change score for cut detection.
+	SilenceNoiseDb int    `toml:"silence_noise_db"` // silencedetect noise floor in dB (negative).
+	SilenceMinMs   int    `toml:"silence_min_ms"`   // Minimum silence and speech-gap length used as a candidate.
+}
+
 // Config represents the overall configuration for the application.
 type Config struct {
 	Application struct {
@@ -141,6 +169,8 @@ type Config struct {
 	AgentModels        map[string]VertexAiLLMModel       `toml:"agent_models"`          // Vertex AI LLM models configuration.
 	Categories         map[string]Category               `toml:"categories"`            // A list of category definitions and LLM overrides.
 	ContentType        ContentType                       `toml:"content_type"`          // Content type configuration.
+	Transcription      Transcription                     `toml:"transcription"`         // Optional transcript step.
+	Segmentation       Segmentation                      `toml:"segmentation"`          // Segmentation strategy.
 }
 
 func (c *Config) Replace(newConfig *Config) {
@@ -153,6 +183,8 @@ func (c *Config) Replace(newConfig *Config) {
 	c.AgentModels = newConfig.AgentModels
 	c.Categories = newConfig.Categories
 	c.ContentType = newConfig.ContentType
+	c.Transcription = newConfig.Transcription
+	c.Segmentation = newConfig.Segmentation
 }
 
 // NewConfig creates a new Config instance with initialized maps.

@@ -105,6 +105,16 @@ main() {
     info "Low-resolution file not found, skipping: ${low_res_uri}"
   fi
 
+  # Derived data written by the analysis job (transcript, boundary candidates)
+  local kind
+  for kind in transcripts boundaries; do
+    local derived_uri="gs://${low_res_bucket}/_derived/${kind}/${media_file_name}.json"
+    if gcloud storage objects list --stat --fetch-encrypted-object-hashes "${derived_uri}" >/dev/null 2>&1; then
+      info "Deleting derived file: ${derived_uri}"
+      gcloud storage rm "${derived_uri}"
+    fi
+  done
+
   info "Cleanup for '${media_file_name}' completed successfully."
 }
 

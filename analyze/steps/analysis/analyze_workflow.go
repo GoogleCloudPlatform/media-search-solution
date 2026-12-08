@@ -19,6 +19,7 @@ package main
 
 import (
 	"log"
+	"strings"
 
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
 )
@@ -28,11 +29,21 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if strings.HasPrefix(genaiRunConfig.BasicRunConfig.InputFile, common.DerivedPrefix) {
+		log.Printf("Skipping derived object %s", genaiRunConfig.BasicRunConfig.InputFile)
+		return
+	}
 	get_content_length(&genaiRunConfig.BasicRunConfig)
+	if genaiRunConfig.CloudConfig.Segmentation.Mode == SegmentationModeWindowed || genaiRunConfig.CloudConfig.Transcription.Enabled {
+		get_media_probe(&genaiRunConfig.BasicRunConfig)
+		get_boundary_candidates(genaiRunConfig)
+	}
+	if genaiRunConfig.CloudConfig.Transcription.Enabled {
+		get_transcript(genaiRunConfig)
+	}
 	get_content_type(genaiRunConfig)
 	get_content_summary(genaiRunConfig)
 	get_segment_summaries(genaiRunConfig)
 	persist_analysis_result(genaiRunConfig)
 	generate_embeddings(genaiRunConfig)
-
 }

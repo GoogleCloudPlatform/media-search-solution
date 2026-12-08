@@ -52,6 +52,10 @@ type Media struct {
 	Rating          string        `json:"rating,omitempty" bigquery:"rating"`
 	Cast            []*CastMember `json:"cast,omitempty" bigquery:"cast"`
 	Segments        []*Segment    `json:"segments,omitempty" bigquery:"segments"`
+	// FrameRate is the probed video frame rate as a rational string, e.g. "24000/1001".
+	FrameRate string `json:"frame_rate,omitempty" bigquery:"frame_rate"`
+	// TranscriptUri points to the stored word-level transcript JSON, if one was made.
+	TranscriptUri string `json:"transcript_uri,omitempty" bigquery:"transcript_uri"`
 }
 
 func NewMedia(fileName string) *Media {
@@ -74,6 +78,15 @@ type Segment struct {
 	Start            string `json:"start" bigquery:"start"`
 	End              string `json:"end" bigquery:"end"`
 	Script           string `json:"script" bigquery:"script"`
+	// StartMs/EndMs are exact, frame-aligned boundaries in milliseconds when the
+	// windowed segmentation produced them; Start/End stay HH:MM:SS for compatibility.
+	StartMs int64 `json:"start_ms,omitempty" bigquery:"start_ms"`
+	EndMs   int64 `json:"end_ms,omitempty" bigquery:"end_ms"`
+	// BoundarySource records what the segment start was snapped to: cut, cut+gap,
+	// gap, silence, model (no candidate nearby) or start.
+	BoundarySource string `json:"boundary_source,omitempty" bigquery:"boundary_source"`
+	// Transcript is the speech inside the segment, if a transcript was made.
+	Transcript string `json:"transcript,omitempty" bigquery:"transcript"`
 }
 
 // CastMember is a mapping object from a character to an actor
