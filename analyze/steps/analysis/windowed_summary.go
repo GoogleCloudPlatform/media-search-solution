@@ -1,0 +1,251 @@
+// Copyright 2026 Google, LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+// Windowed segmentation: the summary model runs on overlapping windows (with
+// the window's transcript in the prompt); boundaries are kept only from each
+// window's core, snapped to cuts / speech gaps / silences, merged across seams,
+// and stored with frame-accurate millisecond times.
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
+	"github.com/GoogleCloudPlatform/media-search-solution/pkg/cloud"
+	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
+)
+
+// SegmentationModeWindowed is the [segmentation] mode that runs the summary
+// model on overlapping windows and snaps boundaries to cuts, gaps and silences.
+const SegmentationModeWindowed = "windowed"
+
+// WindowConfig is one summary-model call in windowed mode.
+type WindowConfig struct {
+	ContentSummaryConfig
+	Window Window
+	Multi  bool   // more than one window: clip the video to the window
+	Suffix string // transcript block for the window
+}
+
+func (c WindowConfig) getStepKey() string {
+	return fmt.Sprintf("%s_w_%d_%d", common.CONTENT_SUMMARY_STEP, c.Window.StartSec, c.Window.EndSec)
+}
+func (c WindowConfig) getLength() int          { return c.Window.EndSec - c.Window.StartSec }
+func (c WindowConfig) getLengthStr() string    { return fmt.Sprint(c.getLength()) }
+func (c WindowConfig) isChunk() bool           { return c.Multi }
+func (c WindowConfig) getStartOffsetSec() int  { return c.Window.StartSec }
+func (c WindowConfig) getEndOffsetSec() int    { return c.Window.EndSec }
+func (c WindowConfig) getPromptSuffix() string { return c.Suffix }
+
+func segmentationDefaults(s cloud.Segmentation) cloud.Segmentation {
+	if s.WindowSeconds <= 0 {
+		s.WindowSeconds = 300
+	}
+	if s.OverlapSeconds <= 0 || s.OverlapSeconds >= s.WindowSeconds {
+		s.OverlapSeconds = 60
+	}
+	if s.SnapWindowMs <= 0 {
+		s.SnapWindowMs = 1500
+	}
+	if s.SeamMergeMs <= 0 {
+		s.SeamMergeMs = 4000
+	}
+	if s.MinSegmentMs <= 0 {
+		s.MinSegmentMs = 2000
+	}
+	if s.SilenceMinMs <= 0 {
+		s.SilenceMinMs = 300
+	}
+	if s.SilenceNoiseDb >= 0 {
+		// 0 dB (an omitted key) would classify the whole track as silence.
+		s.SilenceNoiseDb = -35
+	}
+	if _, err := strconv.ParseFloat(s.SceneThreshold, 64); err != nil {
+		s.SceneThreshold = "0.3"
+	}
+	return s
+}
+
+// transcriptionDefaults fills in values an older config may not set.
+func transcriptionDefaults(t cloud.Transcription) cloud.Transcription {
+	if t.Model == "" {
+		t.Model = "gemini-3.5-transcribe"
+	}
+	if t.MaxChunkSeconds <= 0 {
+		t.MaxChunkSeconds = 840
+	}
+	if t.OverlapSeconds < 0 || t.OverlapSeconds >= t.MaxChunkSeconds {
+		t.OverlapSeconds = 15
+	}
+	return t
+}
+
+func get_content_summary_windowed(genaiRunConfig *common.GenaiRunConfig, base *ContentSummaryConfig) {
+	cfg := &genaiRunConfig.BasicRunConfig
+	seg := segmentationDefaults(genaiRunConfig.CloudConfig.Segmentation)
+	utts, _ := loadTranscript(cfg)
+	windows := planWindows(base.ContentLength, seg.WindowSeconds, seg.OverlapSeconds)
+	configs := make([]*WindowConfig, len(windows))
+	for i, w := range windows {
+		configs[i] = &WindowConfig{
+			ContentSummaryConfig: *base,
+			Window:               w,
+			Multi:                len(windows) > 1,
+		}
+		if utts != nil {
+			configs[i].Suffix = transcriptPromptBlock(utts, int64(w.StartSec)*1000, int64(w.EndSec)*1000, false)
+		}
+	}
+	// Windows are independent: run them in parallel (each is its own resumable step).
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+	for _, c := range configs {
+		wg.Add(1)
+		go func(c *WindowConfig) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			get_content_summary_dynamic(genaiRunConfig, c)
+		}(c)
+	}
+	wg.Wait()
+
+	step, err := common.NewGenaiStepConfig(common.CONTENT_SUMMARY_STEP, genaiRunConfig, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	step.StepLogic = func() (string, error) {
+		return consolidateWindows(genaiRunConfig, configs, utts, seg)
+	}
+	step.RunStep()
+}
+
+func consolidateWindows(genaiRunConfig *common.GenaiRunConfig, configs []*WindowConfig, utts []Utterance, seg cloud.Segmentation) (string, error) {
+	cfg := &genaiRunConfig.BasicRunConfig
+	keys := make([]string, len(configs))
+	for i, c := range configs {
+		keys[i] = c.getStepKey()
+	}
+	outputs := cfg.GetStepsOutput(keys)
+
+	probe, err := loadProbe(cfg)
+	if err != nil {
+		return "", err
+	}
+	fps := probe.fps()
+	var cand CandidateData
+	if err := readDerived(cfg, derivedObject("boundaries", cfg), &cand); err != nil {
+		log.Printf("Warning: no boundary candidates (%v); boundaries keep model times", err)
+	}
+	cands := buildCandidates(cand.CutsMs, cand.Silences, utts, int64(seg.SilenceMinMs), probe.DurationMs, fps)
+
+	windows := make([]Window, len(configs))
+	summaries := make([]*model.MediaSummary, len(configs))
+	for i, c := range configs {
+		windows[i] = c.Window
+		summaries[i] = &model.MediaSummary{}
+		if err := json.Unmarshal([]byte(outputs[c.getStepKey()]), summaries[i]); err != nil {
+			return "", fmt.Errorf("window %d-%d: %w", c.Window.StartSec, c.Window.EndSec, err)
+		}
+	}
+	out, stats := mergeWindowSummaries(windows, summaries, cands, seg, fps, probe.DurationMs, configs[0].ContentLength)
+	b, err := json.Marshal(out)
+	if err != nil {
+		return "", err
+	}
+	log.Printf("Windowed segmentation: %d windows, %d raw boundaries, %d segments, snapped %v", len(windows), stats.raw, len(out.SegmentTimeStamps), stats.kinds)
+	return string(b), nil
+}
+
+type mergeStats struct {
+	raw   int
+	kinds map[string]int
+}
+
+// mergeWindowSummaries combines per-window summaries into one: metadata from
+// the first window, cast de-duplicated across windows, and segment boundaries
+// taken from each window's core, snapped, seam-merged and turned into spans.
+func mergeWindowSummaries(windows []Window, summaries []*model.MediaSummary, cands []Candidate, seg cloud.Segmentation, fps FrameRate, durationMs int64, contentLenSec int) (model.MediaSummary, mergeStats) {
+	castSeen := map[string]bool{}
+	var cast []*model.CastMember
+	var raw []Boundary
+	for i, obj := range summaries {
+		w := windows[i]
+		for _, m := range obj.Cast {
+			k := strings.ToLower(m.ActorName + "|" + m.CharacterName)
+			if !castSeen[k] {
+				castSeen[k] = true
+				cast = append(cast, m)
+			}
+		}
+		for j, ts := range obj.SegmentTimeStamps {
+			if j == 0 {
+				continue
+			}
+			sec, err := timeToSeconds(ts.Start)
+			if err != nil {
+				continue
+			}
+			abs := w.StartSec + sec
+			if abs < w.CoreStartSec || abs >= w.CoreEndSec {
+				continue // outside this window's core: the neighbour owns it
+			}
+			ms, kind, dist := snapBoundary(int64(abs)*1000, cands, int64(seg.SnapWindowMs), fps)
+			raw = append(raw, Boundary{Ms: ms, Window: i, Kind: kind, SnapDist: dist})
+		}
+	}
+	bs := mergeBoundaries(raw, int64(seg.SeamMergeMs), int64(seg.MinSegmentMs), durationMs)
+
+	out := *summaries[0]
+	out.Cast = cast
+	out.LengthInSeconds = contentLenSec
+	out.SegmentTimeStamps = buildTimeSpans(bs, durationMs)
+	stats := mergeStats{raw: len(raw), kinds: map[string]int{}}
+	for _, x := range bs {
+		stats.kinds[x.Kind]++
+	}
+	return out, stats
+}
+
+// buildTimeSpans turns sorted boundaries into contiguous spans covering [0, durationMs].
+func buildTimeSpans(bs []Boundary, durationMs int64) []*model.TimeSpan {
+	starts := []Boundary{{Ms: 0, Kind: KindStart}}
+	starts = append(starts, bs...)
+	spans := make([]*model.TimeSpan, 0, len(starts))
+	for i, s := range starts {
+		end := durationMs
+		if i+1 < len(starts) {
+			end = starts[i+1].Ms
+		}
+		spans = append(spans, &model.TimeSpan{
+			Start:   formatHHMMSS(s.Ms),
+			End:     formatHHMMSS(end),
+			StartMs: s.Ms,
+			EndMs:   end,
+			Source:  s.Kind,
+		})
+	}
+	return spans
+}
+
+// formatHHMMSS renders ms as HH:MM:SS, truncating sub-second precision.
+func formatHHMMSS(ms int64) string {
+	return convertIntSecondsToHHMMSS(int(ms / 1000))
+}

@@ -15,7 +15,7 @@
 # Author: rrmcguinness (Ryan McGuinness)
 #         kingman (Charlie Wang)
 
-load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "cloud",
@@ -42,5 +42,15 @@ go_library(
         "@io_opentelemetry_go_otel_metric//:metric",
         "@org_golang_google_genai//:genai",
         "@org_golang_x_time//rate",
+    ],
+)
+
+go_test(
+    name = "cloud_test",
+    srcs = ["utils_test.go"],
+    embed = [":cloud"],
+    deps = [
+        "@io_opentelemetry_go_otel_metric//noop",
+        "@org_golang_google_genai//:genai",
     ],
 )

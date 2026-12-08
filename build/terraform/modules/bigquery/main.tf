@@ -182,8 +182,38 @@ resource "google_bigquery_table" "media_ds_media" {
                 "name": "script",
                 "type": "STRING",
                 "mode": "NULLABLE"
+            },
+            {
+                "name": "start_ms",
+                "type": "INTEGER",
+                "mode": "NULLABLE"
+            },
+            {
+                "name": "end_ms",
+                "type": "INTEGER",
+                "mode": "NULLABLE"
+            },
+            {
+                "name": "boundary_source",
+                "type": "STRING",
+                "mode": "NULLABLE"
+            },
+            {
+                "name": "transcript",
+                "type": "STRING",
+                "mode": "NULLABLE"
             }
         ]
+    },
+    {
+        "name": "frame_rate",
+        "type": "STRING",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "transcript_uri",
+        "type": "STRING",
+        "mode": "NULLABLE"
     }
 ]
 EOF

@@ -29,6 +29,13 @@ const (
 	SEGMENT_SUMMARY_STEP_PREFIX = "ims_segment_summary_"
 	PERSIST_STEP                = "ims_persist"
 	EMBEDDING_STEP              = "ims_generate_embeddings"
+	MEDIA_PROBE_STEP            = "ims_media_probe"
+	TRANSCRIPT_STEP             = "ims_transcript"
+	BOUNDARY_CANDIDATES_STEP    = "ims_boundary_candidates"
+
+	// DerivedPrefix is the object prefix (in the analyzed media's bucket) for
+	// data the analysis job writes itself. Objects under it are never analyzed.
+	DerivedPrefix = "_derived/"
 )
 
 type RunConfig struct {

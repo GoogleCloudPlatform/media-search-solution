@@ -32,17 +32,17 @@ const (
 	SEGMENT_SUMMARY_STEP_MODEL = "creative-flash"
 )
 
-func get_segment_summary(genaiRunConfig *common.GenaiRunConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int) (string, error) {
+func get_segment_summary(genaiRunConfig *common.GenaiRunConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance) (string, error) {
 	stepConfig, err := common.NewGenaiStepConfig(getSegmentSummaryStepKey(segmentSequenceNumber), genaiRunConfig, nil)
 	if err != nil {
 		return "", err
 	}
 
-	stepConfig.StepLogic = getSegmentSummaryLogicFunc(stepConfig, mediaSummary, contentType, segmentSequenceNumber)
+	stepConfig.StepLogic = getSegmentSummaryLogicFunc(stepConfig, mediaSummary, contentType, segmentSequenceNumber, utts)
 	return stepConfig.StepLogic()
 }
 
-func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int) func() (string, error) {
+func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance) func() (string, error) {
 
 	return func() (string, error) {
 		prompt, err := generateSegmentSummaryPrompt(config, mediaSummary, contentType, segmentSequenceNumber)
@@ -68,6 +68,18 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 			StartOffset:       startOffset,
 			EndOffset:         endOffset,
 			Schema:            model.NewSegmentExtractorSchema(),
+		}
+		if segmentTimeSpan.EndMs > 0 {
+			// Windowed segmentation: frame-accurate clip and the segment's transcript.
+			generateContentConfig.StartOffsetMs = segmentTimeSpan.StartMs
+			generateContentConfig.EndOffsetMs = segmentTimeSpan.EndMs
+		}
+		if utts != nil {
+			s, e := int64(startOffset)*1000, int64(endOffset)*1000
+			if segmentTimeSpan.EndMs > 0 {
+				s, e = segmentTimeSpan.StartMs, segmentTimeSpan.EndMs
+			}
+			generateContentConfig.Prompt += transcriptPromptBlock(utts, s, e, true)
 		}
 
 		return config.GenerateContentWithClippingInterval(generateContentConfig)

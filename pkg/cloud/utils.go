@@ -83,6 +83,12 @@ func LoadConfig(baseConfig interface{}) {
 	}
 }
 
+// ContentGenerator is the model call GenerateMultiModalResponse needs;
+// *QuotaAwareGenerativeAIModel implements it.
+type ContentGenerator interface {
+	GenerateContent(ctx context.Context, systemInstruction string, cacheName string, contents []*genai.Content, outputSchema *genai.Schema) (*genai.GenerateContentResponse, error)
+}
+
 // GenerateMultiModalResponse A GenAI helper function for executing multi-modal requests with a retry limit.
 func GenerateMultiModalResponse(
 	ctx context.Context,
@@ -90,14 +96,21 @@ func GenerateMultiModalResponse(
 	outputTokenCounter metric.Int64Counter,
 	retryCounter metric.Int64Counter,
 	tryCount int,
-	model *QuotaAwareGenerativeAIModel,
+	model ContentGenerator,
 	systemInstruction string,
 	cacheName string,
 	contents []*genai.Content,
 	outputSchema *genai.Schema) (value string, err error) {
 	resp, err := model.GenerateContent(ctx, systemInstruction, cacheName, contents, outputSchema)
-	inputTokenCounter.Add(ctx, int64(resp.UsageMetadata.PromptTokenCount))
-	outputTokenCounter.Add(ctx, int64(resp.UsageMetadata.CandidatesTokenCount))
+	// Check the error before touching resp: on an API error (404, 429, 5xx)
+	// resp is nil and reading its usage metadata would panic instead of retrying.
+	if err == nil && resp == nil {
+		err = errors.New("empty response from model")
+	}
+	if err == nil && resp.UsageMetadata != nil {
+		inputTokenCounter.Add(ctx, int64(resp.UsageMetadata.PromptTokenCount))
+		outputTokenCounter.Add(ctx, int64(resp.UsageMetadata.CandidatesTokenCount))
+	}
 	if err != nil {
 		if tryCount < MaxRetries {
 			retryCounter.Add(ctx, 1)

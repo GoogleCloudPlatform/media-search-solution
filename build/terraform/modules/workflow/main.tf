@@ -168,7 +168,9 @@ resource "google_cloud_run_v2_job" "media_analysis_job" {
         }
       }
       service_account = var.media_search_service_account_email
-      timeout         = "3600s"
+      # A 94-minute film takes about 50 minutes with transcription; allow longer
+      # media to finish in one attempt (steps also resume on a retry).
+      timeout         = "10800s"
     }
   }
 }
@@ -187,6 +189,12 @@ resource "google_workflows_workflow" "analyze_workflow" {
       - init:
           assign:
             - input_file: $${event.data.bucket + "/" + event.data.name}
+      # The analysis job writes derived data (transcripts, boundary candidates)
+      # under _derived/ in this bucket; don't analyze those objects.
+      - skip_derived:
+          switch:
+            - condition: $${text.match_regex(event.data.name, "^_derived/")}
+              return: "skipped derived object"
       - run_job:
           call: googleapis.run.v1.namespaces.jobs.run
           args:

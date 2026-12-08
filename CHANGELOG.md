@@ -9,16 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Segmentation:** media is segmented on overlapping 5-minute windows instead of back-to-back 300-second chunks, so window edges no longer force segment breaks. Boundaries from neighbouring windows are merged at the seams and snapped to the nearest shot cut, pause between utterances or silence. Segment times are frame-accurate milliseconds (`start_ms`, `end_ms`) and never run past the end of the video. Set `[segmentation] mode = "chunked"` for the previous behaviour.
+- **Media IDs** are derived from the analyzed object name instead of the model-generated title, so two files that get the same title no longer share an ID.
+
 - **Models:** All agent models now use `gemini-3.8-flash` (previously `gemini-2.5-flash` / `gemini-2.5-pro`; `critical-pro` was mislabeled and pointed at `gemini-2.5-flash`).
 - **Embeddings:** Default embedding model is now `gemini-embedding-2` with a new `output_dimensionality` setting (default `768`, matching the previous `text-embedding-005` vector size). Existing deployments must re-embed: see "Upgrading an Existing Deployment to a New Embedding Model" in the README.
 - **Search:** `VECTOR_SEARCH` is restricted to embeddings from the configured model (`model_name`), so vectors from different models are never compared.
 
 ### Added
 
+- **Transcript step:** word-level transcript of the speech with `gemini-3.5-transcribe` (chunked for media over 14 minutes, deterministic checks for broken or out-of-range word times), stored under `_derived/transcripts/` and used as context for segmentation and segment descriptions. Enabled by default; set `[transcription] enabled = false` to turn it off.
+- New BigQuery columns: `frame_rate`, `transcript_uri`, and per segment `start_ms`, `end_ms`, `boundary_source`, `transcript`. Re-run Terraform when upgrading.
 - `tools/reembed`: idempotent backfill of segment embeddings for a new embedding model.
 
 ### Fixed
 
+- A Gemini API error (404, 429, 5xx) no longer panics the analysis job; the request is retried.
+- Step-state metadata updates retry with backoff when GCS limits object mutations.
+- The media analysis job timeout is 3 hours (was 1 hour) so long media with transcription finishes in one attempt.
+- The analysis workflow skips objects under `_derived/`; previously any object written to the low-resolution bucket (for example an audio file) was analyzed.
 - Embedding persistence dropped the final partial batch for media with more than 100 segments.
 - Segment timestamp validation now accepts `MM:SS` in addition to `HH:MM:SS` (returned by newer models for short clips).
 - Search no longer loops forever on a BigQuery iterator error.

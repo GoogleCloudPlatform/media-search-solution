@@ -40,6 +40,9 @@ go_library(
 
 go_test(
     name = "common_test",
-    srcs = ["command_step_config_test.go"],
+    srcs = [
+        "command_step_config_test.go",
+        "genai_step_config_test.go",
+    ],
     embed = [":common"],
 )

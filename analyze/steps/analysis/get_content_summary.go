@@ -44,6 +44,7 @@ type ContentSummaryConfigAPI interface {
 	isChunk() bool
 	getStartOffsetSec() int
 	getEndOffsetSec() int
+	getPromptSuffix() string
 }
 
 type ContentSummaryConfig struct {
@@ -77,6 +78,10 @@ func (c ContentSummaryConfig) getStartOffsetSec() int {
 
 func (c ContentSummaryConfig) getEndOffsetSec() int {
 	return c.ContentLength
+}
+
+func (c ContentSummaryConfig) getPromptSuffix() string {
+	return ""
 }
 
 type ChunkConfig struct {
@@ -123,6 +128,10 @@ func get_content_summary(genaiRunConfig *common.GenaiRunConfig) {
 	contentSummaryConfig, err := getContentSummaryConfig(genaiRunConfig)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if genaiRunConfig.CloudConfig.Segmentation.Mode == SegmentationModeWindowed {
+		get_content_summary_windowed(genaiRunConfig, contentSummaryConfig)
+		return
 	}
 	if contentSummaryConfig.ContentLength > CHUNK_LENGTH_SEC && contentSummaryConfig.ContentLength-CHUNK_LENGTH_SEC > 60 {
 		chunkConfigs := make([]*ChunkConfig, 0)
@@ -273,6 +282,7 @@ func doSummaryGeneration(config *common.GenaiStepConfig, summaryConfig ContentSu
 	if err != nil {
 		return "", err
 	}
+	prompt += summaryConfig.getPromptSuffix()
 
 	generateContentConfig := &common.GenerateContentConfig{
 		ModelName:         CONTENT_SUMMARY_STEP_MODEL,

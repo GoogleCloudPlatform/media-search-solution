@@ -47,7 +47,19 @@ type GenerateContentConfig struct {
 	Prompt            string
 	StartOffset       int
 	EndOffset         int
-	Schema            *genai.Schema
+	// StartOffsetMs/EndOffsetMs override StartOffset/EndOffset (seconds) when
+	// EndOffsetMs > 0, for frame-accurate clipping intervals.
+	StartOffsetMs int64
+	EndOffsetMs   int64
+	Schema        *genai.Schema
+}
+
+// clipInterval returns the clipping interval of the request.
+func (c *GenerateContentConfig) clipInterval() (time.Duration, time.Duration) {
+	if c.EndOffsetMs > 0 {
+		return time.Duration(c.StartOffsetMs) * time.Millisecond, time.Duration(c.EndOffsetMs) * time.Millisecond
+	}
+	return time.Duration(c.StartOffset) * time.Second, time.Duration(c.EndOffset) * time.Second
 }
 
 func NewGenaiStepConfig(stepKey string, genaiRunConfig *GenaiRunConfig, stepLogic func() (string, error)) (*GenaiStepConfig, error) {
@@ -71,8 +83,12 @@ func getContentCacheMetaDataKey(modelName string, systemInstructionCacheId strin
 	return fmt.Sprintf("%s_%s_%s", "ims_genai_cache", modelName, systemInstructionCacheId)
 }
 
-func getContentCacheMetaDataKeyWithChunk(modelName string, systemInstructionCacheId string, startOffsetSec int, endOffsetSec int) string {
-	return fmt.Sprintf("%s_%s_%s_%d_%d", "ims_genai_cache", modelName, systemInstructionCacheId, startOffsetSec, endOffsetSec)
+func getContentCacheMetaDataKeyWithChunk(modelName string, systemInstructionCacheId string, start time.Duration, end time.Duration) string {
+	if start%time.Second == 0 && end%time.Second == 0 {
+		// Whole seconds keep the key format of earlier releases.
+		return fmt.Sprintf("%s_%s_%s_%d_%d", "ims_genai_cache", modelName, systemInstructionCacheId, int(start.Seconds()), int(end.Seconds()))
+	}
+	return fmt.Sprintf("%s_%s_%s_%dms_%dms", "ims_genai_cache", modelName, systemInstructionCacheId, start.Milliseconds(), end.Milliseconds())
 }
 
 func getSystemInstructionCacheId(systemInstruction *genai.Content) string {
@@ -130,16 +146,13 @@ func (config *GenaiStepConfig) persistGenaiContentCache(cachedContent *genai.Cac
 	}
 }
 
-func (config *GenaiStepConfig) getGenaiContentCacheWithChunk(modelName string, systemInstruction *genai.Content, startOffsetSec int, endOffsetSec int) (*genai.CachedContent, error) {
+func (config *GenaiStepConfig) getGenaiContentCacheWithChunk(modelName string, systemInstruction *genai.Content, startOffset time.Duration, endOffset time.Duration) (*genai.CachedContent, error) {
 	systemInstructionCacheId := getSystemInstructionCacheId(systemInstruction)
-	cacheMetaDataKey := getContentCacheMetaDataKeyWithChunk(modelName, systemInstructionCacheId, startOffsetSec, endOffsetSec)
+	cacheMetaDataKey := getContentCacheMetaDataKeyWithChunk(modelName, systemInstructionCacheId, startOffset, endOffset)
 	cachedContent := config.loadGenaiContentCacheFromMetadata(cacheMetaDataKey)
 	if cachedContent != nil {
 		return cachedContent, nil
 	}
-
-	startOffset := time.Duration(startOffsetSec) * time.Second
-	endOffset := time.Duration(endOffsetSec) * time.Second
 
 	contents := []*genai.Content{
 		{Parts: []*genai.Part{
@@ -240,11 +253,12 @@ func (config *GenaiStepConfig) GenerateContentWithClippingInterval(generateConte
 			Role: genai.RoleUser},
 	}
 
+	startOffset, endOffset := generateContentConfig.clipInterval()
 	genaiContentCache, _ := config.getGenaiContentCacheWithChunk(
 		generateContentConfig.ModelName,
 		genai.NewContentFromText(generateContentConfig.SystemInstruction, genai.RoleUser),
-		generateContentConfig.StartOffset,
-		generateContentConfig.EndOffset)
+		startOffset,
+		endOffset)
 
 	var contentCacheName string
 	var systemInstruction string
@@ -258,8 +272,8 @@ func (config *GenaiStepConfig) GenerateContentWithClippingInterval(generateConte
 				MIMEType: GENAI_INPUT_FILE_TYPE,
 			},
 			VideoMetadata: &genai.VideoMetadata{
-				StartOffset: time.Duration(generateContentConfig.StartOffset) * time.Second,
-				EndOffset:   time.Duration(generateContentConfig.EndOffset) * time.Second,
+				StartOffset: startOffset,
+				EndOffset:   endOffset,
 			},
 		})
 		contentCacheName = ""
