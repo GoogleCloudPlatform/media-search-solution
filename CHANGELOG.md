@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A Gemini API error (404, 429, 5xx) no longer panics the analysis job; the request is retried.
 - Step-state metadata updates retry with backoff when GCS limits object mutations.
+- The media analysis job timeout is 3 hours (was 1 hour) so long media with transcription finishes in one attempt.
 - The analysis workflow skips objects under `_derived/`; previously any object written to the low-resolution bucket (for example an audio file) was analyzed.
 - Embedding persistence dropped the final partial batch for media with more than 100 segments.
 - Segment timestamp validation now accepts `MM:SS` in addition to `HH:MM:SS` (returned by newer models for short clips).

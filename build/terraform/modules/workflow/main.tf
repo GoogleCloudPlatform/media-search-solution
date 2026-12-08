@@ -168,7 +168,9 @@ resource "google_cloud_run_v2_job" "media_analysis_job" {
         }
       }
       service_account = var.media_search_service_account_email
-      timeout         = "3600s"
+      # A 94-minute film takes about 50 minutes with transcription; allow longer
+      # media to finish in one attempt (steps also resume on a retry).
+      timeout         = "10800s"
     }
   }
 }
