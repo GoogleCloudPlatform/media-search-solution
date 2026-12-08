@@ -15,6 +15,7 @@
 package main
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -22,64 +23,92 @@ import (
 )
 
 func TestPlanAudioChunks(t *testing.T) {
-	if got := planAudioChunks(600_000, 840_000, 15_000, nil); len(got) != 1 || got[0] != (Interval{0, 600_000}) {
-		t.Fatalf("short media: got %v", got)
+	tests := []struct {
+		name                   string
+		duration, max, overlap int64
+		silences               []Interval
+		want                   []Interval
+	}{
+		{"short media is one chunk", 600_000, 840_000, 15_000, nil, []Interval{{0, 600_000}}},
+		{"max <= overlap is one chunk", 2_000_000, 10_000, 10_000, nil, []Interval{{0, 2_000_000}}},
+		{
+			"no silences: cut at the target, 15 s overlaps", 2_000_000, 840_000, 15_000, nil,
+			[]Interval{{0, 840_000}, {825_000, 1_665_000}, {1_650_000, 2_000_000}},
+		},
+		{
+			"longest silence in the minute before the target wins", 2_000_000, 840_000, 15_000,
+			[]Interval{{790_000, 800_000}, {826_000, 826_400}, {700_000, 760_000}}, // the 60 s silence is too early
+			[]Interval{{0, 802_500}, {787_500, 1_627_500}, {1_612_500, 2_000_000}},
+		},
+		{"negative overlap is treated as zero", 1_000_000, 600_000, -5_000, nil, []Interval{{0, 600_000}, {600_000, 1_000_000}}},
 	}
-	// 94 min with no silences: cuts at the targets, every chunk <= max, overlaps of 15 s.
-	d := int64(5_643_000)
-	got := planAudioChunks(d, 840_000, 15_000, nil)
-	if got[0].StartMs != 0 || got[len(got)-1].EndMs != d {
-		t.Fatalf("chunks don't cover the media: %v", got)
-	}
-	for i, c := range got {
-		if c.EndMs-c.StartMs > 840_000 {
-			t.Errorf("chunk %d too long: %v", i, c)
-		}
-		if i > 0 && got[i-1].EndMs-c.StartMs != 15_000 {
-			t.Errorf("overlap %d = %d ms, want 15000", i, got[i-1].EndMs-c.StartMs)
-		}
-	}
-	// A long silence 30 s before the target wins.
-	sil := []Interval{{790_000, 800_000}, {826_000, 826_400}}
-	got = planAudioChunks(2_000_000, 840_000, 15_000, sil)
-	if mid := (got[0].EndMs + got[1].StartMs) / 2; mid != 795_000 {
-		t.Errorf("first cut at %d, want 795000 (longest silence)", mid)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := planAudioChunks(tc.duration, tc.max, tc.overlap, tc.silences)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("planAudioChunks(%d, %d, %d, %v) = %v, want %v", tc.duration, tc.max, tc.overlap, tc.silences, got, tc.want)
+			}
+		})
 	}
 }
 
-func TestStitchChunksKeepsEachSideOfMidpointAndDropsDuplicates(t *testing.T) {
+func TestPlanAudioChunksLongFilm(t *testing.T) {
+	const d = 5_643_000 // 94 min
+	got := planAudioChunks(d, 840_000, 15_000, nil)
+	if got[0].StartMs != 0 || got[len(got)-1].EndMs != d {
+		t.Fatalf("planAudioChunks(%d, ...) = %v, want chunks covering [0, %d]", d, got, d)
+	}
+	for i, c := range got {
+		if c.EndMs-c.StartMs > 840_000 {
+			t.Errorf("planAudioChunks(%d, ...)[%d] = %v, longer than 840000 ms", d, i, c)
+		}
+	}
+}
+
+func TestStitchChunks(t *testing.T) {
 	chunks := []Interval{{0, 100_000}, {85_000, 200_000}} // seam midpoint 92.5 s
 	words := [][]Word{
-		{{Text: "a", StartMs: 90_000}, {Text: "b", StartMs: 92_400}, {Text: "c", StartMs: 95_000}},
-		{{Text: "b", StartMs: 92_450}, {Text: "c", StartMs: 95_010}, {Text: "d", StartMs: 99_000}},
+		{{Text: "a", StartMs: 90_000, EndMs: 90_100}, {Text: "b", StartMs: 92_400, EndMs: 92_450}, {Text: "c", StartMs: 95_000, EndMs: 95_100}},
+		{{Text: "B", StartMs: 92_450, EndMs: 92_500}, {Text: "b", StartMs: 92_550, EndMs: 92_600}, {Text: "d", StartMs: 99_000, EndMs: 99_100}, {Text: "bad", StartMs: -1, EndMs: 99_000}},
 	}
-	var r GuardReport
-	got := stitchChunks(chunks, words, &r)
+	var report GuardReport
+	got := stitchChunks(chunks, words, &report)
 	var texts []string
 	for _, w := range got {
 		texts = append(texts, w.Text)
 	}
-	if strings.Join(texts, " ") != "a b c d" {
-		t.Fatalf("got %v", texts)
+	// "a b" from chunk 0 (before the midpoint); "b" at 92.55 s duplicates "b" at 92.4 s and is dropped; "d" from chunk 1.
+	if want := []string{"a", "b", "d"}; !slices.Equal(texts, want) {
+		t.Errorf("stitchChunks(...) words = %v, want %v", texts, want)
+	}
+	if report.Duplicates != 1 || report.BrokenTimes != 1 {
+		t.Errorf("stitchChunks(...) report = %+v, want Duplicates=1 BrokenTimes=1", report)
 	}
 }
 
 func TestApplyGuards(t *testing.T) {
 	var r GuardReport
 	in := []Word{
+		{Text: "clamped", StartMs: 9_900, EndMs: 10_300, Speaker: "spk:1"},
 		{Text: "ok", StartMs: 1000, EndMs: 1200, Speaker: "spk:0"},
 		{Text: "inverted", StartMs: 2000, EndMs: 1900},
 		{Text: "long", StartMs: 3000, EndMs: 7000},
 		{Text: "negative", StartMs: -5, EndMs: 10},
 		{Text: "late", StartMs: 10_000, EndMs: 10_100},
-		{Text: "clamped", StartMs: 9_900, EndMs: 10_300, Speaker: "spk:1"},
 	}
 	got := applyGuards(in, 10_000, &r)
-	if len(got) != 2 || got[1].EndMs != 10_000 {
-		t.Fatalf("got %+v", got)
+	want := []Word{{Text: "ok", StartMs: 1000, EndMs: 1200, Speaker: "spk:0"}, {Text: "clamped", StartMs: 9_900, EndMs: 10_000, Speaker: "spk:1"}}
+	if !slices.Equal(got, want) {
+		t.Errorf("applyGuards(...) = %+v, want %+v", got, want)
 	}
-	if r.BrokenTimes != 3 || r.PastEnd != 1 || r.Speakers != 2 || !r.TooLittleText {
-		t.Fatalf("report %+v", r)
+	if wantR := (GuardReport{BrokenTimes: 3, PastEnd: 1, Speakers: 2, TooLittleText: true}); r != wantR {
+		t.Errorf("applyGuards(...) report = %+v, want %+v", r, wantR)
+	}
+
+	var r2 GuardReport
+	applyGuards([]Word{{Text: "a", StartMs: 0, EndMs: 1}, {Text: "b", StartMs: 1, EndMs: 2}, {Text: "c", StartMs: 2, EndMs: 3}}, 10, &r2)
+	if r2.TooLittleText {
+		t.Errorf("applyGuards(3 words) report.TooLittleText = true, want false")
 	}
 }
 
@@ -92,56 +121,120 @@ func TestBuildUtterances(t *testing.T) {
 		{Text: "pause", StartMs: 1500, EndMs: 1600, Speaker: "b"},  // 500 ms gap
 	}
 	got := buildUtterances(w)
-	if len(got) != 4 || got[0].Text != "Hello there." || got[0].ID != "U1" || got[3].StartMs != 1500 {
-		t.Fatalf("got %+v", got)
+	want := []Utterance{
+		{ID: "U1", StartMs: 0, EndMs: 600, Speaker: "a", Text: "Hello there."},
+		{ID: "U2", StartMs: 800, EndMs: 900, Speaker: "a", Text: "New"},
+		{ID: "U3", StartMs: 900, EndMs: 1000, Speaker: "b", Text: "speaker"},
+		{ID: "U4", StartMs: 1500, EndMs: 1600, Speaker: "b", Text: "pause"},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("buildUtterances(...) = %+v, want %+v", got, want)
 	}
 }
 
-func TestTranscriptPromptBlockUsesRelativeTimes(t *testing.T) {
-	u := []Utterance{{StartMs: 61_500, EndMs: 62_000, Speaker: "spk:1", Text: "Hi"}}
-	got := transcriptPromptBlock(u, 60_000, 120_000, false)
-	if !strings.Contains(got, "[00:01.500-00:02.000] spk:1: Hi") {
-		t.Fatalf("got %q", got)
+func TestFormatClock(t *testing.T) {
+	for _, tc := range []struct {
+		ms   int64
+		want string
+	}{{1500, "00:01.500"}, {-20, "00:00.000"}, {3_725_250, "62:05.250"}} {
+		if got := formatClock(tc.ms); got != tc.want {
+			t.Errorf("formatClock(%d) = %q, want %q", tc.ms, got, tc.want)
+		}
 	}
-	if !strings.Contains(transcriptPromptBlock(nil, 0, 10, true), "no speech") {
-		t.Fatal("expected no-speech marker")
+}
+
+func TestTranscriptPromptBlock(t *testing.T) {
+	u := []Utterance{{StartMs: 61_500, EndMs: 62_000, Speaker: "spk:1", Text: "Hi"}, {StartMs: 119_000, EndMs: 125_000, Text: "Bye"}}
+	got := transcriptPromptBlock(u, 60_000, 120_000, false)
+	for _, want := range []string{"[00:01.500-00:02.000] spk:1: Hi", "[00:59.000-01:00.000] spk: Bye", "never end a scene"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("transcriptPromptBlock(..., 60000, 120000, false) = %q, want it to contain %q", got, want)
+		}
+	}
+	if got := transcriptPromptBlock(u, 60_000, 120_000, true); !strings.Contains(got, "quote spoken lines") {
+		t.Errorf("transcriptPromptBlock(..., forSegment=true) = %q, want the segment instruction", got)
+	}
+	if got := transcriptPromptBlock(nil, 0, 10, true); !strings.Contains(got, "no speech detected") {
+		t.Errorf("transcriptPromptBlock(nil, ...) = %q, want the no-speech marker", got)
+	}
+}
+
+func TestTranscriptText(t *testing.T) {
+	u := []Utterance{{StartMs: 0, EndMs: 1000, Text: "one"}, {StartMs: 1500, EndMs: 2500, Text: "two"}, {StartMs: 5000, EndMs: 6000, Text: "three"}}
+	if got, want := transcriptText(u, 900, 2000), "one two"; got != want {
+		t.Errorf("transcriptText(..., 900, 2000) = %q, want %q", got, want)
 	}
 }
 
 func TestWordsFromResponse(t *testing.T) {
-	resp := &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{Content: &genai.Content{Parts: []*genai.Part{{
-		AudioTranscription: &genai.Transcription{SpeakerLabel: "spk:0", Words: []*genai.WordInfo{
+	resp := &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{Content: &genai.Content{Parts: []*genai.Part{
+		{Text: "no transcription in this part"},
+		{AudioTranscription: &genai.Transcription{SpeakerLabel: "spk:0", Words: []*genai.WordInfo{
 			{Word: "Something's", StartOffset: "0.400s", EndOffset: "1.100s"},
+			nil,
 			{Word: "bad", StartOffset: "x", EndOffset: "2s"},
-		}},
-	}}}}}}
+		}}},
+	}}}}}
 	got := wordsFromResponse(resp, 60_000)
-	if len(got) != 2 || got[0].StartMs != 60_400 || got[0].EndMs != 61_100 || got[1].StartMs >= 0 {
-		t.Fatalf("got %+v", got)
+	want := []Word{
+		{Text: "Something's", StartMs: 60_400, EndMs: 61_100, Speaker: "spk:0"},
+		{Text: "bad", StartMs: -1, EndMs: 62_000, Speaker: "spk:0"},
 	}
-	if len(wordsFromResponse(&genai.GenerateContentResponse{Candidates: []*genai.Candidate{{}}}, 0)) != 0 {
-		t.Fatal("no content should give no words")
+	if !slices.Equal(got, want) {
+		t.Errorf("wordsFromResponse(..., 60000) = %+v, want %+v", got, want)
+	}
+	for _, r := range []*genai.GenerateContentResponse{nil, {}, {Candidates: []*genai.Candidate{{}}}} {
+		if got := wordsFromResponse(r, 0); len(got) != 0 {
+			t.Errorf("wordsFromResponse(%+v, 0) = %+v, want no words", r, got)
+		}
 	}
 }
 
 func TestParseProbe(t *testing.T) {
-	out := `{"streams":[{"codec_type":"video","r_frame_rate":"24000/1001"},{"codec_type":"audio","r_frame_rate":"0/0"}],"format":{"duration":"88.142993"}}`
-	p, err := parseProbe(out)
-	if err != nil || p.DurationMs != 88_142 || p.FrameRate != "24000/1001" || !p.HasAudio {
-		t.Fatalf("got %+v %v", p, err)
+	got, err := parseProbe(`{"streams":[{"codec_type":"video","r_frame_rate":"24000/1001"},{"codec_type":"audio","r_frame_rate":"0/0"}],"format":{"duration":"88.142993"}}`)
+	if want := (MediaProbe{DurationMs: 88_142, FrameRate: "24000/1001", HasAudio: true}); err != nil || got != want {
+		t.Errorf("parseProbe(video+audio) = %+v, %v, want %+v, nil", got, err, want)
 	}
-	if f := p.fps(); f.Num != 24000 || f.Den != 1001 {
-		t.Fatalf("fps %+v", f)
+	got, err = parseProbe(`{"streams":[{"codec_type":"video","r_frame_rate":"25/1"}],"format":{"duration":"10"}}`)
+	if err != nil || got.HasAudio {
+		t.Errorf("parseProbe(video only) = %+v, %v, want HasAudio=false", got, err)
+	}
+	for _, bad := range []string{`not json`, `{"format":{"duration":"n/a"}}`} {
+		if _, err := parseProbe(bad); err == nil {
+			t.Errorf("parseProbe(%q) error = nil, want an error", bad)
+		}
 	}
 }
 
-func TestParseCutsAndSilences(t *testing.T) {
-	cuts := parseCuts("[Parsed_showinfo_2 @ 0x1] n:0 pts:1 pts_time:12.512 duration\n... pts_time:40.04 x")
-	if len(cuts) != 2 || cuts[0] != 12_512 || cuts[1] != 40_040 {
-		t.Fatalf("cuts %v", cuts)
+func TestMediaProbeFps(t *testing.T) {
+	for _, tc := range []struct {
+		rate string
+		want FrameRate
+	}{{"24000/1001", FrameRate{24000, 1001}}, {"25/1", FrameRate{25, 1}}, {"", FrameRate{}}, {"25", FrameRate{}}, {"a/b", FrameRate{}}} {
+		if got := (MediaProbe{FrameRate: tc.rate}).fps(); got != tc.want {
+			t.Errorf("MediaProbe{FrameRate: %q}.fps() = %v, want %v", tc.rate, got, tc.want)
+		}
 	}
-	sil := parseSilences("[silencedetect @ 0x] silence_start: 1.5\n[silencedetect @ 0x] silence_end: 2.25 | silence_duration: 0.75")
-	if len(sil) != 1 || sil[0] != (Interval{1500, 2250}) {
-		t.Fatalf("silences %v", sil)
+}
+
+func TestParseCuts(t *testing.T) {
+	got := parseCuts("[Parsed_showinfo_2 @ 0x1] n:0 pts:1 pts_time:12.512 duration\n... pts_time:40.04 x")
+	if want := []int64{12_512, 40_040}; !slices.Equal(got, want) {
+		t.Errorf("parseCuts(...) = %v, want %v", got, want)
+	}
+}
+
+func TestParseSilences(t *testing.T) {
+	stderr := strings.Join([]string{
+		"[silencedetect @ 0x] silence_start: -0.0001",
+		"[silencedetect @ 0x] silence_end: 0.5 | silence_duration: 0.5",
+		"[silencedetect @ 0x] silence_start: 1.5",
+		"[silencedetect @ 0x] silence_end: 2.25 | silence_duration: 0.75",
+		"[silencedetect @ 0x] silence_end: 3.0 | silence_duration: 0.1", // no open start: ignored
+		"[silencedetect @ 0x] silence_start: 9.0",                       // never closed: ignored
+	}, "\n")
+	got := parseSilences(stderr)
+	if want := []Interval{{0, 500}, {1500, 2250}}; !slices.Equal(got, want) {
+		t.Errorf("parseSilences(...) = %v, want %v", got, want)
 	}
 }

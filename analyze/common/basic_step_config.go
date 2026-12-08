@@ -74,12 +74,16 @@ func (config *BasicStepConfig) UpdateGCSObjectMetadata(metadata map[string]strin
 	obj := storageClient.Bucket(config.BasicRunConfig.InputBucket).Object(config.BasicRunConfig.InputFile)
 	// Steps can run in parallel and GCS limits mutations per object, so retry
 	// a failed metadata patch a few times with backoff.
+	const attempts = 5
 	var err error
-	for attempt := 0; attempt < 5; attempt++ {
-		if _, err = obj.Update(config.BasicRunConfig.Ctx, objectUpdate); err == nil {
+	for attempt := 0; attempt < attempts; attempt++ {
+		_, err = obj.Update(config.BasicRunConfig.Ctx, objectUpdate)
+		if err == nil { // if NO error
 			return config.StepKey, nil
 		}
-		time.Sleep(time.Duration(1<<attempt) * time.Second)
+		if attempt < attempts-1 {
+			time.Sleep(time.Duration(1<<attempt) * time.Second)
+		}
 	}
 	return "", fmt.Errorf("failed to update object metadata: %v", err)
 }

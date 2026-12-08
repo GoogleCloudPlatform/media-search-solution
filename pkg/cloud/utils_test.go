@@ -1,0 +1,92 @@
+// Copyright 2026 Google, LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package cloud
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"go.opentelemetry.io/otel/metric/noop"
+	"google.golang.org/genai"
+)
+
+// scriptedGenerator returns the queued responses/errors in order.
+type scriptedGenerator struct {
+	resps []*genai.GenerateContentResponse
+	errs  []error
+	calls int
+}
+
+func (g *scriptedGenerator) GenerateContent(context.Context, string, string, []*genai.Content, *genai.Schema) (*genai.GenerateContentResponse, error) {
+	i := g.calls
+	g.calls++
+	return g.resps[i], g.errs[i]
+}
+
+func repeat(err error, n int) []error {
+	out := make([]error, n)
+	for i := range out {
+		out[i] = err
+	}
+	return out
+}
+
+func textResponse(s string) *genai.GenerateContentResponse {
+	return &genai.GenerateContentResponse{
+		Candidates:    []*genai.Candidate{{Content: &genai.Content{Parts: []*genai.Part{{Text: s}}}}},
+		UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 10, CandidatesTokenCount: 2},
+	}
+}
+
+func TestGenerateMultiModalResponse(t *testing.T) {
+	meter := noop.NewMeterProvider().Meter("test")
+	in, _ := meter.Int64Counter("in")
+	out, _ := meter.Int64Counter("out")
+	retry, _ := meter.Int64Counter("retry")
+	apiErr := errors.New("429 resource exhausted")
+
+	tests := []struct {
+		name      string
+		gen       *scriptedGenerator
+		want      string
+		wantErr   bool
+		wantCalls int
+	}{
+		{"success", &scriptedGenerator{resps: []*genai.GenerateContentResponse{textResponse("ok")}, errs: []error{nil}}, "ok", false, 1},
+		{
+			// A nil response with an error used to panic on resp.UsageMetadata.
+			"API error then success is retried",
+			&scriptedGenerator{resps: []*genai.GenerateContentResponse{nil, textResponse("ok")}, errs: []error{apiErr, nil}},
+			"ok", false, 2,
+		},
+		{"nil response without error is retried", &scriptedGenerator{resps: []*genai.GenerateContentResponse{nil, textResponse("ok")}, errs: []error{nil, nil}}, "ok", false, 2},
+		{"response without usage metadata", &scriptedGenerator{resps: []*genai.GenerateContentResponse{{Candidates: textResponse("ok").Candidates}}, errs: []error{nil}}, "ok", false, 1},
+		{
+			"persistent API error gives up after MaxRetries",
+			&scriptedGenerator{resps: make([]*genai.GenerateContentResponse, MaxRetries+1), errs: repeat(apiErr, MaxRetries+1)},
+			"", true, MaxRetries + 1,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := GenerateMultiModalResponse(context.Background(), in, out, retry, 0, tc.gen, "", "", nil, nil)
+			if got != tc.want || (err != nil) != tc.wantErr || tc.gen.calls != tc.wantCalls {
+				t.Errorf("GenerateMultiModalResponse(%s) = (%q, %v) after %d calls, want (%q, error=%v) after %d calls",
+					tc.name, got, err, tc.gen.calls, tc.want, tc.wantErr, tc.wantCalls)
+			}
+		})
+	}
+}

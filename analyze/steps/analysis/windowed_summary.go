@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -31,6 +32,8 @@ import (
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
 )
 
+// SegmentationModeWindowed is the [segmentation] mode that runs the summary
+// model on overlapping windows and snaps boundaries to cuts, gaps and silences.
 const SegmentationModeWindowed = "windowed"
 
 // WindowConfig is one summary-model call in windowed mode.
@@ -70,7 +73,28 @@ func segmentationDefaults(s cloud.Segmentation) cloud.Segmentation {
 	if s.SilenceMinMs <= 0 {
 		s.SilenceMinMs = 300
 	}
+	if s.SilenceNoiseDb >= 0 {
+		// 0 dB (an omitted key) would classify the whole track as silence.
+		s.SilenceNoiseDb = -35
+	}
+	if _, err := strconv.ParseFloat(s.SceneThreshold, 64); err != nil {
+		s.SceneThreshold = "0.3"
+	}
 	return s
+}
+
+// transcriptionDefaults fills in values an older config may not set.
+func transcriptionDefaults(t cloud.Transcription) cloud.Transcription {
+	if t.Model == "" {
+		t.Model = "gemini-3.5-transcribe"
+	}
+	if t.MaxChunkSeconds <= 0 {
+		t.MaxChunkSeconds = 840
+	}
+	if t.OverlapSeconds < 0 || t.OverlapSeconds >= t.MaxChunkSeconds {
+		t.OverlapSeconds = 15
+	}
+	return t
 }
 
 func get_content_summary_windowed(genaiRunConfig *common.GenaiRunConfig, base *ContentSummaryConfig) {
@@ -132,18 +156,38 @@ func consolidateWindows(genaiRunConfig *common.GenaiRunConfig, configs []*Window
 	}
 	cands := buildCandidates(cand.CutsMs, cand.Silences, utts, int64(seg.SilenceMinMs), probe.DurationMs, fps)
 
-	var first *model.MediaSummary
+	windows := make([]Window, len(configs))
+	summaries := make([]*model.MediaSummary, len(configs))
+	for i, c := range configs {
+		windows[i] = c.Window
+		summaries[i] = &model.MediaSummary{}
+		if err := json.Unmarshal([]byte(outputs[c.getStepKey()]), summaries[i]); err != nil {
+			return "", fmt.Errorf("window %d-%d: %w", c.Window.StartSec, c.Window.EndSec, err)
+		}
+	}
+	out, stats := mergeWindowSummaries(windows, summaries, cands, seg, fps, probe.DurationMs, configs[0].ContentLength)
+	b, err := json.Marshal(out)
+	if err != nil {
+		return "", err
+	}
+	log.Printf("Windowed segmentation: %d windows, %d raw boundaries, %d segments, snapped %v", len(windows), stats.raw, len(out.SegmentTimeStamps), stats.kinds)
+	return string(b), nil
+}
+
+type mergeStats struct {
+	raw   int
+	kinds map[string]int
+}
+
+// mergeWindowSummaries combines per-window summaries into one: metadata from
+// the first window, cast de-duplicated across windows, and segment boundaries
+// taken from each window's core, snapped, seam-merged and turned into spans.
+func mergeWindowSummaries(windows []Window, summaries []*model.MediaSummary, cands []Candidate, seg cloud.Segmentation, fps FrameRate, durationMs int64, contentLenSec int) (model.MediaSummary, mergeStats) {
 	castSeen := map[string]bool{}
 	var cast []*model.CastMember
 	var raw []Boundary
-	for i, c := range configs {
-		obj := &model.MediaSummary{}
-		if err := json.Unmarshal([]byte(outputs[c.getStepKey()]), obj); err != nil {
-			return "", fmt.Errorf("window %d-%d: %w", c.Window.StartSec, c.Window.EndSec, err)
-		}
-		if first == nil {
-			first = obj
-		}
+	for i, obj := range summaries {
+		w := windows[i]
 		for _, m := range obj.Cast {
 			k := strings.ToLower(m.ActorName + "|" + m.CharacterName)
 			if !castSeen[k] {
@@ -159,30 +203,25 @@ func consolidateWindows(genaiRunConfig *common.GenaiRunConfig, configs []*Window
 			if err != nil {
 				continue
 			}
-			abs := c.Window.StartSec + sec
-			if abs < c.Window.CoreStartSec || abs >= c.Window.CoreEndSec {
+			abs := w.StartSec + sec
+			if abs < w.CoreStartSec || abs >= w.CoreEndSec {
 				continue // outside this window's core: the neighbour owns it
 			}
 			ms, kind, dist := snapBoundary(int64(abs)*1000, cands, int64(seg.SnapWindowMs), fps)
 			raw = append(raw, Boundary{Ms: ms, Window: i, Kind: kind, SnapDist: dist})
 		}
 	}
-	bs := mergeBoundaries(raw, int64(seg.SeamMergeMs), int64(seg.MinSegmentMs), probe.DurationMs)
+	bs := mergeBoundaries(raw, int64(seg.SeamMergeMs), int64(seg.MinSegmentMs), durationMs)
 
-	out := *first
+	out := *summaries[0]
 	out.Cast = cast
-	out.LengthInSeconds = configs[0].ContentLength
-	out.SegmentTimeStamps = buildTimeSpans(bs, probe.DurationMs)
-	b, err := json.Marshal(out)
-	if err != nil {
-		return "", err
-	}
-	counts := map[string]int{}
+	out.LengthInSeconds = contentLenSec
+	out.SegmentTimeStamps = buildTimeSpans(bs, durationMs)
+	stats := mergeStats{raw: len(raw), kinds: map[string]int{}}
 	for _, x := range bs {
-		counts[x.Kind]++
+		stats.kinds[x.Kind]++
 	}
-	log.Printf("Windowed segmentation: %d windows, %d raw boundaries, %d segments, snapped %v", len(configs), len(raw), len(out.SegmentTimeStamps), counts)
-	return string(b), nil
+	return out, stats
 }
 
 // buildTimeSpans turns sorted boundaries into contiguous spans covering [0, durationMs].

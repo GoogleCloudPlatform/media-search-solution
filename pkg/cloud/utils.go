@@ -83,6 +83,12 @@ func LoadConfig(baseConfig interface{}) {
 	}
 }
 
+// ContentGenerator is the model call GenerateMultiModalResponse needs;
+// *QuotaAwareGenerativeAIModel implements it.
+type ContentGenerator interface {
+	GenerateContent(ctx context.Context, systemInstruction string, cacheName string, contents []*genai.Content, outputSchema *genai.Schema) (*genai.GenerateContentResponse, error)
+}
+
 // GenerateMultiModalResponse A GenAI helper function for executing multi-modal requests with a retry limit.
 func GenerateMultiModalResponse(
 	ctx context.Context,
@@ -90,7 +96,7 @@ func GenerateMultiModalResponse(
 	outputTokenCounter metric.Int64Counter,
 	retryCounter metric.Int64Counter,
 	tryCount int,
-	model *QuotaAwareGenerativeAIModel,
+	model ContentGenerator,
 	systemInstruction string,
 	cacheName string,
 	contents []*genai.Content,

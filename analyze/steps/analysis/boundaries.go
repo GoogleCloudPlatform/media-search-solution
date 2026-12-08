@@ -168,8 +168,7 @@ func snapBoundary(ms int64, cands []Candidate, reachMs int64, fps FrameRate) (in
 	lo := sort.Search(len(cands), func(i int) bool { return cands[i].Ms >= ms-reachMs })
 	best := -1
 	for i := lo; i < len(cands) && cands[i].Ms <= ms+reachMs; i++ {
-		if best < 0 || kindPriority[cands[i].Kind] < kindPriority[cands[best].Kind] ||
-			(kindPriority[cands[i].Kind] == kindPriority[cands[best].Kind] && abs64(cands[i].Ms-ms) < abs64(cands[best].Ms-ms)) {
+		if best < 0 || closerToBest(cands[i], cands[best], ms) {
 			best = i
 		}
 	}
@@ -178,6 +177,16 @@ func snapBoundary(ms int64, cands []Candidate, reachMs int64, fps FrameRate) (in
 		return q, KindModel, abs64(q - ms)
 	}
 	return cands[best].Ms, cands[best].Kind, abs64(cands[best].Ms - ms)
+}
+
+// closerToBest reports whether candidate a beats b as a snap target for ms:
+// a better kind first, then a smaller distance.
+func closerToBest(a, b Candidate, ms int64) bool {
+	pa, pb := kindPriority[a.Kind], kindPriority[b.Kind]
+	if pa != pb {
+		return pa < pb
+	}
+	return abs64(a.Ms-ms) < abs64(b.Ms-ms)
 }
 
 // better reports whether a is a better-placed boundary than b.

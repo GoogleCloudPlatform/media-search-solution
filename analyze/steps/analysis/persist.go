@@ -40,7 +40,7 @@ type InputObjects struct {
 	Segments       []*model.Segment
 	ObjectName     string // bucket/object of the analyzed media; source of the stable media ID
 	FrameRate      string
-	TranscriptUri  string
+	TranscriptURI  string
 }
 
 func persist_analysis_result(genaiRunConfig *common.GenaiRunConfig) {
@@ -68,9 +68,13 @@ func persistResultLogicFunc(config *common.GenaiStepConfig) func() (string, erro
 			segment.End = correctTimestamp(segment.End, inputObjects.ContentLength)
 		}
 
-		sort.Slice(inputObjects.Segments, func(i, j int) bool {
-			t, _ := time.Parse(DefaultMovieTimeFormat, inputObjects.Segments[i].Start)
-			tt, _ := time.Parse(DefaultMovieTimeFormat, inputObjects.Segments[j].Start)
+		sort.SliceStable(inputObjects.Segments, func(i, j int) bool {
+			a, b := inputObjects.Segments[i], inputObjects.Segments[j]
+			if a.EndMs > 0 && b.EndMs > 0 {
+				return a.StartMs < b.StartMs // exact times; HH:MM:SS would tie within a second
+			}
+			t, _ := time.Parse(DefaultMovieTimeFormat, a.Start)
+			tt, _ := time.Parse(DefaultMovieTimeFormat, b.Start)
 			return t.Before(tt)
 		})
 
@@ -104,7 +108,7 @@ func createPersistObj(inputObjects *InputObjects) *model.Media {
 	media.Cast = append(media.Cast, inputObjects.ContentSummary.Cast...)
 	media.Segments = append(media.Segments, inputObjects.Segments...)
 	media.FrameRate = inputObjects.FrameRate
-	media.TranscriptUri = inputObjects.TranscriptUri
+	media.TranscriptURI = inputObjects.TranscriptURI
 	return media
 }
 
@@ -120,11 +124,11 @@ func getInputObjects(config *common.GenaiRunConfig) (*InputObjects, error) {
 	json.Unmarshal([]byte(inputValues[common.CONTENT_SUMMARY_STEP]), contentSummary)
 	inpubObjects.ContentSummary = contentSummary
 	inpubObjects.ObjectName = config.BasicRunConfig.InputBucket + "/" + config.BasicRunConfig.InputFile
-	if probe, err := loadProbe(&config.BasicRunConfig); err == nil {
+	if probe, err := loadProbe(&config.BasicRunConfig); err == nil { // if NO error: optional field
 		inpubObjects.FrameRate = probe.FrameRate
 	}
-	utts, transcriptUri := loadTranscript(&config.BasicRunConfig)
-	inpubObjects.TranscriptUri = transcriptUri
+	utts, transcriptURI := loadTranscript(&config.BasicRunConfig)
+	inpubObjects.TranscriptURI = transcriptURI
 
 	segmentStepKeys := make([]string, len(contentSummary.SegmentTimeStamps))
 	segments := make([]*model.Segment, 0)

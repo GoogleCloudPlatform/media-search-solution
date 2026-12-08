@@ -68,19 +68,21 @@ type Transcript struct {
 }
 
 const (
-	minSpeechWords    = 3
-	maxWordMs         = 3000
-	utteranceGapMs    = 350
-	sentenceGapMs     = 150
-	seamDuplicateMs   = 200
-	silenceSearchMs   = 60000
-	promptContextWord = 8
+	minSpeechWords  = 3
+	maxWordMs       = 3000
+	utteranceGapMs  = 350
+	sentenceGapMs   = 150
+	seamDuplicateMs = 200
+	silenceSearchMs = 60000
 )
 
 // planAudioChunks splits [0, durationMs) into chunks of at most maxMs with
 // overlapMs of overlap. Each cut is placed at the midpoint of the longest
 // silence in the minute before the target, so seams rarely fall inside speech.
 func planAudioChunks(durationMs, maxMs, overlapMs int64, silences []Interval) []Interval {
+	if overlapMs < 0 {
+		overlapMs = 0
+	}
 	if durationMs <= maxMs || maxMs <= overlapMs {
 		return []Interval{{0, durationMs}}
 	}
@@ -89,7 +91,7 @@ func planAudioChunks(durationMs, maxMs, overlapMs int64, silences []Interval) []
 	for start+maxMs < durationMs {
 		target := start + maxMs - overlapMs/2
 		mid := target
-		var best int64 = -1
+		best := int64(-1)
 		for _, s := range silences {
 			m := (s.StartMs + s.EndMs) / 2
 			if m >= target-silenceSearchMs && m <= target && m > start+overlapMs && s.EndMs-s.StartMs > best {
@@ -108,7 +110,9 @@ func planAudioChunks(durationMs, maxMs, overlapMs int64, silences []Interval) []
 
 // stitchChunks merges per-chunk words (already shifted to absolute times).
 // Each chunk keeps the words that start on its side of the overlap midpoint;
-// identical words within seamDuplicateMs across a seam are dropped.
+// identical words within seamDuplicateMs across a seam are dropped. Words with
+// broken times are counted in report.BrokenTimes here, because the midpoint
+// filter would otherwise drop them silently.
 func stitchChunks(chunks []Interval, words [][]Word, report *GuardReport) []Word {
 	var out []Word
 	for i, c := range chunks {
@@ -120,6 +124,10 @@ func stitchChunks(chunks []Interval, words [][]Word, report *GuardReport) []Word
 			hi = (c.EndMs + chunks[i+1].StartMs) / 2
 		}
 		for _, w := range words[i] {
+			if brokenTimes(w) {
+				report.BrokenTimes++
+				continue
+			}
 			if w.StartMs < lo || w.StartMs >= hi {
 				continue
 			}
@@ -139,7 +147,7 @@ func applyGuards(words []Word, durationMs int64, report *GuardReport) []Word {
 	speakers := map[string]bool{}
 	for _, w := range words {
 		switch {
-		case w.StartMs < 0 || w.EndMs < w.StartMs || w.EndMs-w.StartMs > maxWordMs:
+		case brokenTimes(w):
 			report.BrokenTimes++
 		case w.StartMs >= durationMs:
 			report.PastEnd++
@@ -157,6 +165,11 @@ func applyGuards(words []Word, durationMs int64, report *GuardReport) []Word {
 	report.Speakers = len(speakers)
 	report.TooLittleText = len(out) < minSpeechWords
 	return out
+}
+
+// brokenTimes reports a missing (negative), inverted or implausibly long word time.
+func brokenTimes(w Word) bool {
+	return w.StartMs < 0 || w.EndMs < w.StartMs || w.EndMs-w.StartMs > maxWordMs
 }
 
 // buildUtterances groups words: a new utterance starts on a speaker change, a

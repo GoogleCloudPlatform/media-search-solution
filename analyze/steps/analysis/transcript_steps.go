@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"os/exec"
 	"regexp"
@@ -205,13 +206,13 @@ func loadProbe(cfg *common.BasicRunConfig) (MediaProbe, error) {
 
 var (
 	ptsRe          = regexp.MustCompile(`pts_time:([0-9.]+)`)
-	silenceStartRe = regexp.MustCompile(`silence_start: ([0-9.]+)`)
-	silenceEndRe   = regexp.MustCompile(`silence_end: ([0-9.]+)`)
+	silenceStartRe = regexp.MustCompile(`silence_start: (-?[0-9.eE+-]+)`)
+	silenceEndRe   = regexp.MustCompile(`silence_end: (-?[0-9.eE+-]+)`)
 )
 
 func get_boundary_candidates(genaiRunConfig *common.GenaiRunConfig) {
 	cfg := &genaiRunConfig.BasicRunConfig
-	seg := genaiRunConfig.CloudConfig.Segmentation
+	seg := segmentationDefaults(genaiRunConfig.CloudConfig.Segmentation)
 	step := common.NewBasicStepConfig(cfg, common.BOUNDARY_CANDIDATES_STEP, func() (string, error) {
 		path, err := inputPath(cfg)
 		if err != nil {
@@ -221,23 +222,21 @@ func get_boundary_candidates(genaiRunConfig *common.GenaiRunConfig) {
 		if err != nil {
 			return "", err
 		}
-		thr := seg.SceneThreshold
-		if _, err := strconv.ParseFloat(thr, 64); err != nil {
-			thr = "0.3"
-		}
 		data := CandidateData{CutsMs: []int64{}, Silences: []Interval{}}
 		var wg sync.WaitGroup
 		var cutErr, silErr error
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, se, err := runFF(ffmpegPath(), cutArgs, path, fmt.Sprintf("scale=320:-2,select=gt(scene\\,%s),showinfo", thr))
-			if err != nil {
-				cutErr = fmt.Errorf("cut detection: %w", err)
-				return
-			}
-			data.CutsMs = parseCuts(se)
-		}()
+		if probe.FrameRate != "" { // audio-only media has no shots to cut on
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, se, err := runFF(ffmpegPath(), cutArgs, path, fmt.Sprintf("scale=320:-2,select=gt(scene\\,%s),showinfo", seg.SceneThreshold))
+				if err != nil {
+					cutErr = fmt.Errorf("cut detection: %w", err)
+					return
+				}
+				data.CutsMs = parseCuts(se)
+			}()
+		}
 		if probe.HasAudio {
 			wg.Add(1)
 			go func() {
@@ -270,22 +269,29 @@ func get_boundary_candidates(genaiRunConfig *common.GenaiRunConfig) {
 func parseCuts(stderr string) []int64 {
 	out := []int64{}
 	for _, m := range ptsRe.FindAllStringSubmatch(stderr, -1) {
-		if v, err := strconv.ParseFloat(m[1], 64); err == nil {
+		if v, err := strconv.ParseFloat(m[1], 64); err == nil { // if NO error
 			out = append(out, int64(v*1000))
 		}
 	}
 	return out
 }
 
+// parseSilences pairs each silence_end line with the most recent silence_start,
+// so one unparsable line can't shift later pairs out of sync.
 func parseSilences(stderr string) []Interval {
-	starts := silenceStartRe.FindAllStringSubmatch(stderr, -1)
-	ends := silenceEndRe.FindAllStringSubmatch(stderr, -1)
 	out := []Interval{}
-	for i := 0; i < len(starts) && i < len(ends); i++ {
-		s, err1 := strconv.ParseFloat(starts[i][1], 64)
-		e, err2 := strconv.ParseFloat(ends[i][1], 64)
-		if err1 == nil && err2 == nil && e > s {
-			out = append(out, Interval{int64(s * 1000), int64(e * 1000)})
+	start, open := 0.0, false
+	for _, line := range strings.Split(stderr, "\n") {
+		if m := silenceStartRe.FindStringSubmatch(line); m != nil {
+			v, err := strconv.ParseFloat(m[1], 64)
+			start, open = math.Max(v, 0), err == nil
+			continue
+		}
+		if m := silenceEndRe.FindStringSubmatch(line); m != nil && open {
+			if e, err := strconv.ParseFloat(m[1], 64); err == nil && e > start {
+				out = append(out, Interval{int64(start * 1000), int64(e * 1000)})
+			}
+			open = false
 		}
 	}
 	return out
@@ -309,7 +315,7 @@ func get_transcript(genaiRunConfig *common.GenaiRunConfig) {
 
 func transcribe(genaiRunConfig *common.GenaiRunConfig) TranscriptSummary {
 	cfg := &genaiRunConfig.BasicRunConfig
-	conf := genaiRunConfig.CloudConfig.Transcription
+	conf := transcriptionDefaults(genaiRunConfig.CloudConfig.Transcription)
 	probe, err := loadProbe(cfg)
 	if err != nil {
 		return TranscriptSummary{Status: "failed", Error: err.Error()}
@@ -323,13 +329,10 @@ func transcribe(genaiRunConfig *common.GenaiRunConfig) TranscriptSummary {
 	}
 	var silences []Interval
 	var cand CandidateData
-	if err := readDerived(cfg, derivedObject("boundaries", cfg), &cand); err == nil {
+	if err := readDerived(cfg, derivedObject("boundaries", cfg), &cand); err == nil { // if NO error: silences are optional
 		silences = cand.Silences
 	}
 	maxMs := int64(conf.MaxChunkSeconds) * 1000
-	if maxMs <= 0 {
-		maxMs = 840_000
-	}
 	overlapMs := int64(conf.OverlapSeconds) * 1000
 	chunks := planAudioChunks(probe.DurationMs, maxMs, overlapMs, silences)
 
@@ -399,16 +402,19 @@ func transcribeChunk(genaiRunConfig *common.GenaiRunConfig, model string, langs 
 		},
 	}
 	contents := []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{genai.NewPartFromBytes(audio, "audio/mpeg")}}}
+	const attempts = 5
 	var resp *genai.GenerateContentResponse
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := 0; attempt < attempts; attempt++ {
 		ctx, cancel := context.WithTimeout(genaiRunConfig.Ctx, 10*time.Minute)
 		resp, err = genaiRunConfig.GenAIClient.Models.GenerateContent(ctx, model, contents, gc)
 		cancel()
-		if err == nil {
+		if err == nil { // if NO error
 			break
 		}
 		log.Printf("transcription attempt %d for %d-%d ms failed: %v", attempt+1, c.StartMs, c.EndMs, err)
-		time.Sleep(time.Duration(10*(attempt+1)) * time.Second)
+		if attempt < attempts-1 {
+			time.Sleep(time.Duration(10*(attempt+1)) * time.Second)
+		}
 	}
 	if err != nil {
 		return nil, err

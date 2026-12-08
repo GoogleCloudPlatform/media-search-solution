@@ -54,8 +54,8 @@ type Media struct {
 	Segments        []*Segment    `json:"segments,omitempty" bigquery:"segments"`
 	// FrameRate is the probed video frame rate as a rational string, e.g. "24000/1001".
 	FrameRate string `json:"frame_rate,omitempty" bigquery:"frame_rate"`
-	// TranscriptUri points to the stored word-level transcript JSON, if one was made.
-	TranscriptUri string `json:"transcript_uri,omitempty" bigquery:"transcript_uri"`
+	// TranscriptURI points to the stored word-level transcript JSON, if one was made.
+	TranscriptURI string `json:"transcript_uri,omitempty" bigquery:"transcript_uri"`
 }
 
 func NewMedia(fileName string) *Media {

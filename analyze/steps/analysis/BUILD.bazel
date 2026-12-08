@@ -57,7 +57,12 @@ go_test(
         "analysis_helpers_test.go",
         "boundaries_test.go",
         "transcript_test.go",
+        "windowed_summary_test.go",
     ],
     embed = [":analyze_workflow_lib"],
-    deps = ["@org_golang_google_genai//:genai"],
+    deps = [
+        "//pkg/cloud",
+        "//pkg/model",
+        "@org_golang_google_genai//:genai",
+    ],
 )
