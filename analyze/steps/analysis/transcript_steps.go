@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
+	"github.com/GoogleCloudPlatform/media-search-solution/pkg/cloud"
 	"google.golang.org/genai"
 )
 
@@ -61,7 +62,9 @@ func (p MediaProbe) fps() FrameRate {
 
 // TranscriptSummary is the (small) output of ims_transcript kept in step metadata.
 type TranscriptSummary struct {
-	Status     string      `json:"status"` // ok, no_audio, failed, disabled
+	Status     string      `json:"status"` // ok, partial, failed, no_audio
+	Coverage   float64     `json:"coverage"`
+	Gaps       []Interval  `json:"gaps,omitempty"`
 	URI        string      `json:"uri,omitempty"`
 	Words      int         `json:"words"`
 	Utterances int         `json:"utterances"`
@@ -298,128 +301,238 @@ func parseSilences(stderr string) []Interval {
 }
 
 // ---- ims_transcript ----
+//
+// Each audio chunk is its own resumable step (ims_transcript_c_<startMs>_<endMs>),
+// like the segmentation windows: a finished chunk is never requested again. A
+// chunk that can't be transcribed returns its error, so the job exits and Cloud
+// Run's task retry resumes with only the missing chunks. On the last task attempt
+// a failed chunk is saved as missing, and the parent ims_transcript step stitches
+// what exists and records status "partial" with the gaps.
+
+// chunkStepOutput is the (small) step metadata of one chunk.
+type chunkStepOutput struct {
+	Status       string     `json:"status"` // ok or missing
+	URI          string     `json:"uri,omitempty"`
+	Words        int        `json:"words"`
+	FinishReason string     `json:"finish_reason,omitempty"`
+	Rerequests   int        `json:"rerequests"`
+	InputTokens  int32      `json:"input_tokens"`
+	OutputTokens int32      `json:"output_tokens"`
+	NonSpeech    []Interval `json:"non_speech,omitempty"`
+	Error        string     `json:"error,omitempty"`
+}
+
+func chunkStepKey(c Interval) string {
+	return fmt.Sprintf("%s_c_%d_%d", common.TRANSCRIPT_STEP, c.StartMs, c.EndMs)
+}
+
+func chunkObject(cfg *common.BasicRunConfig, c Interval) string {
+	return fmt.Sprintf("%stranscripts/%s/chunk_%d_%d.json", common.DerivedPrefix, cfg.InputFile, c.StartMs, c.EndMs)
+}
+
+// lastTaskAttempt reports whether this is the last Cloud Run task attempt
+// (CLOUD_RUN_TASK_ATTEMPT starts at 0; TASK_MAX_RETRIES matches the job's
+// max_retries). Outside Cloud Run there is no retry, so every run is the last.
+func lastTaskAttempt(getenv func(string) (string, bool)) bool {
+	a, ok := getenv("CLOUD_RUN_TASK_ATTEMPT")
+	if !ok {
+		return true
+	}
+	attempt, err := strconv.Atoi(a)
+	if err != nil {
+		return true
+	}
+	maxRetries := 3
+	if m, ok := getenv("TASK_MAX_RETRIES"); ok {
+		if v, err := strconv.Atoi(m); err == nil {
+			maxRetries = v
+		}
+	}
+	return attempt >= maxRetries
+}
 
 func get_transcript(genaiRunConfig *common.GenaiRunConfig) {
 	cfg := &genaiRunConfig.BasicRunConfig
+	conf := transcriptionDefaults(genaiRunConfig.CloudConfig.Transcription)
+	probe, err := loadProbe(cfg)
+	if err != nil {
+		log.Fatalf("transcript: %v", err)
+	}
+	if !probe.HasAudio {
+		saveTranscriptSummary(cfg, TranscriptSummary{Status: TranscriptNoAudio})
+		return
+	}
+	path, err := inputPath(cfg)
+	if err != nil {
+		log.Fatalf("transcript: %v", err)
+	}
+	var cand CandidateData
+	if err := readDerived(cfg, derivedObject("boundaries", cfg), &cand); err != nil {
+		log.Printf("Warning: no silences for chunk planning (%v)", err)
+	}
+	chunks := planAudioChunks(probe.DurationMs, int64(conf.MaxChunkSeconds)*1000, int64(conf.OverlapSeconds)*1000, cand.Silences)
+	tr := &geminiTranscriber{genaiRunConfig: genaiRunConfig, conf: conf, path: path}
+
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, conf.MaxConcurrentChunks)
+	for _, c := range chunks {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(c Interval) {
+			defer func() { <-sem; wg.Done() }()
+			common.NewBasicStepConfig(cfg, chunkStepKey(c), func() (string, error) {
+				return runChunk(cfg, tr, c, cand.Silences, lastTaskAttempt(os.LookupEnv))
+			}).RunStep() // exits the job on error; the task retry resumes here
+		}(c)
+	}
+	wg.Wait()
+
 	step := common.NewBasicStepConfig(cfg, common.TRANSCRIPT_STEP, func() (string, error) {
-		summary := transcribe(genaiRunConfig)
-		if summary.Status == "failed" {
-			// The transcript is optional: log and continue the pipeline without it.
-			log.Printf("Warning: transcript step failed, continuing without a transcript: %s", summary.Error)
+		s, err := assembleAndSave(cfg, conf.Model, probe.DurationMs, chunks)
+		if err != nil {
+			return "", err
 		}
-		b, _ := json.Marshal(summary)
+		if s.Status != TranscriptOK {
+			log.Printf("Warning: transcript is %s (coverage %.1f%%, gaps %v)", s.Status, 100*s.Coverage, s.Gaps)
+		}
+		b, _ := json.Marshal(s)
 		return string(b), nil
 	})
 	step.RunStep()
 }
 
-func transcribe(genaiRunConfig *common.GenaiRunConfig) TranscriptSummary {
-	cfg := &genaiRunConfig.BasicRunConfig
-	conf := transcriptionDefaults(genaiRunConfig.CloudConfig.Transcription)
-	probe, err := loadProbe(cfg)
+// runChunk transcribes one chunk. On failure it returns the error (so the task
+// retry resumes), unless this is the last attempt: then the chunk is saved as missing.
+func runChunk(cfg *common.BasicRunConfig, tr transcriber, c Interval, silences []Interval, last bool) (string, error) {
+	res, err := transcribeComplete(cfg.Ctx, tr, c, silences)
 	if err != nil {
-		return TranscriptSummary{Status: "failed", Error: err.Error()}
-	}
-	if !probe.HasAudio {
-		return TranscriptSummary{Status: "no_audio"}
-	}
-	path, err := inputPath(cfg)
-	if err != nil {
-		return TranscriptSummary{Status: "failed", Error: err.Error()}
-	}
-	var silences []Interval
-	var cand CandidateData
-	if err := readDerived(cfg, derivedObject("boundaries", cfg), &cand); err == nil { // if NO error: silences are optional
-		silences = cand.Silences
-	}
-	maxMs := int64(conf.MaxChunkSeconds) * 1000
-	overlapMs := int64(conf.OverlapSeconds) * 1000
-	chunks := planAudioChunks(probe.DurationMs, maxMs, overlapMs, silences)
-
-	words := make([][]Word, len(chunks))
-	errs := make([]error, len(chunks))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 4)
-	for i, c := range chunks {
-		wg.Add(1)
-		go func(i int, c Interval) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			words[i], errs[i] = transcribeChunk(genaiRunConfig, conf.Model, conf.LanguageCodes, conf.Diarization, path, c)
-		}(i, c)
-	}
-	wg.Wait()
-	for _, e := range errs {
-		if e != nil {
-			return TranscriptSummary{Status: "failed", Error: e.Error()}
+		if !last {
+			return "", fmt.Errorf("chunk %d-%d ms: %w", c.StartMs, c.EndMs, err)
 		}
+		log.Printf("Warning: chunk %d-%d ms failed on the last attempt, saving it as missing: %v", c.StartMs, c.EndMs, err)
+		b, _ := json.Marshal(chunkStepOutput{Status: "missing", Error: tail(err.Error(), 300)})
+		return string(b), nil
 	}
+	uri, err := writeDerived(cfg, chunkObject(cfg, c), res)
+	if err != nil {
+		return "", err
+	}
+	b, _ := json.Marshal(chunkStepOutput{
+		Status: "ok", URI: uri, Words: len(res.Words), FinishReason: res.FinishReason, Rerequests: res.Rerequests,
+		InputTokens: res.InputTokens, OutputTokens: res.OutputTokens, NonSpeech: res.NonSpeech,
+	})
+	return string(b), nil
+}
 
-	var report GuardReport
-	stitched := stitchChunks(chunks, words, &report)
-	clean := applyGuards(stitched, probe.DurationMs, &report)
+// assembleAndSave stitches the finished chunks, writes the transcript document and returns its summary.
+func assembleAndSave(cfg *common.BasicRunConfig, model string, durationMs int64, chunks []Interval) (TranscriptSummary, error) {
+	keys := make([]string, len(chunks))
+	for i, c := range chunks {
+		keys[i] = chunkStepKey(c)
+	}
+	outputs := cfg.GetStepsOutput(keys)
+	outcomes := make([]chunkOutcome, len(chunks))
+	for i, c := range chunks {
+		outcomes[i] = chunkOutcome{Interval: c, Missing: true}
+		var o chunkStepOutput
+		if json.Unmarshal([]byte(outputs[keys[i]]), &o) != nil || o.Status != "ok" {
+			continue
+		}
+		var res ChunkResult
+		if err := readDerived(cfg, chunkObject(cfg, c), &res); err != nil {
+			return TranscriptSummary{}, fmt.Errorf("read chunk %d-%d ms: %w", c.StartMs, c.EndMs, err)
+		}
+		outcomes[i] = chunkOutcome{Interval: c, Words: res.Words, NonSpeech: res.NonSpeech}
+	}
+	a := assembleTranscript(outcomes, durationMs)
 	t := Transcript{
 		Media:      "gs://" + cfg.InputBucket + "/" + cfg.InputFile,
-		Model:      conf.Model,
-		DurationMs: probe.DurationMs,
-		HasSpeech:  !report.TooLittleText,
+		Model:      model,
+		DurationMs: durationMs,
+		Status:     a.Status,
+		Coverage:   a.Coverage,
+		Gaps:       a.Gaps,
+		NonSpeech:  a.NonSpeech,
+		HasSpeech:  !a.Report.TooLittleText,
 		Chunks:     chunks,
-		Guards:     report,
-		Words:      clean,
+		Guards:     a.Report,
+		Words:      a.Words,
 	}
 	if t.HasSpeech {
-		t.Utterances = buildUtterances(clean)
+		t.Utterances = buildUtterances(a.Words)
+	}
+	s := TranscriptSummary{Status: a.Status, Coverage: a.Coverage, Gaps: a.Gaps, Words: len(a.Words), Utterances: len(t.Utterances), HasSpeech: t.HasSpeech, Guards: a.Report}
+	if a.Status == TranscriptFailed {
+		return s, nil // nothing usable to store
 	}
 	uri, err := writeDerived(cfg, derivedObject("transcripts", cfg), t)
 	if err != nil {
-		return TranscriptSummary{Status: "failed", Error: err.Error()}
+		return TranscriptSummary{}, err
 	}
-	return TranscriptSummary{Status: "ok", URI: uri, Words: len(clean), Utterances: len(t.Utterances), HasSpeech: t.HasSpeech, Guards: report}
+	s.URI = uri
+	return s, nil
 }
 
-func transcribeChunk(genaiRunConfig *common.GenaiRunConfig, model string, langs []string, diarize bool, path string, c Interval) ([]Word, error) {
+func saveTranscriptSummary(cfg *common.BasicRunConfig, s TranscriptSummary) {
+	common.NewBasicStepConfig(cfg, common.TRANSCRIPT_STEP, func() (string, error) {
+		b, _ := json.Marshal(s)
+		return string(b), nil
+	}).RunStep()
+}
+
+// geminiTranscriber calls the Gemini transcription model on an audio span.
+type geminiTranscriber struct {
+	genaiRunConfig *common.GenaiRunConfig
+	conf           cloud.Transcription
+	path           string
+}
+
+func (g *geminiTranscriber) Transcribe(ctx context.Context, span Interval) (ChunkResult, error) {
 	tmp, err := os.CreateTemp("", "chunk-*.mp3")
 	if err != nil {
-		return nil, err
+		return ChunkResult{}, err
 	}
 	name := tmp.Name()
 	tmp.Close()
 	defer os.Remove(name)
-	if _, se, err := runFF(ffmpegPath(), audioArgs, fmt.Sprintf("%.3f", float64(c.StartMs)/1000), fmt.Sprintf("%.3f", float64(c.EndMs)/1000), path, name); err != nil {
-		return nil, fmt.Errorf("extract audio %d-%d ms: %w: %s", c.StartMs, c.EndMs, err, tail(se, 300))
+	if _, se, err := runFF(ffmpegPath(), audioArgs, fmt.Sprintf("%.3f", float64(span.StartMs)/1000), fmt.Sprintf("%.3f", float64(span.EndMs)/1000), g.path, name); err != nil {
+		return ChunkResult{}, fmt.Errorf("extract audio %d-%d ms: %w: %s", span.StartMs, span.EndMs, err, tail(se, 300))
 	}
 	audio, err := os.ReadFile(name)
 	if err != nil {
-		return nil, err
+		return ChunkResult{}, err
 	}
 	gc := &genai.GenerateContentConfig{
 		AudioTranscriptionConfig: &genai.AudioTranscriptionConfig{
 			Mode:          genai.AudioTranscriptionConfigModeVerbatim,
 			WordTimestamp: genai.Ptr(true),
-			Diarization:   genai.Ptr(diarize),
-			LanguageCodes: langs,
+			Diarization:   genai.Ptr(g.conf.Diarization),
+			LanguageCodes: g.conf.LanguageCodes,
 		},
 	}
 	contents := []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{genai.NewPartFromBytes(audio, "audio/mpeg")}}}
-	const attempts = 5
 	var resp *genai.GenerateContentResponse
-	for attempt := 0; attempt < attempts; attempt++ {
-		ctx, cancel := context.WithTimeout(genaiRunConfig.Ctx, 10*time.Minute)
-		resp, err = genaiRunConfig.GenAIClient.Models.GenerateContent(ctx, model, contents, gc)
-		cancel()
-		if err == nil { // if NO error
-			break
+	err = cloud.Retry(ctx, func(ctx context.Context) error {
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		defer cancel()
+		var err error
+		resp, err = g.genaiRunConfig.GenAIClient.Models.GenerateContent(cctx, g.conf.Model, contents, gc)
+		if err != nil {
+			log.Printf("transcription request %d-%d ms failed: %v", span.StartMs, span.EndMs, err)
 		}
-		log.Printf("transcription attempt %d for %d-%d ms failed: %v", attempt+1, c.StartMs, c.EndMs, err)
-		if attempt < attempts-1 {
-			time.Sleep(time.Duration(10*(attempt+1)) * time.Second)
-		}
-	}
+		return err
+	})
 	if err != nil {
-		return nil, err
+		return ChunkResult{}, err
 	}
-	return wordsFromResponse(resp, c.StartMs), nil
+	res := ChunkResult{Words: wordsFromResponse(resp, span.StartMs)}
+	if len(resp.Candidates) > 0 && resp.Candidates[0] != nil {
+		res.FinishReason = string(resp.Candidates[0].FinishReason)
+	}
+	if u := resp.UsageMetadata; u != nil {
+		res.InputTokens, res.OutputTokens = u.PromptTokenCount, u.CandidatesTokenCount
+	}
+	return res, nil
 }
 
 // wordsFromResponse converts a transcription response to absolute-time words.
@@ -451,22 +564,23 @@ func wordsFromResponse(resp *genai.GenerateContentResponse, offsetMs int64) []Wo
 	return out
 }
 
-// loadTranscript returns the stored utterances, or nil when there is no usable transcript.
-func loadTranscript(cfg *common.BasicRunConfig) ([]Utterance, string) {
-	out := cfg.GetStepsOutput([]string{common.TRANSCRIPT_STEP})[common.TRANSCRIPT_STEP]
-	if out == "" {
-		return nil, ""
-	}
+// loadTranscript returns the stored utterances and summary, or nil utterances
+// when there is no usable transcript (partial transcripts are usable).
+func loadTranscript(cfg *common.BasicRunConfig) ([]Utterance, TranscriptSummary) {
 	var s TranscriptSummary
-	if json.Unmarshal([]byte(out), &s) != nil || s.Status != "ok" {
-		return nil, ""
+	out := cfg.GetStepsOutput([]string{common.TRANSCRIPT_STEP})[common.TRANSCRIPT_STEP]
+	if out == "" || json.Unmarshal([]byte(out), &s) != nil {
+		return nil, s
+	}
+	if s.Status != TranscriptOK && s.Status != TranscriptPartial {
+		return nil, s
 	}
 	var t Transcript
 	if err := readDerived(cfg, derivedObject("transcripts", cfg), &t); err != nil {
 		log.Printf("Warning: could not read transcript %s: %v", s.URI, err)
-		return nil, ""
+		return nil, s
 	}
-	return t.Utterances, s.URI
+	return t.Utterances, s
 }
 
 // parseOffsetMs parses a duration string like "1.400s"; on failure it returns a

@@ -105,7 +105,12 @@ main() {
     info "Low-resolution file not found, skipping: ${low_res_uri}"
   fi
 
-  # Derived data written by the analysis job (transcript, boundary candidates)
+  # Derived data written by the analysis job (transcript chunks, transcript, boundary candidates)
+  local chunks_uri="gs://${low_res_bucket}/_derived/transcripts/${media_file_name}/"
+  if gcloud storage ls "${chunks_uri}" >/dev/null 2>&1; then
+    info "Deleting transcript chunks: ${chunks_uri}"
+    gcloud storage rm -r "${chunks_uri}"
+  fi
   local kind
   for kind in transcripts boundaries; do
     local derived_uri="gs://${low_res_bucket}/_derived/${kind}/${media_file_name}.json"

@@ -160,6 +160,12 @@ resource "google_cloud_run_v2_job" "media_analysis_job" {
           name  = "GCP_CONFIG_PREFIX"
           value = "/mnt/${var.config_bucket}"
         }
+        # Must match max_retries below: on the last attempt the transcript step
+        # saves chunks it still can't transcribe as missing instead of failing.
+        env {
+          name  = "TASK_MAX_RETRIES"
+          value = "3"
+        }
         resources {
           limits = {
             cpu    = "8"
@@ -167,6 +173,9 @@ resource "google_cloud_run_v2_job" "media_analysis_job" {
           }
         }
       }
+      # Failed steps (for example a rate-limited transcript chunk) exit the task;
+      # a retry resumes from the saved steps.
+      max_retries     = 3
       service_account = var.media_search_service_account_email
       # A 94-minute film takes about 50 minutes with transcription; allow longer
       # media to finish in one attempt (steps also resume on a retry).

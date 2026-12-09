@@ -18,6 +18,7 @@ package main
 // utterance building and prompt formatting.
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -60,6 +61,10 @@ type Transcript struct {
 	Media      string      `json:"media"`
 	Model      string      `json:"model"`
 	DurationMs int64       `json:"duration_ms"`
+	Status     string      `json:"status"`
+	Coverage   float64     `json:"coverage"`
+	Gaps       []Interval  `json:"gaps,omitempty"`
+	NonSpeech  []Interval  `json:"non_speech,omitempty"`
 	HasSpeech  bool        `json:"has_speech"`
 	Chunks     []Interval  `json:"chunks"`
 	Guards     GuardReport `json:"guards"`
@@ -106,13 +111,16 @@ func planAudioChunks(durationMs, maxMs, overlapMs int64, silences []Interval) []
 }
 
 // stitchChunks merges per-chunk words (already shifted to absolute times).
-// Each chunk keeps the words that start on its side of the overlap midpoint;
-// identical words within seamDuplicateMs across a seam are dropped. Words with
-// broken times are counted in report.BrokenTimes here, because the midpoint
-// filter would otherwise drop them silently.
+// Each chunk keeps the words that start on its side of the overlap midpoint.
+// Only across a seam, the first kept word of a chunk is dropped when it repeats
+// the last kept word of the previous chunk within seamDuplicateMs; repeats
+// inside a chunk ("move, move") are real speech and stay. Words with broken
+// times are counted in report.BrokenTimes here, because the midpoint filter
+// would otherwise drop them silently. A missing chunk has no words.
 func stitchChunks(chunks []Interval, words [][]Word, report *GuardReport) []Word {
 	var out []Word
 	for i, c := range chunks {
+		firstInChunk := true
 		lo, hi := int64(-1<<62), int64(1<<62)
 		if i > 0 {
 			lo = (chunks[i-1].EndMs + c.StartMs) / 2
@@ -128,10 +136,14 @@ func stitchChunks(chunks []Interval, words [][]Word, report *GuardReport) []Word
 			if w.StartMs < lo || w.StartMs >= hi {
 				continue
 			}
-			if n := len(out); n > 0 && strings.EqualFold(out[n-1].Text, w.Text) && abs64(out[n-1].StartMs-w.StartMs) < seamDuplicateMs {
-				report.Duplicates++
-				continue
+			if firstInChunk && i > 0 {
+				firstInChunk = false
+				if n := len(out); n > 0 && strings.EqualFold(out[n-1].Text, w.Text) && abs64(out[n-1].StartMs-w.StartMs) < seamDuplicateMs {
+					report.Duplicates++
+					continue
+				}
 			}
+			firstInChunk = false
 			out = append(out, w)
 		}
 	}
@@ -265,4 +277,167 @@ func abs64(x int64) int64 {
 		return -x
 	}
 	return x
+}
+
+// ---- Completeness and chunk assembly ----
+
+const (
+	completenessGapMs = 60_000 // a longer stretch without words is checked once
+	minRerequestMs    = 2_000  // shorter spans aren't worth a request
+	finishStop        = "STOP"
+)
+
+// ChunkResult is one transcription request's output (absolute times).
+type ChunkResult struct {
+	Words        []Word     `json:"words"`
+	FinishReason string     `json:"finish_reason"`
+	InputTokens  int32      `json:"input_tokens"`
+	OutputTokens int32      `json:"output_tokens"`
+	Rerequests   int        `json:"rerequests"`
+	NonSpeech    []Interval `json:"non_speech,omitempty"` // re-requested spans that still had no words
+}
+
+// transcriber transcribes one span of the media.
+type transcriber interface {
+	Transcribe(ctx context.Context, span Interval) (ChunkResult, error)
+}
+
+// suspiciousSpans returns the parts of chunk c to request again: everything
+// after the last word when the request didn't finish with STOP, and stretches
+// longer than completenessGapMs without words (at the start, between words or
+// before the end) that detected silences don't explain (cover less than half).
+func suspiciousSpans(c Interval, words []Word, finishReason string, silences []Interval) []Interval {
+	var out []Interval
+	last := c.StartMs
+	for _, w := range words {
+		if w.StartMs < c.StartMs || w.StartMs >= c.EndMs {
+			continue
+		}
+		if g := (Interval{last, w.StartMs}); g.EndMs-g.StartMs > completenessGapMs && !explainedBySilence(g, silences) {
+			out = append(out, g)
+		}
+		if w.EndMs > last {
+			last = w.EndMs
+		}
+	}
+	tailSpan := Interval{last, c.EndMs}
+	tailLong := tailSpan.EndMs-tailSpan.StartMs > completenessGapMs && !explainedBySilence(tailSpan, silences)
+	if (finishReason != "" && finishReason != finishStop || tailLong) && tailSpan.EndMs-tailSpan.StartMs >= minRerequestMs {
+		out = append(out, tailSpan)
+	}
+	return out
+}
+
+func explainedBySilence(span Interval, silences []Interval) bool {
+	var covered int64
+	for _, s := range silences {
+		lo, hi := max(s.StartMs, span.StartMs), min(s.EndMs, span.EndMs)
+		if hi > lo {
+			covered += hi - lo
+		}
+	}
+	return 2*covered >= span.EndMs-span.StartMs
+}
+
+// transcribeComplete transcribes chunk c and re-requests suspicious spans once.
+// Words from a re-request are merged in; a span that still has no words is
+// accepted as non-speech. Any request error is returned (the caller decides
+// whether to retry the chunk later).
+func transcribeComplete(ctx context.Context, tr transcriber, c Interval, silences []Interval) (ChunkResult, error) {
+	res, err := tr.Transcribe(ctx, c)
+	if err != nil {
+		return res, err
+	}
+	for _, span := range suspiciousSpans(c, res.Words, res.FinishReason, silences) {
+		extra, err := tr.Transcribe(ctx, span)
+		res.Rerequests++
+		if err != nil {
+			return res, err
+		}
+		res.InputTokens += extra.InputTokens
+		res.OutputTokens += extra.OutputTokens
+		var added []Word
+		for _, w := range extra.Words {
+			if w.StartMs >= span.StartMs && w.StartMs < span.EndMs {
+				added = append(added, w)
+			}
+		}
+		if len(added) == 0 {
+			res.NonSpeech = append(res.NonSpeech, span)
+			continue
+		}
+		res.Words = append(res.Words, added...)
+		sort.SliceStable(res.Words, func(i, j int) bool { return res.Words[i].StartMs < res.Words[j].StartMs })
+	}
+	return res, nil
+}
+
+// Transcript statuses.
+const (
+	TranscriptOK      = "ok"
+	TranscriptPartial = "partial"
+	TranscriptFailed  = "failed"
+	TranscriptNoAudio = "no_audio"
+)
+
+// chunkOutcome is a finished chunk step: its words, or Missing when it couldn't be transcribed.
+type chunkOutcome struct {
+	Interval
+	Missing   bool
+	Words     []Word
+	NonSpeech []Interval
+}
+
+// assembledTranscript is the stitched result of all chunk steps.
+type assembledTranscript struct {
+	Words     []Word
+	Report    GuardReport
+	Status    string
+	Coverage  float64    // share of the media owned by chunks that were transcribed
+	Gaps      []Interval // media owned by missing chunks
+	NonSpeech []Interval
+}
+
+// assembleTranscript stitches the chunks that finished and reports the parts owned by missing chunks.
+func assembleTranscript(chunks []chunkOutcome, durationMs int64) assembledTranscript {
+	var a assembledTranscript
+	intervals := make([]Interval, len(chunks))
+	words := make([][]Word, len(chunks))
+	missing := 0
+	var gapMs int64
+	for i, c := range chunks {
+		intervals[i] = c.Interval
+		a.NonSpeech = append(a.NonSpeech, c.NonSpeech...)
+		if !c.Missing {
+			words[i] = c.Words
+			continue
+		}
+		missing++
+		lo, hi := c.StartMs, c.EndMs
+		if i > 0 {
+			lo = (chunks[i-1].EndMs + c.StartMs) / 2
+		}
+		if i < len(chunks)-1 {
+			hi = (c.EndMs + chunks[i+1].StartMs) / 2
+		}
+		if n := len(a.Gaps); n > 0 && a.Gaps[n-1].EndMs == lo {
+			a.Gaps[n-1].EndMs = hi
+		} else {
+			a.Gaps = append(a.Gaps, Interval{lo, hi})
+		}
+		gapMs += hi - lo
+	}
+	a.Words = applyGuards(stitchChunks(intervals, words, &a.Report), durationMs, &a.Report)
+	switch {
+	case len(chunks) == 0 || missing == len(chunks):
+		a.Status = TranscriptFailed
+	case missing > 0:
+		a.Status = TranscriptPartial
+	default:
+		a.Status = TranscriptOK
+	}
+	if durationMs > 0 {
+		a.Coverage = 1 - float64(gapMs)/float64(durationMs)
+	}
+	return a
 }

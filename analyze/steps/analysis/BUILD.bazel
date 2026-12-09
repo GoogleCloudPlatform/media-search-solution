@@ -56,6 +56,7 @@ go_test(
     srcs = [
         "analysis_helpers_test.go",
         "boundaries_test.go",
+        "transcript_chunks_test.go",
         "transcript_test.go",
         "windowed_summary_test.go",
     ],
