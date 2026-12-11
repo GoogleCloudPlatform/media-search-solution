@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Transcript reliability:** each audio chunk is its own resumable step, so a rate-limited chunk no longer drops the whole transcript, and a finished chunk is never requested (or paid for) again. A failing chunk exits the job so Cloud Run's task retry resumes with only the missing chunks; on the last attempt it is recorded as missing and the transcript is saved as `partial`. Chunks are sent one at a time by default (`[transcription] max_concurrent_chunks = 1`). A chunk that stops early (`finishReason` other than `STOP`) or has more than 60 s without words that silence detection doesn't explain is re-requested once for that span. A chunk that finishes normally without any words (music or ambience without speech) is not re-requested, so media without speech isn't transcribed twice. A chunk the model rejects permanently (for example HTTP 400) is recorded as missing at once instead of after every task retry.
+- **Retries:** every content-generation call (transcription and the Flash models) uses capped exponential backoff with full jitter: up to 5 minutes of waiting and 10 attempts per Flash call, 5 attempts per transcription request (5-minute timeout each). Only 408, 429, 5xx, timeouts and network errors are retried, plus empty responses (no text from a Flash model, no candidate from the transcription model), which log their `finishReason`/`blockReason`. This replaces the fixed 1-minute retry for Flash calls and the 10/20/30-second retries for transcription; other errors (for example 400) fail at once. Embedding calls are unchanged.
+- **Seam de-duplication** in the transcript only compares the first word after a chunk seam, so repeated words inside a chunk ("move, move") are kept.
 - **Segmentation:** media is segmented on overlapping 5-minute windows instead of back-to-back 300-second chunks, so window edges no longer force segment breaks. Boundaries from neighbouring windows are merged at the seams and snapped to the nearest shot cut, pause between utterances or silence. Segment times are frame-accurate milliseconds (`start_ms`, `end_ms`) and never run past the end of the video. Set `[segmentation] mode = "chunked"` for the previous behaviour.
 - **Media IDs** are derived from the analyzed object name instead of the model-generated title, so two files that get the same title no longer share an ID.
 
@@ -19,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Transcript step:** word-level transcript of the speech with `gemini-3.5-transcribe` (chunked for media over 14 minutes, deterministic checks for broken or out-of-range word times), stored under `_derived/transcripts/` and used as context for segmentation and segment descriptions. Enabled by default; set `[transcription] enabled = false` to turn it off.
-- New BigQuery columns: `frame_rate`, `transcript_uri`, and per segment `start_ms`, `end_ms`, `boundary_source`, `transcript`. Re-run Terraform when upgrading.
+- New BigQuery columns: `frame_rate`, `transcript_uri`, `transcript_status`, `transcript_coverage`, and per segment `start_ms`, `end_ms`, `boundary_source`, `transcript`. Re-run Terraform when upgrading.
+- The media analysis job sets `max_retries = 3` explicitly and passes it to the job as `TASK_MAX_RETRIES`. Run `terraform apply` before deploying a new analysis image built outside Terraform (see README section 7).
 - `tools/reembed`: idempotent backfill of segment embeddings for a new embedding model.
 
 ### Fixed

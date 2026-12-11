@@ -56,11 +56,13 @@ go_test(
     srcs = [
         "analysis_helpers_test.go",
         "boundaries_test.go",
+        "transcript_chunks_test.go",
         "transcript_test.go",
         "windowed_summary_test.go",
     ],
     embed = [":analyze_workflow_lib"],
     deps = [
+        "//analyze/common",
         "//pkg/cloud",
         "//pkg/model",
         "@org_golang_google_genai//:genai",

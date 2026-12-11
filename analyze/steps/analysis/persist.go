@@ -41,6 +41,9 @@ type InputObjects struct {
 	ObjectName     string // bucket/object of the analyzed media; source of the stable media ID
 	FrameRate      string
 	TranscriptURI  string
+	// TranscriptStatus is ok, partial, failed or no_audio ("" when transcription is off).
+	TranscriptStatus   string
+	TranscriptCoverage float64
 }
 
 func persist_analysis_result(genaiRunConfig *common.GenaiRunConfig) {
@@ -109,6 +112,8 @@ func createPersistObj(inputObjects *InputObjects) *model.Media {
 	media.Segments = append(media.Segments, inputObjects.Segments...)
 	media.FrameRate = inputObjects.FrameRate
 	media.TranscriptURI = inputObjects.TranscriptURI
+	media.TranscriptStatus = inputObjects.TranscriptStatus
+	media.TranscriptCoverage = inputObjects.TranscriptCoverage
 	return media
 }
 
@@ -127,8 +132,10 @@ func getInputObjects(config *common.GenaiRunConfig) (*InputObjects, error) {
 	if probe, err := loadProbe(&config.BasicRunConfig); err == nil { // if NO error: optional field
 		inpubObjects.FrameRate = probe.FrameRate
 	}
-	utts, transcriptURI := loadTranscript(&config.BasicRunConfig)
-	inpubObjects.TranscriptURI = transcriptURI
+	utts, transcript := loadTranscript(&config.BasicRunConfig)
+	inpubObjects.TranscriptURI = transcript.URI
+	inpubObjects.TranscriptStatus = transcript.Status
+	inpubObjects.TranscriptCoverage = transcript.Coverage
 
 	segmentStepKeys := make([]string, len(contentSummary.SegmentTimeStamps))
 	segments := make([]*model.Segment, 0)

@@ -136,6 +136,9 @@ type Transcription struct {
 	Diarization     bool     `toml:"diarization"`       // Request speaker labels (unverified; not used for search).
 	MaxChunkSeconds int      `toml:"max_chunk_seconds"` // Longest audio chunk per request (word timestamps cap files at 15 min).
 	OverlapSeconds  int      `toml:"overlap_seconds"`   // Overlap between audio chunks, stitched at the midpoint.
+	// MaxConcurrentChunks limits parallel transcription requests per media file.
+	// One at a time avoids most 429s; a 14-minute chunk takes about 20 s.
+	MaxConcurrentChunks int `toml:"max_concurrent_chunks"`
 }
 
 // Segmentation configures how the summary step splits media into segments.

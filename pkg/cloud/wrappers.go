@@ -19,8 +19,6 @@ package cloud
 
 import (
 	"context"
-	"errors"
-	"log"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -68,26 +66,8 @@ func (q *QuotaAwareGenerativeAIModel) GenerateContent(ctx context.Context, syste
 	// Check if the rate limit allows a request.
 	if q.RateLimit.Allow() {
 		// If allowed, make the request to the LLM.
-		resp, err = q.ModelHandle.GenerateContent(ctx, q.ModelName, contents, &config)
-		if err != nil {
-			log.Printf("Error generating content: %v", err)
-			// If there's an error, check the retry count from the context.
-			retryCount, ok := ctx.Value("retry").(int)
-			if !ok {
-				// This is the first attempt.
-				retryCount = 0
-			}
-			if retryCount > 3 {
-				// If retry count exceeds the limit, return an error.
-				return nil, errors.New("failed generation on max retries")
-			}
-			// If retries are allowed, wait for one minute and try again.
-			errCtx := context.WithValue(ctx, "retry", retryCount+1)
-			time.Sleep(time.Minute * 1)
-			return q.ModelHandle.GenerateContent(errCtx, q.ModelName, contents, &config)
-		}
-		// If successful, return the response.
-		return resp, err
+		// Retries (with backoff) happen in GenerateMultiModalResponse.
+		return q.ModelHandle.GenerateContent(ctx, q.ModelName, contents, &config)
 	} else {
 		// If rate limit is exceeded, wait for 5 seconds and try again.
 		time.Sleep(time.Second * 5)

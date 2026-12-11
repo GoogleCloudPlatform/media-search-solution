@@ -220,7 +220,7 @@ Two distinct workflows are triggered:
 By default (`[transcription]` and `[segmentation]` in `configs/.env.toml`) the Analyze job:
 
 1. Probes the exact duration and frame rate, and detects shot cuts and silences with ffmpeg.
-2. Transcribes the speech with `gemini-3.5-transcribe` (word timestamps; media longer than 14 minutes is split into overlapping chunks and stitched). The transcript is stored at `gs://<low-res bucket>/_derived/transcripts/<file>.json`. If transcription fails, the job continues without it.
+2. Transcribes the speech with `gemini-3.5-transcribe` (word timestamps; media longer than 14 minutes is split into overlapping chunks and stitched). Each chunk is its own resumable step: a finished chunk is never requested again, a rate-limited chunk is retried with exponential backoff, and if it still fails the job exits and Cloud Run's task retry resumes with only the missing chunks. On the last attempt a chunk that still fails is recorded as missing, and the transcript is saved as `partial` with its gaps. Chunks that stop early or leave stretches of more than 60 seconds without words (that detected silences don't explain) are re-requested once for that span. Media without an audio track skips transcription (`no_audio`); a chunk where the model finds no words at all (music or ambience only) is not re-requested, and media without speech is stored with `has_speech: false` and no transcript text. The transcript is stored at `gs://<low-res bucket>/_derived/transcripts/<file>.json`; its `status` (`ok`, `partial`, `failed`, `no_audio`) and coverage are also stored on the BigQuery media row (`transcript_status`, `transcript_coverage`).
 3. Runs the segmentation model on **overlapping 5-minute windows** (1-minute overlap) with the window's transcript in the prompt. Each window only contributes boundaries from its middle part, so no window edge can force a break; near-duplicate boundaries from neighbouring windows are merged.
 4. Snaps every boundary to the nearest shot cut outside speech, pause between utterances, or silence (within 1.5 s), so segments don't cut through speech. Segment times are stored with millisecond precision (`start_ms`, `end_ms`) aligned to video frames, together with what the boundary was snapped to (`boundary_source`) and the segment's transcript.
 
@@ -258,6 +258,20 @@ After reviewing the job / issue, One can trigger the rerun of the workflow.
 Go to the Execution detail page, click the “Execute again” 
 
 The other method is to follow the [DeveloperSetup Doc](docs/DeveloperSetup.md) on how to **Manually trigger pipeline executions**
+
+##### Partial transcripts
+
+A transcript chunk that still fails after its retries (for example because the model keeps answering HTTP 429) makes the job exit, and Cloud Run retries the task (up to 3 times) with only the chunks that are missing. If a chunk still fails on the last attempt, or the model rejects it permanently (for example HTTP 400), the job continues: the chunk is recorded as missing and the transcript is saved with status `partial`. Segmentation and search work as usual, but the time ranges listed in the transcript's `gaps` have no speech text.
+
+To find affected files:
+
+```sql
+SELECT media_url, transcript_status, transcript_coverage
+FROM `media_ds.media`
+WHERE transcript_status IN ('partial', 'failed')
+```
+
+A missing chunk is not retried automatically later: the job records it as a finished step so the rest of the analysis can complete. To get a complete transcript, wait until the transcription model is less busy, then re-run the analysis for the file as described in section 6 (clean up the file, then upload it again). Keeping `[transcription] max_concurrent_chunks` at 1 (the default) and uploading fewer long files at the same time reduces 429s.
 
 ### 3. Searching for Media Content
 
@@ -337,7 +351,7 @@ There are several scenarios where a re-run of media analysis is necessary:
 
 ## 7. Upgrading an Existing Deployment to a New Embedding Model
 
-> **Release 1.2.0 also adds BigQuery columns** (`frame_rate`, `transcript_uri`, and `start_ms`, `end_ms`, `boundary_source`, `transcript` on segments) and a workflow rule that skips `_derived/` objects. Re-run the Terraform deployment (`terraform apply`) before processing new media; adding nullable columns doesn't touch existing rows. Media IDs are now derived from the analyzed object name instead of the generated title, so re-processing an existing file creates a new ID: clean the file up first (section 5).
+> **Release 1.2.0 also adds BigQuery columns** (`frame_rate`, `transcript_uri`, `transcript_status`, `transcript_coverage`, and `start_ms`, `end_ms`, `boundary_source`, `transcript` on segments), a workflow rule that skips `_derived/` objects, and analysis job settings (`max_retries`, `TASK_MAX_RETRIES`). Re-run the Terraform deployment (`terraform apply`) before processing new media; adding nullable columns doesn't touch existing rows. If you build and deploy the analysis image yourself instead of through Terraform, run `terraform apply` first: an analysis image from this release can't save results to a media table that doesn't have the new columns yet. Media IDs are now derived from the analyzed object name instead of the generated title, so re-processing an existing file creates a new ID: clean the file up first (section 5).
 
 
 Search only compares vectors produced by the embedding model configured in `configs/.env.toml` (`[embedding_models.multi-lingual]`), because vectors from different models or dimensionalities are not comparable. Release 1.2.0 switches the default from `text-embedding-005` to `gemini-embedding-2` (768 dimensions). After upgrading an existing deployment, **search returns no results for previously processed media until their segments are re-embedded**.
