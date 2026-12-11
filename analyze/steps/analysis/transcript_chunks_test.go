@@ -93,6 +93,7 @@ func (s *scriptedTranscriber) Transcribe(_ context.Context, span Interval) (Chun
 func TestTranscribeComplete(t *testing.T) {
 	c := Interval{825_000, 1_559_000}
 	errUnavailable := errors.New("503")
+	fewWords := []int64{826_000, 826_500, 827_000} // minSpeechWords words, then nothing
 	tests := []struct {
 		name          string
 		tr            *scriptedTranscriber
@@ -117,13 +118,36 @@ func TestTranscribeComplete(t *testing.T) {
 		},
 		{
 			"re-request without words: accepted as non-speech",
-			&scriptedTranscriber{results: []ChunkResult{{Words: words(826_000), FinishReason: "STOP"}, {}}, errs: []error{nil, nil}},
-			false, []Interval{c, {826_400, 1_559_000}}, []int64{826_000}, []Interval{{826_400, 1_559_000}},
+			&scriptedTranscriber{results: []ChunkResult{{Words: words(fewWords...), FinishReason: "STOP"}, {}}, errs: []error{nil, nil}},
+			false, []Interval{c, {827_400, 1_559_000}}, fewWords, []Interval{{827_400, 1_559_000}},
 		},
 		{
 			"words outside the re-requested span are ignored",
-			&scriptedTranscriber{results: []ChunkResult{{Words: words(826_000), FinishReason: "STOP"}, {Words: words(100, 900_000)}}, errs: []error{nil, nil}},
-			false, []Interval{c, {826_400, 1_559_000}}, []int64{826_000, 900_000}, nil,
+			&scriptedTranscriber{results: []ChunkResult{{Words: words(fewWords...), FinishReason: "STOP"}, {Words: words(100, 900_000)}}, errs: []error{nil, nil}},
+			false, []Interval{c, {827_400, 1_559_000}}, append(slices.Clone(fewWords), 900_000), nil,
+		},
+		{
+			// Music or ambience: the model finished normally with no words; the
+			// chunk isn't paid for twice.
+			"no words, finished normally: not re-requested, whole chunk non-speech",
+			&scriptedTranscriber{results: []ChunkResult{{FinishReason: "STOP"}}, errs: []error{nil}},
+			false, []Interval{c}, nil, []Interval{c},
+		},
+		{
+			"no words, finish reason not reported: not re-requested",
+			&scriptedTranscriber{results: []ChunkResult{{}}, errs: []error{nil}},
+			false, []Interval{c}, nil, []Interval{c},
+		},
+		{
+			"two stray words, finished normally: not re-requested",
+			&scriptedTranscriber{results: []ChunkResult{{Words: words(900_000, 1_200_000), FinishReason: "STOP"}}, errs: []error{nil}},
+			false, []Interval{c}, []int64{900_000, 1_200_000}, nil,
+		},
+		{
+			// Stopped early (for example MAX_TOKENS) before any word: the rest is still requested.
+			"no words, stopped early: tail re-requested",
+			&scriptedTranscriber{results: []ChunkResult{{FinishReason: "MAX_TOKENS"}, {Words: words(dense(830_000, 850_000)...)}}, errs: []error{nil, nil}},
+			false, []Interval{c, c}, dense(830_000, 850_000), nil,
 		},
 		{
 			"first request fails",
@@ -132,8 +156,8 @@ func TestTranscribeComplete(t *testing.T) {
 		},
 		{
 			"re-request fails",
-			&scriptedTranscriber{results: []ChunkResult{{Words: words(826_000), FinishReason: "STOP"}, {}}, errs: []error{nil, errUnavailable}},
-			true, []Interval{c, {826_400, 1_559_000}}, []int64{826_000}, nil,
+			&scriptedTranscriber{results: []ChunkResult{{Words: words(fewWords...), FinishReason: "STOP"}, {}}, errs: []error{nil, errUnavailable}},
+			true, []Interval{c, {827_400, 1_559_000}}, fewWords, nil,
 		},
 	}
 	for _, tc := range tests {

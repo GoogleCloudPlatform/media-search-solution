@@ -322,10 +322,27 @@ func suspiciousSpans(c Interval, words []Word, finishReason string, silences []I
 	}
 	tailSpan := Interval{last, c.EndMs}
 	tailLong := tailSpan.EndMs-tailSpan.StartMs > completenessGapMs && !explainedBySilence(tailSpan, silences)
-	if (finishReason != "" && finishReason != finishStop || tailLong) && tailSpan.EndMs-tailSpan.StartMs >= minRerequestMs {
+	if (!finishedNormally(finishReason) || tailLong) && tailSpan.EndMs-tailSpan.StartMs >= minRerequestMs {
 		out = append(out, tailSpan)
 	}
 	return out
+}
+
+// finishedNormally reports whether a request ended with STOP; an empty finish
+// reason (not reported) counts as STOP.
+func finishedNormally(finishReason string) bool {
+	return finishReason == "" || finishReason == finishStop
+}
+
+// wordsIn counts the words that start inside c.
+func wordsIn(words []Word, c Interval) int {
+	n := 0
+	for _, w := range words {
+		if w.StartMs >= c.StartMs && w.StartMs < c.EndMs {
+			n++
+		}
+	}
+	return n
 }
 
 func explainedBySilence(span Interval, silences []Interval) bool {
@@ -341,12 +358,21 @@ func explainedBySilence(span Interval, silences []Interval) bool {
 
 // transcribeComplete transcribes chunk c and re-requests suspicious spans once.
 // Words from a re-request are merged in; a span that still has no words is
-// accepted as non-speech. Any request error is returned (the caller decides
-// whether to retry the chunk later).
+// accepted as non-speech. A chunk that finished normally with fewer than
+// minSpeechWords words (music or ambience without speech) isn't re-requested:
+// that would only pay for the same audio again. Any request error is returned
+// (the caller decides whether to retry the chunk later), together with the
+// words received so far.
 func transcribeComplete(ctx context.Context, tr transcriber, c Interval, silences []Interval) (ChunkResult, error) {
 	res, err := tr.Transcribe(ctx, c)
 	if err != nil {
 		return res, err
+	}
+	if n := wordsIn(res.Words, c); n < minSpeechWords && finishedNormally(res.FinishReason) {
+		if n == 0 {
+			res.NonSpeech = append(res.NonSpeech, c)
+		}
+		return res, nil
 	}
 	for _, span := range suspiciousSpans(c, res.Words, res.FinishReason, silences) {
 		extra, err := tr.Transcribe(ctx, span)
