@@ -17,85 +17,129 @@ package cloud
 import (
 	"context"
 	"errors"
+	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
+	"syscall"
 	"time"
 
 	"google.golang.org/genai"
 )
 
-// RetryPolicy is capped exponential backoff with full jitter, bounded by a
-// total time budget. The zero value of each field selects the default.
+// Default retry settings, used for zero-valued RetryPolicy fields.
+const (
+	defaultInitialWait = 5 * time.Second
+	defaultMaxWait     = 2 * time.Minute
+	defaultWaitBudget  = 5 * time.Minute
+	defaultMaxAttempts = 10
+)
+
+// RetryPolicy is capped exponential backoff with full jitter. The zero value of
+// each field selects its default.
 type RetryPolicy struct {
 	Initial time.Duration // first maximum wait (default 5 s)
 	Max     time.Duration // cap on the maximum wait (default 2 min)
-	Budget  time.Duration // give up when the next wait would end after this (default 5 min)
+	// Budget caps the total time spent waiting between attempts (default 5 min).
+	// Time spent inside calls doesn't count, so a call that times out is still
+	// retried.
+	Budget time.Duration
+	// MaxAttempts caps the number of calls (default 10), which bounds the total
+	// time when calls are slow.
+	MaxAttempts int
 
 	// Test hooks.
-	now   func() time.Time
 	sleep func(context.Context, time.Duration) error
 	rand  func(int64) int64
 }
 
 // DefaultRetryPolicy is used for every Gemini call.
-var DefaultRetryPolicy = RetryPolicy{Initial: 5 * time.Second, Max: 2 * time.Minute, Budget: 5 * time.Minute}
+var DefaultRetryPolicy = RetryPolicy{}
 
 // Retry runs fn with DefaultRetryPolicy.
 func Retry(ctx context.Context, fn func(context.Context) error) error {
 	return DefaultRetryPolicy.Do(ctx, fn)
 }
 
-// Do runs fn until it succeeds, returns a non-retryable error, or the budget
-// would be exceeded by the next wait. It returns the last error.
+func (p RetryPolicy) withDefaults() RetryPolicy {
+	if p.Initial <= 0 {
+		p.Initial = defaultInitialWait
+	}
+	if p.Max <= 0 {
+		p.Max = defaultMaxWait
+	}
+	if p.Budget <= 0 {
+		p.Budget = defaultWaitBudget
+	}
+	if p.MaxAttempts <= 0 {
+		p.MaxAttempts = defaultMaxAttempts
+	}
+	if p.sleep == nil {
+		p.sleep = sleepCtx
+	}
+	if p.rand == nil {
+		p.rand = rand.Int64N
+	}
+	return p
+}
+
+// Do calls fn until it succeeds or returns an error that isn't Retryable.
+// Before each retry it waits a random time in [0, wait) and then doubles wait,
+// up to Max. It stops when the next wait would take the total waiting time past
+// Budget, or after MaxAttempts calls, and returns fn's last error. If ctx is
+// done, it returns ctx.Err() instead.
 func (p RetryPolicy) Do(ctx context.Context, fn func(context.Context) error) error {
-	initial, maxWait, budget := p.Initial, p.Max, p.Budget
-	if initial <= 0 {
-		initial = 5 * time.Second
-	}
-	if maxWait <= 0 {
-		maxWait = 2 * time.Minute
-	}
-	if budget <= 0 {
-		budget = 5 * time.Minute
-	}
-	now, sleep, rnd := p.now, p.sleep, p.rand
-	if now == nil {
-		now = time.Now
-	}
-	if sleep == nil {
-		sleep = sleepCtx
-	}
-	if rnd == nil {
-		rnd = rand.Int64N
-	}
-	deadline, wait := now().Add(budget), initial
-	for {
+	p = p.withDefaults()
+	var waited time.Duration
+	wait := p.Initial
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		err := fn(ctx)
 		if err == nil || !Retryable(err) {
 			return err
 		}
-		d := time.Duration(rnd(int64(wait))) // full jitter in [0, wait)
-		if now().Add(d).After(deadline) {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr // the caller's deadline or cancellation, not the call's own timeout
+		}
+		d := time.Duration(p.rand(int64(wait))) // full jitter in [0, wait)
+		if attempt >= p.MaxAttempts || waited+d > p.Budget {
 			return err
 		}
-		if serr := sleep(ctx, d); serr != nil {
+		if serr := p.sleep(ctx, d); serr != nil {
 			return serr
 		}
-		wait = min(2*wait, maxWait)
+		waited += d
+		wait = min(2*wait, p.Max)
 	}
 }
 
-// Retryable reports whether err is worth retrying: HTTP 429, 5xx, or a timeout.
+// Retryable reports whether err is worth retrying: HTTP 429 or 5xx, a timeout,
+// a network error (connection reset, unexpected EOF, transport failure) or
+// ErrEmptyResponse.
 func Retryable(err error) bool {
 	var apiErr genai.APIError
 	if errors.As(err, &apiErr) {
-		return apiErr.Code == http.StatusTooManyRequests || apiErr.Code >= 500
+		return retryableCode(apiErr.Code)
 	}
 	var apiErrPtr *genai.APIError
 	if errors.As(err, &apiErrPtr) {
-		return apiErrPtr.Code == http.StatusTooManyRequests || apiErrPtr.Code >= 500
+		return retryableCode(apiErrPtr.Code)
 	}
-	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrEmptyResponse)
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	var netErr net.Error // includes *url.Error from the HTTP client
+	return errors.As(err, &netErr) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ErrEmptyResponse)
+}
+
+func retryableCode(code int) bool {
+	return code == http.StatusTooManyRequests || code >= http.StatusInternalServerError
 }
 
 // ErrEmptyResponse marks a successful call that returned no usable content; it is retried.

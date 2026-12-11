@@ -62,6 +62,7 @@ go_test(
     ],
     embed = [":analyze_workflow_lib"],
     deps = [
+        "//analyze/common",
         "//pkg/cloud",
         "//pkg/model",
         "@org_golang_google_genai//:genai",

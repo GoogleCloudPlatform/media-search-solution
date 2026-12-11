@@ -70,7 +70,6 @@ type TranscriptSummary struct {
 	Utterances int         `json:"utterances"`
 	HasSpeech  bool        `json:"has_speech"`
 	Guards     GuardReport `json:"guards"`
-	Error      string      `json:"error,omitempty"`
 }
 
 // CandidateData is stored at _derived/boundaries/<object>.json.
@@ -309,9 +308,15 @@ func parseSilences(stderr string) []Interval {
 // a failed chunk is saved as missing, and the parent ims_transcript step stitches
 // what exists and records status "partial" with the gaps.
 
+// Chunk step statuses.
+const (
+	chunkOK      = "ok"      // transcribed; words are in the chunk object
+	chunkMissing = "missing" // still failing on the last task attempt
+)
+
 // chunkStepOutput is the (small) step metadata of one chunk.
 type chunkStepOutput struct {
-	Status       string     `json:"status"` // ok or missing
+	Status       string     `json:"status"` // chunkOK or chunkMissing
 	URI          string     `json:"uri,omitempty"`
 	Words        int        `json:"words"`
 	FinishReason string     `json:"finish_reason,omitempty"`
@@ -333,6 +338,10 @@ func chunkObject(cfg *common.BasicRunConfig, c Interval) string {
 // lastTaskAttempt reports whether this is the last Cloud Run task attempt
 // (CLOUD_RUN_TASK_ATTEMPT starts at 0; TASK_MAX_RETRIES matches the job's
 // max_retries). Outside Cloud Run there is no retry, so every run is the last.
+// defaultTaskMaxRetries is used when TASK_MAX_RETRIES isn't set; it matches the
+// job's max_retries in Terraform (local.analysis_job_max_retries).
+const defaultTaskMaxRetries = 3
+
 func lastTaskAttempt(getenv func(string) (string, bool)) bool {
 	a, ok := getenv("CLOUD_RUN_TASK_ATTEMPT")
 	if !ok {
@@ -342,7 +351,7 @@ func lastTaskAttempt(getenv func(string) (string, bool)) bool {
 	if err != nil {
 		return true
 	}
-	maxRetries := 3
+	maxRetries := defaultTaskMaxRetries
 	if m, ok := getenv("TASK_MAX_RETRIES"); ok {
 		if v, err := strconv.Atoi(m); err == nil {
 			maxRetries = v
@@ -366,9 +375,13 @@ func get_transcript(genaiRunConfig *common.GenaiRunConfig) {
 	if err != nil {
 		log.Fatalf("transcript: %v", err)
 	}
+	// The chunk plan (and so every chunk step key) depends on the silences, so
+	// planning without them after a failed read would orphan finished chunks.
+	// The boundary step always writes this file, so a failed read is transient:
+	// exit and let the task retry.
 	var cand CandidateData
 	if err := readDerived(cfg, derivedObject("boundaries", cfg), &cand); err != nil {
-		log.Printf("Warning: no silences for chunk planning (%v)", err)
+		log.Fatalf("transcript: read boundary candidates for chunk planning: %v", err)
 	}
 	chunks := planAudioChunks(probe.DurationMs, int64(conf.MaxChunkSeconds)*1000, int64(conf.OverlapSeconds)*1000, cand.Silences)
 	tr := &geminiTranscriber{genaiRunConfig: genaiRunConfig, conf: conf, path: path}
@@ -410,7 +423,7 @@ func runChunk(cfg *common.BasicRunConfig, tr transcriber, c Interval, silences [
 			return "", fmt.Errorf("chunk %d-%d ms: %w", c.StartMs, c.EndMs, err)
 		}
 		log.Printf("Warning: chunk %d-%d ms failed on the last attempt, saving it as missing: %v", c.StartMs, c.EndMs, err)
-		b, _ := json.Marshal(chunkStepOutput{Status: "missing", Error: tail(err.Error(), 300)})
+		b, _ := json.Marshal(chunkStepOutput{Status: chunkMissing, Error: tail(err.Error(), 300)})
 		return string(b), nil
 	}
 	uri, err := writeDerived(cfg, chunkObject(cfg, c), res)
@@ -418,7 +431,7 @@ func runChunk(cfg *common.BasicRunConfig, tr transcriber, c Interval, silences [
 		return "", err
 	}
 	b, _ := json.Marshal(chunkStepOutput{
-		Status: "ok", URI: uri, Words: len(res.Words), FinishReason: res.FinishReason, Rerequests: res.Rerequests,
+		Status: chunkOK, URI: uri, Words: len(res.Words), FinishReason: res.FinishReason, Rerequests: res.Rerequests,
 		InputTokens: res.InputTokens, OutputTokens: res.OutputTokens, NonSpeech: res.NonSpeech,
 	})
 	return string(b), nil
@@ -435,7 +448,7 @@ func assembleAndSave(cfg *common.BasicRunConfig, model string, durationMs int64,
 	for i, c := range chunks {
 		outcomes[i] = chunkOutcome{Interval: c, Missing: true}
 		var o chunkStepOutput
-		if json.Unmarshal([]byte(outputs[keys[i]]), &o) != nil || o.Status != "ok" {
+		if json.Unmarshal([]byte(outputs[keys[i]]), &o) != nil || o.Status != chunkOK {
 			continue
 		}
 		var res ChunkResult
@@ -487,6 +500,10 @@ type geminiTranscriber struct {
 	path           string
 }
 
+// transcribeCallTimeout bounds one transcription request (a 14-minute chunk
+// usually takes about 20 s); a request that hits it is retried.
+const transcribeCallTimeout = 10 * time.Minute
+
 func (g *geminiTranscriber) Transcribe(ctx context.Context, span Interval) (ChunkResult, error) {
 	tmp, err := os.CreateTemp("", "chunk-*.mp3")
 	if err != nil {
@@ -512,15 +529,20 @@ func (g *geminiTranscriber) Transcribe(ctx context.Context, span Interval) (Chun
 	}
 	contents := []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{genai.NewPartFromBytes(audio, "audio/mpeg")}}}
 	var resp *genai.GenerateContentResponse
-	err = cloud.Retry(ctx, func(ctx context.Context) error {
-		cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	err = cloud.Retry(ctx, func(rctx context.Context) error {
+		cctx, cancel := context.WithTimeout(rctx, transcribeCallTimeout)
 		defer cancel()
-		var err error
-		resp, err = g.genaiRunConfig.GenAIClient.Models.GenerateContent(cctx, g.conf.Model, contents, gc)
-		if err != nil {
-			log.Printf("transcription request %d-%d ms failed: %v", span.StartMs, span.EndMs, err)
+		r, callErr := g.genaiRunConfig.GenAIClient.Models.GenerateContent(cctx, g.conf.Model, contents, gc)
+		if callErr != nil {
+			log.Printf("transcription request %d-%d ms failed: %v", span.StartMs, span.EndMs, callErr)
+			return callErr
 		}
-		return err
+		if r == nil {
+			log.Printf("transcription request %d-%d ms returned no response", span.StartMs, span.EndMs)
+			return cloud.ErrEmptyResponse
+		}
+		resp = r
+		return nil
 	})
 	if err != nil {
 		return ChunkResult{}, err
@@ -539,7 +561,7 @@ func (g *geminiTranscriber) Transcribe(ctx context.Context, span Interval) (Chun
 // A response without content (no speech) yields no words.
 func wordsFromResponse(resp *genai.GenerateContentResponse, offsetMs int64) []Word {
 	var out []Word
-	if resp == nil || len(resp.Candidates) == 0 || resp.Candidates[0].Content == nil {
+	if resp == nil || len(resp.Candidates) == 0 || resp.Candidates[0] == nil || resp.Candidates[0].Content == nil {
 		return out
 	}
 	for _, p := range resp.Candidates[0].Content.Parts {

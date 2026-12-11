@@ -259,6 +259,20 @@ Go to the Execution detail page, click the “Execute again”
 
 The other method is to follow the [DeveloperSetup Doc](docs/DeveloperSetup.md) on how to **Manually trigger pipeline executions**
 
+##### Partial transcripts
+
+A transcript chunk that is still rate-limited (HTTP 429) after its retries makes the job exit, and Cloud Run retries the task (up to 3 times) with only the chunks that are missing. If a chunk still fails on the last attempt, the job continues: the chunk is recorded as missing and the transcript is saved with status `partial`. Segmentation and search work as usual, but the time ranges listed in the transcript's `gaps` have no speech text.
+
+To find affected files:
+
+```sql
+SELECT media_url, transcript_status, transcript_coverage
+FROM `media_ds.media`
+WHERE transcript_status IN ('partial', 'failed')
+```
+
+A missing chunk is not retried automatically later: the job records it as a finished step so the rest of the analysis can complete. To get a complete transcript, wait until the transcription model is less busy, then re-run the analysis for the file as described in section 6 (clean up the file, then upload it again). Keeping `[transcription] max_concurrent_chunks` at 1 (the default) and uploading fewer long files at the same time reduces 429s.
+
 ### 3. Searching for Media Content
 
 Once the processing is finished, you can use the web application to search for content within your video.
@@ -337,7 +351,7 @@ There are several scenarios where a re-run of media analysis is necessary:
 
 ## 7. Upgrading an Existing Deployment to a New Embedding Model
 
-> **Release 1.2.0 also adds BigQuery columns** (`frame_rate`, `transcript_uri`, and `start_ms`, `end_ms`, `boundary_source`, `transcript` on segments) and a workflow rule that skips `_derived/` objects. Re-run the Terraform deployment (`terraform apply`) before processing new media; adding nullable columns doesn't touch existing rows. Media IDs are now derived from the analyzed object name instead of the generated title, so re-processing an existing file creates a new ID: clean the file up first (section 5).
+> **Release 1.2.0 also adds BigQuery columns** (`frame_rate`, `transcript_uri`, `transcript_status`, `transcript_coverage`, and `start_ms`, `end_ms`, `boundary_source`, `transcript` on segments), a workflow rule that skips `_derived/` objects, and analysis job settings (`max_retries`, `TASK_MAX_RETRIES`). Re-run the Terraform deployment (`terraform apply`) before processing new media; adding nullable columns doesn't touch existing rows. If you build and deploy the analysis image yourself instead of through Terraform, run `terraform apply` first: an analysis image from this release can't save results to a media table that doesn't have the new columns yet. Media IDs are now derived from the analyzed object name instead of the generated title, so re-processing an existing file creates a new ID: clean the file up first (section 5).
 
 
 Search only compares vectors produced by the embedding model configured in `configs/.env.toml` (`[embedding_models.multi-lingual]`), because vectors from different models or dimensionalities are not comparable. Release 1.2.0 switches the default from `text-embedding-005` to `gemini-embedding-2` (768 dimensions). After upgrading an existing deployment, **search returns no results for previously processed media until their segments are re-embedded**.

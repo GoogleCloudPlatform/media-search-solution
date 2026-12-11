@@ -57,10 +57,10 @@ func TestGenerateMultiModalResponse(t *testing.T) {
 	out, _ := meter.Int64Counter("out")
 	retry, _ := meter.Int64Counter("retry")
 	apiErr := genai.APIError{Code: 429, Message: "resource exhausted"}
-	// Fake clock: no real sleeping; a 1-minute budget allows 4 retries (waits ~5, 10, 20, 20 s).
-	clock := &fakeClock{t: time.Unix(0, 0)}
-	defer func(p RetryPolicy) { modelRetryPolicy = p }(modelRetryPolicy)
-	modelRetryPolicy = testPolicy(clock, time.Minute)
+	// No real sleeping; a 1-minute budget allows 4 retries (waits ~5, 10, 20, 20 s).
+	saved := modelRetryPolicy
+	t.Cleanup(func() { modelRetryPolicy = saved })
+	modelRetryPolicy = testPolicy(&fakeSleeper{}, time.Minute)
 
 	tests := []struct {
 		name      string
@@ -94,15 +94,14 @@ func TestGenerateMultiModalResponse(t *testing.T) {
 			"", true, 1,
 		},
 		{
-			"blocked prompt (empty) is retried, then succeeds",
+			"empty response with a block reason is retried, then succeeds",
 			&scriptedGenerator{resps: []*genai.GenerateContentResponse{{PromptFeedback: &genai.GenerateContentResponsePromptFeedback{BlockReason: "OTHER"}}, textResponse("ok")}, errs: []error{nil, nil}},
 			"ok", false, 2,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			clock.t = time.Unix(0, 0)
-			got, err := GenerateMultiModalResponse(context.Background(), in, out, retry, 0, tc.gen, "", "", nil, nil)
+			got, err := GenerateMultiModalResponse(context.Background(), in, out, retry, tc.gen, "", "", nil, nil)
 			if got != tc.want || (err != nil) != tc.wantErr || tc.gen.calls != tc.wantCalls {
 				t.Errorf("GenerateMultiModalResponse(%s) = (%q, %v) after %d calls, want (%q, error=%v) after %d calls",
 					tc.name, got, err, tc.gen.calls, tc.want, tc.wantErr, tc.wantCalls)

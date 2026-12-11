@@ -128,6 +128,14 @@ resource "google_eventarc_trigger" "proxy_workflow_trigger" {
   depends_on = [time_sleep.wait_for_iam_propagation]
 }
 
+locals {
+  # Cloud Run task retries for the analysis job. Failed steps (for example a
+  # rate-limited transcript chunk) exit the task, and a retry resumes from the
+  # saved steps. The job also gets this value as TASK_MAX_RETRIES so the
+  # transcript step knows when it is on its last attempt.
+  analysis_job_max_retries = 3
+}
+
 resource "google_cloud_run_v2_job" "media_analysis_job" {
   name     = "media-analysis-job"
   location = var.region
@@ -160,11 +168,11 @@ resource "google_cloud_run_v2_job" "media_analysis_job" {
           name  = "GCP_CONFIG_PREFIX"
           value = "/mnt/${var.config_bucket}"
         }
-        # Must match max_retries below: on the last attempt the transcript step
-        # saves chunks it still can't transcribe as missing instead of failing.
+        # On the last attempt the transcript step saves chunks it still can't
+        # transcribe as missing instead of failing.
         env {
           name  = "TASK_MAX_RETRIES"
-          value = "3"
+          value = tostring(local.analysis_job_max_retries)
         }
         resources {
           limits = {
@@ -173,13 +181,11 @@ resource "google_cloud_run_v2_job" "media_analysis_job" {
           }
         }
       }
-      # Failed steps (for example a rate-limited transcript chunk) exit the task;
-      # a retry resumes from the saved steps.
-      max_retries     = 3
+      max_retries     = local.analysis_job_max_retries
       service_account = var.media_search_service_account_email
       # A 94-minute film takes about 50 minutes with transcription; allow longer
       # media to finish in one attempt (steps also resume on a retry).
-      timeout         = "10800s"
+      timeout = "10800s"
     }
   }
 }

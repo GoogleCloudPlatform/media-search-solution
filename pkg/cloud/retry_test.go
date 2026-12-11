@@ -18,30 +18,31 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/url"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 
 	"google.golang.org/genai"
 )
 
-// fakeClock records sleeps and advances time by them.
-type fakeClock struct {
-	t      time.Time
+// fakeSleeper records the waits instead of sleeping.
+type fakeSleeper struct {
 	sleeps []time.Duration
 }
 
-func (c *fakeClock) now() time.Time { return c.t }
-func (c *fakeClock) sleep(_ context.Context, d time.Duration) error {
-	c.sleeps = append(c.sleeps, d)
-	c.t = c.t.Add(d)
+func (s *fakeSleeper) sleep(_ context.Context, d time.Duration) error {
+	s.sleeps = append(s.sleeps, d)
 	return nil
 }
 
 // testPolicy uses the maximum jitter (rand returns n-1) so waits are predictable.
-func testPolicy(c *fakeClock, budget time.Duration) RetryPolicy {
+func testPolicy(s *fakeSleeper, budget time.Duration) RetryPolicy {
 	return RetryPolicy{Initial: 5 * time.Second, Max: 20 * time.Second, Budget: budget,
-		now: c.now, sleep: c.sleep, rand: func(n int64) int64 { return n - 1 }}
+		sleep: s.sleep, rand: func(n int64) int64 { return n - 1 }}
 }
 
 var (
@@ -52,73 +53,112 @@ var (
 
 func TestRetryable(t *testing.T) {
 	tests := []struct {
+		name string
 		err  error
 		want bool
 	}{
-		{err429, true},
-		{err503, true},
-		{fmt.Errorf("wrapped: %w", err429), true},
-		{err400, false},
-		{context.DeadlineExceeded, true},
-		{ErrEmptyResponse, true},
-		{context.Canceled, false},
-		{errors.New("other"), false},
-	}
-	for _, tc := range tests {
-		if got := Retryable(tc.err); got != tc.want {
-			t.Errorf("Retryable(%v) = %v, want %v", tc.err, got, tc.want)
-		}
-	}
-}
-
-func TestRetryPolicyDo(t *testing.T) {
-	const ms = time.Millisecond
-	tests := []struct {
-		name       string
-		errs       []error // returned by successive calls; nil = success
-		budget     time.Duration
-		wantErr    error
-		wantCalls  int
-		wantSleeps []time.Duration
-	}{
-		{"success first try", []error{nil}, time.Minute, nil, 1, nil},
-		{"429 then success", []error{err429, nil}, time.Minute, nil, 2, []time.Duration{5*time.Second - 1}},
-		{"non-retryable error returned at once", []error{err400}, time.Minute, err400, 1, nil},
-		{
-			"waits double up to the cap", []error{err429, err429, err429, err429, nil}, time.Hour, nil, 5,
-			[]time.Duration{5*time.Second - 1, 10*time.Second - 1, 20*time.Second - 1, 20*time.Second - 1},
-		},
-		{
-			// Waits ~5 s and ~10 s fit in 16 s; the next (~20 s) would exceed it, so the last error is returned.
-			"gives up when the next wait would exceed the budget", []error{err429, err429, err503, err429}, 16 * time.Second, err503, 3,
-			[]time.Duration{5*time.Second - 1, 10*time.Second - 1},
-		},
-		{"zero budget: no retry", []error{err429, nil}, 1 * ms, err429, 1, nil},
+		{name: "429", err: err429, want: true},
+		{name: "503 pointer", err: err503, want: true},
+		{name: "wrapped 429", err: fmt.Errorf("wrapped: %w", err429), want: true},
+		{name: "400", err: err400, want: false},
+		{name: "deadline exceeded", err: context.DeadlineExceeded, want: true},
+		{name: "empty response", err: ErrEmptyResponse, want: true},
+		{name: "connection reset", err: &url.Error{Op: "Post", URL: "https://example.com", Err: syscall.ECONNRESET}, want: true},
+		{name: "unexpected EOF", err: fmt.Errorf("reading body: %w", io.ErrUnexpectedEOF), want: true},
+		{name: "dial error", err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, want: true},
+		{name: "cancelled", err: context.Canceled, want: false},
+		{name: "cancelled transport", err: &url.Error{Op: "Post", URL: "https://example.com", Err: context.Canceled}, want: false},
+		{name: "other", err: errors.New("other"), want: false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			clock := &fakeClock{t: time.Unix(0, 0)}
-			calls := 0
-			err := testPolicy(clock, tc.budget).Do(context.Background(), func(context.Context) error {
-				calls++
-				return tc.errs[calls-1]
-			})
-			// genai.APIError isn't comparable (it has a slice field), so compare messages.
-			if fmt.Sprint(err) != fmt.Sprint(tc.wantErr) || calls != tc.wantCalls || !slices.Equal(clock.sleeps, tc.wantSleeps) {
-				t.Errorf("Do(%s) = %v after %d calls, sleeps %v; want %v after %d calls, sleeps %v",
-					tc.name, err, calls, clock.sleeps, tc.wantErr, tc.wantCalls, tc.wantSleeps)
+			if got := Retryable(tc.err); got != tc.want {
+				t.Errorf("Retryable(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}
 }
 
-func TestRetryPolicyStopsOnCancelledContext(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	p := RetryPolicy{Initial: time.Second, Budget: time.Minute, rand: func(n int64) int64 { return n - 1 }}
-	calls := 0
-	err := p.Do(ctx, func(context.Context) error { calls++; return err429 })
-	if !errors.Is(err, context.Canceled) || calls != 1 {
-		t.Errorf("Do(cancelled ctx) = %v after %d calls, want context.Canceled after 1 call", err, calls)
+func TestRetryPolicyDo(t *testing.T) {
+	tests := []struct {
+		name        string
+		errs        []error // returned by successive calls; nil = success
+		budget      time.Duration
+		maxAttempts int
+		wantErr     error
+		wantCalls   int
+		wantSleeps  []time.Duration
+	}{
+		{name: "success first try", errs: []error{nil}, budget: time.Minute, wantCalls: 1},
+		{name: "429 then success", errs: []error{err429, nil}, budget: time.Minute, wantCalls: 2,
+			wantSleeps: []time.Duration{5*time.Second - 1}},
+		{name: "non-retryable error returned at once", errs: []error{err400}, budget: time.Minute, wantErr: err400, wantCalls: 1},
+		{
+			name: "waits double up to the cap", errs: []error{err429, err429, err429, err429, nil}, budget: time.Hour, wantCalls: 5,
+			wantSleeps: []time.Duration{5*time.Second - 1, 10*time.Second - 1, 20*time.Second - 1, 20*time.Second - 1},
+		},
+		{
+			// Waits ~5 s and ~10 s fit in 16 s; the next (~20 s) would exceed it, so the last error is returned.
+			name: "gives up when the next wait would exceed the budget", errs: []error{err429, err429, err503, err429},
+			budget: 16 * time.Second, wantErr: err503, wantCalls: 3,
+			wantSleeps: []time.Duration{5*time.Second - 1, 10*time.Second - 1},
+		},
+		{name: "budget shorter than the first wait: no retry", errs: []error{err429, nil}, budget: time.Second, wantErr: err429, wantCalls: 1},
+		{
+			// A call that times out after its own deadline still gets retried: only waits count against the budget.
+			name: "timed-out calls are retried", errs: []error{context.DeadlineExceeded, context.DeadlineExceeded, nil},
+			budget: 16 * time.Second, wantCalls: 3,
+			wantSleeps: []time.Duration{5*time.Second - 1, 10*time.Second - 1},
+		},
+		{
+			name: "stops after MaxAttempts", errs: []error{err429, err429, err503, nil}, budget: time.Hour, maxAttempts: 3,
+			wantErr: err503, wantCalls: 3, wantSleeps: []time.Duration{5*time.Second - 1, 10*time.Second - 1},
+		},
+		{
+			name: "network error then success", errs: []error{&url.Error{Op: "Post", URL: "u", Err: syscall.ECONNRESET}, nil},
+			budget: time.Minute, wantCalls: 2, wantSleeps: []time.Duration{5*time.Second - 1},
+		},
 	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &fakeSleeper{}
+			p := testPolicy(s, tc.budget)
+			p.MaxAttempts = tc.maxAttempts
+			calls := 0
+			err := p.Do(context.Background(), func(context.Context) error {
+				calls++
+				return tc.errs[calls-1]
+			})
+			// genai.APIError isn't comparable (it has a slice field), so compare messages.
+			if fmt.Sprint(err) != fmt.Sprint(tc.wantErr) || calls != tc.wantCalls || !slices.Equal(s.sleeps, tc.wantSleeps) {
+				t.Errorf("Do() = %v after %d calls, sleeps %v; want %v after %d calls, sleeps %v",
+					err, calls, s.sleeps, tc.wantErr, tc.wantCalls, tc.wantSleeps)
+			}
+		})
+	}
+}
+
+func TestRetryPolicyDoContext(t *testing.T) {
+	t.Run("cancelled before the first call", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		calls := 0
+		err := testPolicy(&fakeSleeper{}, time.Minute).Do(ctx, func(context.Context) error { calls++; return nil })
+		if !errors.Is(err, context.Canceled) || calls != 0 {
+			t.Errorf("Do(cancelled ctx) = %v after %d calls, want context.Canceled after 0 calls", err, calls)
+		}
+	})
+	t.Run("cancelled during a call", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		calls := 0
+		err := testPolicy(&fakeSleeper{}, time.Minute).Do(ctx, func(context.Context) error {
+			calls++
+			cancel()
+			return err429
+		})
+		if !errors.Is(err, context.Canceled) || calls != 1 {
+			t.Errorf("Do(ctx cancelled in call) = %v after %d calls, want context.Canceled after 1 call", err, calls)
+		}
+	})
 }

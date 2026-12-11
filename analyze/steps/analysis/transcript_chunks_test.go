@@ -16,10 +16,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
 )
 
 func words(starts ...int64) []Word {
@@ -79,6 +84,9 @@ type scriptedTranscriber struct {
 func (s *scriptedTranscriber) Transcribe(_ context.Context, span Interval) (ChunkResult, error) {
 	i := len(s.spans)
 	s.spans = append(s.spans, span)
+	if i >= len(s.results) {
+		return ChunkResult{}, fmt.Errorf("unexpected Transcribe call %d for span %v", i+1, span)
+	}
 	return s.results[i], s.errs[i]
 }
 
@@ -192,8 +200,41 @@ func TestLastTaskAttempt(t *testing.T) {
 		{"unparsable attempt counts as last", map[string]string{"CLOUD_RUN_TASK_ATTEMPT": "x"}, true},
 	}
 	for _, tc := range tests {
-		if got := lastTaskAttempt(env(tc.env)); got != tc.want {
-			t.Errorf("lastTaskAttempt(%v) = %v, want %v", tc.env, got, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			if got := lastTaskAttempt(env(tc.env)); got != tc.want {
+				t.Errorf("lastTaskAttempt(%v) = %v, want %v", tc.env, got, tc.want)
+			}
+		})
 	}
+}
+
+// TestRunChunkFailure covers the two failure outcomes of a chunk step: before the
+// last task attempt the error is returned (so the task exits and retries); on the
+// last attempt the chunk is saved as missing so the transcript can be assembled.
+// The success path writes the chunk object to GCS and is covered by the sandbox run.
+func TestRunChunkFailure(t *testing.T) {
+	cfg := &common.BasicRunConfig{Ctx: context.Background()}
+	chunk := Interval{StartMs: 0, EndMs: 60_000}
+	errUnavailable := errors.New("503 unavailable")
+	t.Run("not the last attempt", func(t *testing.T) {
+		tr := &scriptedTranscriber{results: []ChunkResult{{}}, errs: []error{errUnavailable}}
+		out, err := runChunk(cfg, tr, chunk, nil, false)
+		if err == nil || out != "" {
+			t.Errorf("runChunk(last=false) = (%q, %v), want (\"\", error)", out, err)
+		}
+	})
+	t.Run("last attempt", func(t *testing.T) {
+		tr := &scriptedTranscriber{results: []ChunkResult{{}}, errs: []error{errUnavailable}}
+		out, err := runChunk(cfg, tr, chunk, nil, true)
+		if err != nil {
+			t.Fatalf("runChunk(last=true) error = %v, want nil", err)
+		}
+		var got chunkStepOutput
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatalf("runChunk(last=true) output %q is not JSON: %v", out, err)
+		}
+		if got.Status != chunkMissing || !strings.Contains(got.Error, errUnavailable.Error()) {
+			t.Errorf("runChunk(last=true) = %+v, want status %q with error containing %q", got, chunkMissing, errUnavailable.Error())
+		}
+	})
 }

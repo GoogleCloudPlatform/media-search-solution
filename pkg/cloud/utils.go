@@ -39,7 +39,6 @@ const (
 	ConfigSeparator     = "."
 	EnvConfigFilePrefix = "GCP_CONFIG_PREFIX"
 	EnvConfigRuntime    = "GCP_RUNTIME"
-	MaxRetries          = 3
 )
 
 // Simple utility to see if a file exists
@@ -93,15 +92,13 @@ type ContentGenerator interface {
 var modelRetryPolicy = DefaultRetryPolicy
 
 // GenerateMultiModalResponse runs a model request with capped exponential backoff and
-// full jitter (RetryPolicy). It retries 429, 5xx, timeouts and empty responses;
-// other errors (for example 400) are returned at once. tryCount is ignored and kept
-// for compatibility.
+// full jitter (RetryPolicy). It retries the errors Retryable accepts and empty
+// responses; other errors (for example 400) are returned at once.
 func GenerateMultiModalResponse(
 	ctx context.Context,
 	inputTokenCounter metric.Int64Counter,
 	outputTokenCounter metric.Int64Counter,
 	retryCounter metric.Int64Counter,
-	tryCount int,
 	model ContentGenerator,
 	systemInstruction string,
 	cacheName string,
@@ -151,18 +148,22 @@ func responseText(resp *genai.GenerateContentResponse) string {
 	return value
 }
 
-// emptyReason describes why a response has no text: block reason or finish reasons.
+// emptyReason describes why a response has no text: block reason, finish
+// reasons, or "no candidates".
 func emptyReason(resp *genai.GenerateContentResponse) string {
-	reason := "no candidates"
+	var parts []string
 	if resp.PromptFeedback != nil && resp.PromptFeedback.BlockReason != "" {
-		reason = fmt.Sprintf("blockReason=%s", resp.PromptFeedback.BlockReason)
+		parts = append(parts, fmt.Sprintf("blockReason=%s", resp.PromptFeedback.BlockReason))
 	}
 	for i, c := range resp.Candidates {
 		if c != nil {
-			reason += fmt.Sprintf(" candidate[%d].finishReason=%s", i, c.FinishReason)
+			parts = append(parts, fmt.Sprintf("candidate[%d].finishReason=%s", i, c.FinishReason))
 		}
 	}
-	return reason
+	if len(resp.Candidates) == 0 {
+		parts = append(parts, "no candidates")
+	}
+	return strings.Join(parts, " ")
 }
 
 // NewTextPart A delegate method for creating text parts
