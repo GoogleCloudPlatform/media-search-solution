@@ -137,7 +137,6 @@ func stitchChunks(chunks []Interval, words [][]Word, report *GuardReport) []Word
 				continue
 			}
 			if firstInChunk && i > 0 {
-				firstInChunk = false
 				if n := len(out); n > 0 && strings.EqualFold(out[n-1].Text, w.Text) && abs64(out[n-1].StartMs-w.StartMs) < seamDuplicateMs {
 					report.Duplicates++
 					continue
@@ -284,7 +283,7 @@ func abs64(x int64) int64 {
 const (
 	completenessGapMs = 60_000 // a longer stretch without words is checked once
 	minRerequestMs    = 2_000  // shorter spans aren't worth a request
-	finishStop        = "STOP"
+	finishStop        = "STOP" // genai.FinishReasonStop
 )
 
 // ChunkResult is one transcription request's output (absolute times).
@@ -358,20 +357,19 @@ func explainedBySilence(span Interval, silences []Interval) bool {
 
 // transcribeComplete transcribes chunk c and re-requests suspicious spans once.
 // Words from a re-request are merged in; a span that still has no words is
-// accepted as non-speech. A chunk that finished normally with fewer than
-// minSpeechWords words (music or ambience without speech) isn't re-requested:
-// that would only pay for the same audio again. Any request error is returned
-// (the caller decides whether to retry the chunk later), together with the
-// words received so far.
+// accepted as non-speech. A chunk that finished normally without any words
+// (music or ambience without speech) is recorded as non-speech and isn't
+// re-requested: that would only pay for the same audio again. A chunk with even
+// a few words is still checked, so speech cut off early is requested again.
+// Any request error is returned (the caller decides whether to retry the chunk
+// later), together with the words received so far.
 func transcribeComplete(ctx context.Context, tr transcriber, c Interval, silences []Interval) (ChunkResult, error) {
 	res, err := tr.Transcribe(ctx, c)
 	if err != nil {
 		return res, err
 	}
-	if n := wordsIn(res.Words, c); n < minSpeechWords && finishedNormally(res.FinishReason) {
-		if n == 0 {
-			res.NonSpeech = append(res.NonSpeech, c)
-		}
+	if wordsIn(res.Words, c) == 0 && finishedNormally(res.FinishReason) {
+		res.NonSpeech = append(res.NonSpeech, c)
 		return res, nil
 	}
 	for _, span := range suspiciousSpans(c, res.Words, res.FinishReason, silences) {
@@ -462,7 +460,7 @@ func assembleTranscript(chunks []chunkOutcome, durationMs int64) assembledTransc
 	default:
 		a.Status = TranscriptOK
 	}
-	if durationMs > 0 {
+	if durationMs > 0 && a.Status != TranscriptFailed {
 		a.Coverage = 1 - float64(gapMs)/float64(durationMs)
 	}
 	return a

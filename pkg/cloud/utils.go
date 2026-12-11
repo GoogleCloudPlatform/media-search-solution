@@ -88,8 +88,9 @@ type ContentGenerator interface {
 	GenerateContent(ctx context.Context, systemInstruction string, cacheName string, contents []*genai.Content, outputSchema *genai.Schema) (*genai.GenerateContentResponse, error)
 }
 
-// modelRetryPolicy is the retry policy for GenerateMultiModalResponse (a test hook).
-var modelRetryPolicy = DefaultRetryPolicy
+// modelRetryPolicy is the retry policy for GenerateMultiModalResponse: the
+// defaults (a package variable so tests can replace it).
+var modelRetryPolicy = RetryPolicy{}
 
 // GenerateMultiModalResponse runs a model request with capped exponential backoff and
 // full jitter (RetryPolicy). It retries the errors Retryable accepts and empty

@@ -16,6 +16,7 @@ package cloud
 
 import (
 	"context"
+	"net/http"
 	"testing"
 	"time"
 
@@ -56,7 +57,7 @@ func TestGenerateMultiModalResponse(t *testing.T) {
 	in, _ := meter.Int64Counter("in")
 	out, _ := meter.Int64Counter("out")
 	retry, _ := meter.Int64Counter("retry")
-	apiErr := genai.APIError{Code: 429, Message: "resource exhausted"}
+	apiErr := genai.APIError{Code: http.StatusTooManyRequests, Message: "resource exhausted"}
 	// No real sleeping; a 1-minute budget allows 4 retries (waits ~5, 10, 20, 20 s).
 	saved := modelRetryPolicy
 	t.Cleanup(func() { modelRetryPolicy = saved })
@@ -90,7 +91,7 @@ func TestGenerateMultiModalResponse(t *testing.T) {
 		},
 		{
 			"non-retryable error is not retried",
-			&scriptedGenerator{resps: make([]*genai.GenerateContentResponse, 2), errs: []error{genai.APIError{Code: 400}, nil}},
+			&scriptedGenerator{resps: make([]*genai.GenerateContentResponse, 2), errs: []error{genai.APIError{Code: http.StatusBadRequest}, nil}},
 			"", true, 1,
 		},
 		{

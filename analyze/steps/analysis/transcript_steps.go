@@ -23,6 +23,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -335,13 +336,13 @@ func chunkObject(cfg *common.BasicRunConfig, c Interval) string {
 	return fmt.Sprintf("%stranscripts/%s/chunk_%d_%d.json", common.DerivedPrefix, cfg.InputFile, c.StartMs, c.EndMs)
 }
 
-// lastTaskAttempt reports whether this is the last Cloud Run task attempt
-// (CLOUD_RUN_TASK_ATTEMPT starts at 0; TASK_MAX_RETRIES matches the job's
-// max_retries). Outside Cloud Run there is no retry, so every run is the last.
 // defaultTaskMaxRetries is used when TASK_MAX_RETRIES isn't set; it matches the
 // job's max_retries in Terraform (local.analysis_job_max_retries).
 const defaultTaskMaxRetries = 3
 
+// lastTaskAttempt reports whether this is the last Cloud Run task attempt
+// (CLOUD_RUN_TASK_ATTEMPT starts at 0; TASK_MAX_RETRIES matches the job's
+// max_retries). Outside Cloud Run there is no retry, so every run is the last.
 func lastTaskAttempt(getenv func(string) (string, bool)) bool {
 	a, ok := getenv("CLOUD_RUN_TASK_ATTEMPT")
 	if !ok {
@@ -362,6 +363,10 @@ func lastTaskAttempt(getenv func(string) (string, bool)) bool {
 
 func get_transcript(genaiRunConfig *common.GenaiRunConfig) {
 	cfg := &genaiRunConfig.BasicRunConfig
+	if common.NewBasicStepConfig(cfg, common.TRANSCRIPT_STEP, nil).StepCompleted() {
+		log.Printf("Step %s already completed for %s/%s, skipping step", common.TRANSCRIPT_STEP, cfg.InputBucket, cfg.InputFile)
+		return
+	}
 	conf := transcriptionDefaults(genaiRunConfig.CloudConfig.Transcription)
 	probe, err := loadProbe(cfg)
 	if err != nil {
@@ -415,15 +420,17 @@ func get_transcript(genaiRunConfig *common.GenaiRunConfig) {
 }
 
 // runChunk transcribes one chunk. On failure it returns the error (so the task
-// retry resumes), unless this is the last attempt: then the chunk is saved as missing.
+// retry resumes), unless this is the last attempt or the model rejected the
+// request permanently (for example HTTP 400): then the chunk is saved as missing.
 func runChunk(cfg *common.BasicRunConfig, tr transcriber, c Interval, silences []Interval, last bool) (string, error) {
 	res, err := transcribeComplete(cfg.Ctx, tr, c, silences)
 	if err != nil {
-		if !last {
+		permanent := cloud.PermanentAPIError(err)
+		if !last && !permanent {
 			return "", fmt.Errorf("chunk %d-%d ms: %w", c.StartMs, c.EndMs, err)
 		}
-		log.Printf("Warning: chunk %d-%d ms failed on the last attempt, saving it as missing: %v", c.StartMs, c.EndMs, err)
-		b, _ := json.Marshal(chunkStepOutput{Status: chunkMissing, Error: tail(err.Error(), 300)})
+		log.Printf("Warning: chunk %d-%d ms failed (last attempt %v, permanent error %v), saving it as missing: %v", c.StartMs, c.EndMs, last, permanent, err)
+		b, _ := json.Marshal(chunkStepOutput{Status: chunkMissing, Error: tail(err.Error(), maxStoredErrorBytes)})
 		return string(b), nil
 	}
 	uri, err := writeDerived(cfg, chunkObject(cfg, c), res)
@@ -446,9 +453,13 @@ func assembleAndSave(cfg *common.BasicRunConfig, model string, durationMs int64,
 	outputs := cfg.GetStepsOutput(keys)
 	outcomes := make([]chunkOutcome, len(chunks))
 	for i, c := range chunks {
-		outcomes[i] = chunkOutcome{Interval: c, Missing: true}
-		var o chunkStepOutput
-		if json.Unmarshal([]byte(outputs[keys[i]]), &o) != nil || o.Status != chunkOK {
+		raw, ok := outputs[keys[i]]
+		o, err := parseChunkStep(raw, ok)
+		if err != nil {
+			return TranscriptSummary{}, fmt.Errorf("chunk %d-%d ms: %w", c.StartMs, c.EndMs, err)
+		}
+		if o.Status != chunkOK {
+			outcomes[i] = chunkOutcome{Interval: c, Missing: true}
 			continue
 		}
 		var res ChunkResult
@@ -486,6 +497,24 @@ func assembleAndSave(cfg *common.BasicRunConfig, model string, durationMs int64,
 	return s, nil
 }
 
+// parseChunkStep decodes a chunk step's stored output. Every chunk step has
+// completed by the time the transcript is assembled, so an absent or unreadable
+// value means the metadata read failed: it returns an error (the task retries)
+// instead of treating the chunk as missing, which would lose its transcript.
+func parseChunkStep(raw string, present bool) (chunkStepOutput, error) {
+	var o chunkStepOutput
+	if !present {
+		return o, errors.New("step output not found in object metadata")
+	}
+	if err := json.Unmarshal([]byte(raw), &o); err != nil {
+		return o, fmt.Errorf("parse step output: %w", err)
+	}
+	if o.Status != chunkOK && o.Status != chunkMissing {
+		return o, fmt.Errorf("unknown chunk status %q", o.Status)
+	}
+	return o, nil
+}
+
 func saveTranscriptSummary(cfg *common.BasicRunConfig, s TranscriptSummary) {
 	common.NewBasicStepConfig(cfg, common.TRANSCRIPT_STEP, func() (string, error) {
 		b, _ := json.Marshal(s)
@@ -502,7 +531,12 @@ type geminiTranscriber struct {
 
 // transcribeCallTimeout bounds one transcription request (a 14-minute chunk
 // usually takes about 20 s); a request that hits it is retried.
-const transcribeCallTimeout = 10 * time.Minute
+const transcribeCallTimeout = 5 * time.Minute
+
+// transcribeRetryPolicy keeps the worst case for one span (5 attempts that all
+// time out, plus at most 5 minutes of waiting) well inside the job's task
+// timeout, so the last attempt still gets to save a failing chunk as missing.
+var transcribeRetryPolicy = cloud.RetryPolicy{MaxAttempts: 5}
 
 func (g *geminiTranscriber) Transcribe(ctx context.Context, span Interval) (ChunkResult, error) {
 	tmp, err := os.CreateTemp("", "chunk-*.mp3")
@@ -513,7 +547,7 @@ func (g *geminiTranscriber) Transcribe(ctx context.Context, span Interval) (Chun
 	tmp.Close()
 	defer os.Remove(name)
 	if _, se, err := runFF(ffmpegPath(), audioArgs, fmt.Sprintf("%.3f", float64(span.StartMs)/1000), fmt.Sprintf("%.3f", float64(span.EndMs)/1000), g.path, name); err != nil {
-		return ChunkResult{}, fmt.Errorf("extract audio %d-%d ms: %w: %s", span.StartMs, span.EndMs, err, tail(se, 300))
+		return ChunkResult{}, fmt.Errorf("extract audio %d-%d ms: %w: %s", span.StartMs, span.EndMs, err, tail(se, maxStoredErrorBytes))
 	}
 	audio, err := os.ReadFile(name)
 	if err != nil {
@@ -529,16 +563,18 @@ func (g *geminiTranscriber) Transcribe(ctx context.Context, span Interval) (Chun
 	}
 	contents := []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{genai.NewPartFromBytes(audio, "audio/mpeg")}}}
 	var resp *genai.GenerateContentResponse
-	err = cloud.Retry(ctx, func(rctx context.Context) error {
+	err = transcribeRetryPolicy.Do(ctx, func(rctx context.Context) error {
 		cctx, cancel := context.WithTimeout(rctx, transcribeCallTimeout)
 		defer cancel()
 		r, callErr := g.genaiRunConfig.GenAIClient.Models.GenerateContent(cctx, g.conf.Model, contents, gc)
 		if callErr != nil {
-			log.Printf("transcription request %d-%d ms failed: %v", span.StartMs, span.EndMs, callErr)
+			log.Printf("Transcription request %d-%d ms failed: %v", span.StartMs, span.EndMs, callErr)
 			return callErr
 		}
-		if r == nil {
-			log.Printf("transcription request %d-%d ms returned no response", span.StartMs, span.EndMs)
+		if r == nil || len(r.Candidates) == 0 || r.Candidates[0] == nil {
+			// No candidate (for example a blocked prompt) is not "no speech": retry,
+			// and if it persists the chunk counts as missing, not as silence.
+			log.Printf("Transcription request %d-%d ms returned no candidate: %s", span.StartMs, span.EndMs, noCandidateReason(r))
 			return cloud.ErrEmptyResponse
 		}
 		resp = r
@@ -547,10 +583,7 @@ func (g *geminiTranscriber) Transcribe(ctx context.Context, span Interval) (Chun
 	if err != nil {
 		return ChunkResult{}, err
 	}
-	res := ChunkResult{Words: wordsFromResponse(resp, span.StartMs)}
-	if len(resp.Candidates) > 0 && resp.Candidates[0] != nil {
-		res.FinishReason = string(resp.Candidates[0].FinishReason)
-	}
+	res := ChunkResult{Words: wordsFromResponse(resp, span.StartMs), FinishReason: string(resp.Candidates[0].FinishReason)}
 	if u := resp.UsageMetadata; u != nil {
 		res.InputTokens, res.OutputTokens = u.PromptTokenCount, u.CandidatesTokenCount
 	}
@@ -615,6 +648,21 @@ func parseOffsetMs(s string, offsetMs int64) int64 {
 	return d.Milliseconds()
 }
 
+// noCandidateReason describes a response without candidates: its block reason, if any.
+func noCandidateReason(r *genai.GenerateContentResponse) string {
+	if r == nil {
+		return "nil response"
+	}
+	if r.PromptFeedback != nil && r.PromptFeedback.BlockReason != "" {
+		return fmt.Sprintf("blockReason=%s", r.PromptFeedback.BlockReason)
+	}
+	return "no candidates"
+}
+
+// maxStoredErrorBytes caps error text stored in step metadata and logs.
+const maxStoredErrorBytes = 300
+
+// tail returns the last n bytes of s (it may split a multi-byte character).
 func tail(s string, n int) string {
 	if len(s) <= n {
 		return s

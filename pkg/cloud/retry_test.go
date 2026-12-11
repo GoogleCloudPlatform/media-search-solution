@@ -16,10 +16,12 @@ package cloud
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"slices"
 	"syscall"
@@ -46,9 +48,9 @@ func testPolicy(s *fakeSleeper, budget time.Duration) RetryPolicy {
 }
 
 var (
-	err429 = genai.APIError{Code: 429, Message: "resource exhausted"}
-	err503 = &genai.APIError{Code: 503, Message: "unavailable"}
-	err400 = genai.APIError{Code: 400, Message: "bad request"}
+	err429 = genai.APIError{Code: http.StatusTooManyRequests, Message: "resource exhausted"}
+	err503 = &genai.APIError{Code: http.StatusServiceUnavailable, Message: "unavailable"}
+	err400 = genai.APIError{Code: http.StatusBadRequest, Message: "bad request"}
 )
 
 func TestRetryable(t *testing.T) {
@@ -66,6 +68,11 @@ func TestRetryable(t *testing.T) {
 		{name: "connection reset", err: &url.Error{Op: "Post", URL: "https://example.com", Err: syscall.ECONNRESET}, want: true},
 		{name: "unexpected EOF", err: fmt.Errorf("reading body: %w", io.ErrUnexpectedEOF), want: true},
 		{name: "dial error", err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, want: true},
+		{name: "408", err: genai.APIError{Code: http.StatusRequestTimeout}, want: true},
+		{name: "connection refused", err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}, want: true},
+		{name: "transport timeout", err: &url.Error{Op: "Post", URL: "https://example.com", Err: context.DeadlineExceeded}, want: true},
+		{name: "TLS certificate error", err: &url.Error{Op: "Post", URL: "https://example.com", Err: x509.UnknownAuthorityError{}}, want: false},
+		{name: "unsupported URL scheme", err: &url.Error{Op: "Post", URL: "ftp://example.com", Err: errors.New("unsupported protocol scheme")}, want: false},
 		{name: "cancelled", err: context.Canceled, want: false},
 		{name: "cancelled transport", err: &url.Error{Op: "Post", URL: "https://example.com", Err: context.Canceled}, want: false},
 		{name: "other", err: errors.New("other"), want: false},
@@ -103,7 +110,7 @@ func TestRetryPolicyDo(t *testing.T) {
 			budget: 16 * time.Second, wantErr: err503, wantCalls: 3,
 			wantSleeps: []time.Duration{5*time.Second - 1, 10*time.Second - 1},
 		},
-		{name: "budget shorter than the first wait: no retry", errs: []error{err429, nil}, budget: time.Second, wantErr: err429, wantCalls: 1},
+		{name: "first wait (maximum jitter) longer than the budget: no retry", errs: []error{err429, nil}, budget: time.Second, wantErr: err429, wantCalls: 1},
 		{
 			// A call that times out after its own deadline still gets retried: only waits count against the budget.
 			name: "timed-out calls are retried", errs: []error{context.DeadlineExceeded, context.DeadlineExceeded, nil},
@@ -138,6 +145,28 @@ func TestRetryPolicyDo(t *testing.T) {
 	}
 }
 
+func TestPermanentAPIError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "400", err: err400, want: true},
+		{name: "403 pointer", err: &genai.APIError{Code: http.StatusForbidden}, want: true},
+		{name: "wrapped 400", err: fmt.Errorf("chunk: %w", err400), want: true},
+		{name: "429", err: err429, want: false},
+		{name: "503", err: err503, want: false},
+		{name: "not an API error", err: io.ErrUnexpectedEOF, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := PermanentAPIError(tc.err); got != tc.want {
+				t.Errorf("PermanentAPIError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRetryPolicyDoContext(t *testing.T) {
 	t.Run("cancelled before the first call", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -146,6 +175,24 @@ func TestRetryPolicyDoContext(t *testing.T) {
 		err := testPolicy(&fakeSleeper{}, time.Minute).Do(ctx, func(context.Context) error { calls++; return nil })
 		if !errors.Is(err, context.Canceled) || calls != 0 {
 			t.Errorf("Do(cancelled ctx) = %v after %d calls, want context.Canceled after 0 calls", err, calls)
+		}
+	})
+	t.Run("cancelled during the backoff wait", func(t *testing.T) {
+		p := testPolicy(&fakeSleeper{}, time.Minute)
+		p.sleep = func(context.Context, time.Duration) error { return context.Canceled }
+		calls := 0
+		err := p.Do(context.Background(), func(context.Context) error { calls++; return err429 })
+		if !errors.Is(err, context.Canceled) || calls != 1 {
+			t.Errorf("Do(sleep cancelled) = %v after %d calls, want context.Canceled after 1 call", err, calls)
+		}
+	})
+	t.Run("caller deadline passed: its error, no retry", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Unix(0, 0))
+		defer cancel()
+		calls := 0
+		err := testPolicy(&fakeSleeper{}, time.Minute).Do(ctx, func(context.Context) error { calls++; return nil })
+		if !errors.Is(err, context.DeadlineExceeded) || calls != 0 {
+			t.Errorf("Do(expired ctx) = %v after %d calls, want context.DeadlineExceeded after 0 calls", err, calls)
 		}
 	})
 	t.Run("cancelled during a call", func(t *testing.T) {

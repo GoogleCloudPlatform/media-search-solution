@@ -20,11 +20,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
+	"google.golang.org/genai"
 )
 
 func words(starts ...int64) []Word {
@@ -55,7 +57,7 @@ func TestSuspiciousSpans(t *testing.T) {
 		want     []Interval
 	}{
 		{"complete chunk", cat(dense(1_000, 831_000), []int64{838_500}), "STOP", nil, nil},
-		{"stopped early: tail after the last word", cat(dense(1_000, 31_000)), "STOP", nil, []Interval{{31_400, 840_000}}},
+		{"long tail without words after the last word", cat(dense(1_000, 31_000)), "STOP", nil, []Interval{{31_400, 840_000}}},
 		{"tail mostly covered by silence is accepted", cat(dense(1_000, 31_000)), "STOP", []Interval{{31_000, 600_000}}, nil},
 		{"finish reason other than STOP re-requests the tail", cat(dense(1_000, 801_000)), "MAX_TOKENS", nil, []Interval{{801_400, 840_000}}},
 		{"tail shorter than 2 s is not worth a request", cat(dense(1_000, 831_000), []int64{838_500}), "MAX_TOKENS", nil, nil},
@@ -93,71 +95,85 @@ func (s *scriptedTranscriber) Transcribe(_ context.Context, span Interval) (Chun
 func TestTranscribeComplete(t *testing.T) {
 	c := Interval{825_000, 1_559_000}
 	errUnavailable := errors.New("503")
-	fewWords := []int64{826_000, 826_500, 827_000} // minSpeechWords words, then nothing
+	fewWords := []int64{826_000, 826_500, 827_000} // speech at the start, then nothing
 	tests := []struct {
 		name          string
 		tr            *scriptedTranscriber
 		wantErr       bool
-		wantSpans     []Interval
-		wantWords     []int64
+		wantSpans     []Interval // requested spans, in order
+		wantStarts    []int64    // start times of the returned words
 		wantNonSpeech []Interval
 	}{
 		{
-			"complete on the first request",
-			&scriptedTranscriber{results: []ChunkResult{{Words: words(dense(826_000, 1_556_000)...), FinishReason: "STOP"}}, errs: []error{nil}},
-			false, []Interval{c}, dense(826_000, 1_556_000), nil,
+			name:       "complete on the first request",
+			tr:         &scriptedTranscriber{results: []ChunkResult{{Words: words(dense(826_000, 1_556_000)...), FinishReason: "STOP"}}, errs: []error{nil}},
+			wantSpans:  []Interval{c},
+			wantStarts: dense(826_000, 1_556_000),
 		},
 		{
-			// The Dragnet ep01 case: words stop at 854 s; the tail re-request returns the rest.
-			"stopped early: tail re-requested and merged",
-			&scriptedTranscriber{
+			// Words stop at about 846 s although speech continues; the tail re-request returns the rest.
+			name: "stopped early: tail re-requested and merged",
+			tr: &scriptedTranscriber{
 				results: []ChunkResult{{Words: words(dense(826_000, 846_000)...), FinishReason: "STOP"}, {Words: words(dense(870_000, 1_520_000)...), FinishReason: "STOP"}},
 				errs:    []error{nil, nil},
 			},
-			false, []Interval{c, {846_400, 1_559_000}}, slices.Concat(dense(826_000, 846_000), dense(870_000, 1_520_000)), nil,
+			wantSpans:  []Interval{c, {846_400, 1_559_000}},
+			wantStarts: slices.Concat(dense(826_000, 846_000), dense(870_000, 1_520_000)),
 		},
 		{
-			"re-request without words: accepted as non-speech",
-			&scriptedTranscriber{results: []ChunkResult{{Words: words(fewWords...), FinishReason: "STOP"}, {}}, errs: []error{nil, nil}},
-			false, []Interval{c, {827_400, 1_559_000}}, fewWords, []Interval{{827_400, 1_559_000}},
+			name:          "re-request without words: accepted as non-speech",
+			tr:            &scriptedTranscriber{results: []ChunkResult{{Words: words(fewWords...), FinishReason: "STOP"}, {}}, errs: []error{nil, nil}},
+			wantSpans:     []Interval{c, {827_400, 1_559_000}},
+			wantStarts:    fewWords,
+			wantNonSpeech: []Interval{{827_400, 1_559_000}},
 		},
 		{
-			"words outside the re-requested span are ignored",
-			&scriptedTranscriber{results: []ChunkResult{{Words: words(fewWords...), FinishReason: "STOP"}, {Words: words(100, 900_000)}}, errs: []error{nil, nil}},
-			false, []Interval{c, {827_400, 1_559_000}}, append(slices.Clone(fewWords), 900_000), nil,
+			name:       "words outside the re-requested span are ignored",
+			tr:         &scriptedTranscriber{results: []ChunkResult{{Words: words(fewWords...), FinishReason: "STOP"}, {Words: words(100, 900_000)}}, errs: []error{nil, nil}},
+			wantSpans:  []Interval{c, {827_400, 1_559_000}},
+			wantStarts: append(slices.Clone(fewWords), 900_000),
 		},
 		{
 			// Music or ambience: the model finished normally with no words; the
 			// chunk isn't paid for twice.
-			"no words, finished normally: not re-requested, whole chunk non-speech",
-			&scriptedTranscriber{results: []ChunkResult{{FinishReason: "STOP"}}, errs: []error{nil}},
-			false, []Interval{c}, nil, []Interval{c},
+			name:          "no words, finished normally: not re-requested, whole chunk non-speech",
+			tr:            &scriptedTranscriber{results: []ChunkResult{{FinishReason: "STOP"}}, errs: []error{nil}},
+			wantSpans:     []Interval{c},
+			wantNonSpeech: []Interval{c},
 		},
 		{
-			"no words, finish reason not reported: not re-requested",
-			&scriptedTranscriber{results: []ChunkResult{{}}, errs: []error{nil}},
-			false, []Interval{c}, nil, []Interval{c},
+			name:          "no words, finish reason not reported: not re-requested",
+			tr:            &scriptedTranscriber{results: []ChunkResult{{}}, errs: []error{nil}},
+			wantSpans:     []Interval{c},
+			wantNonSpeech: []Interval{c},
 		},
 		{
-			"two stray words, finished normally: not re-requested",
-			&scriptedTranscriber{results: []ChunkResult{{Words: words(900_000, 1_200_000), FinishReason: "STOP"}}, errs: []error{nil}},
-			false, []Interval{c}, []int64{900_000, 1_200_000}, nil,
+			// Two words and then STOP may be speech cut off early, so the rest is checked.
+			name:          "two words then STOP: tail still re-requested",
+			tr:            &scriptedTranscriber{results: []ChunkResult{{Words: words(826_000, 826_500), FinishReason: "STOP"}, {}}, errs: []error{nil, nil}},
+			wantSpans:     []Interval{c, {826_900, 1_559_000}},
+			wantStarts:    []int64{826_000, 826_500},
+			wantNonSpeech: []Interval{{826_900, 1_559_000}},
 		},
 		{
 			// Stopped early (for example MAX_TOKENS) before any word: the rest is still requested.
-			"no words, stopped early: tail re-requested",
-			&scriptedTranscriber{results: []ChunkResult{{FinishReason: "MAX_TOKENS"}, {Words: words(dense(830_000, 850_000)...)}}, errs: []error{nil, nil}},
-			false, []Interval{c, c}, dense(830_000, 850_000), nil,
+			name:       "no words, stopped early: tail re-requested",
+			tr:         &scriptedTranscriber{results: []ChunkResult{{FinishReason: "MAX_TOKENS"}, {Words: words(dense(830_000, 850_000)...)}}, errs: []error{nil, nil}},
+			wantSpans:  []Interval{c, c},
+			wantStarts: dense(830_000, 850_000),
 		},
 		{
-			"first request fails",
-			&scriptedTranscriber{results: []ChunkResult{{}}, errs: []error{errUnavailable}},
-			true, []Interval{c}, nil, nil,
+			name:      "first request fails",
+			tr:        &scriptedTranscriber{results: []ChunkResult{{}}, errs: []error{errUnavailable}},
+			wantErr:   true,
+			wantSpans: []Interval{c},
 		},
 		{
-			"re-request fails",
-			&scriptedTranscriber{results: []ChunkResult{{Words: words(fewWords...), FinishReason: "STOP"}, {}}, errs: []error{nil, errUnavailable}},
-			true, []Interval{c, {827_400, 1_559_000}}, fewWords, nil,
+			name:       "re-request fails",
+			tr:         &scriptedTranscriber{results: []ChunkResult{{Words: words(fewWords...), FinishReason: "STOP"}, {}}, errs: []error{nil, errUnavailable}},
+			wantErr:    true,
+			wantSpans:  []Interval{c, {827_400, 1_559_000}},
+			wantStarts: fewWords,
 		},
 	}
 	for _, tc := range tests {
@@ -167,9 +183,33 @@ func TestTranscribeComplete(t *testing.T) {
 			for _, w := range res.Words {
 				starts = append(starts, w.StartMs)
 			}
-			if (err != nil) != tc.wantErr || !slices.Equal(tc.tr.spans, tc.wantSpans) || !slices.Equal(starts, tc.wantWords) || !slices.Equal(res.NonSpeech, tc.wantNonSpeech) {
-				t.Errorf("transcribeComplete(%s) = words %v, non-speech %v, err %v, requested %v; want words %v, non-speech %v, error=%v, requested %v",
-					tc.name, starts, res.NonSpeech, err, tc.tr.spans, tc.wantWords, tc.wantNonSpeech, tc.wantErr, tc.wantSpans)
+			if (err != nil) != tc.wantErr || !slices.Equal(tc.tr.spans, tc.wantSpans) || !slices.Equal(starts, tc.wantStarts) || !slices.Equal(res.NonSpeech, tc.wantNonSpeech) {
+				t.Errorf("transcribeComplete() = word starts %v, non-speech %v, err %v, requested %v; want %v, %v, error=%v, requested %v",
+					starts, res.NonSpeech, err, tc.tr.spans, tc.wantStarts, tc.wantNonSpeech, tc.wantErr, tc.wantSpans)
+			}
+		})
+	}
+}
+
+func TestParseChunkStep(t *testing.T) {
+	tests := []struct {
+		name       string
+		raw        string
+		present    bool
+		wantStatus string
+		wantErr    bool
+	}{
+		{name: "ok", raw: `{"status":"ok","words":3}`, present: true, wantStatus: chunkOK},
+		{name: "missing", raw: `{"status":"missing","error":"429"}`, present: true, wantStatus: chunkMissing},
+		{name: "absent key (metadata read failed)", present: false, wantErr: true},
+		{name: "unparsable", raw: `{"status":`, present: true, wantErr: true},
+		{name: "unknown status", raw: `{"status":"pending"}`, present: true, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseChunkStep(tc.raw, tc.present)
+			if (err != nil) != tc.wantErr || (err == nil && got.Status != tc.wantStatus) {
+				t.Errorf("parseChunkStep(%q, %v) = (%q, %v), want (%q, error=%v)", tc.raw, tc.present, got.Status, err, tc.wantStatus, tc.wantErr)
 			}
 		})
 	}
@@ -193,7 +233,7 @@ func TestAssembleTranscript(t *testing.T) {
 		{"middle chunk missing", []chunkOutcome{ok(0, 1_000, 2_000), miss(1), ok(2, 1_700_000)}, TranscriptPartial, 1 - 825_000.0/2_000_000, []Interval{{832_500, 1_657_500}}, 3},
 		{"last two missing merge into one gap", []chunkOutcome{ok(0, 1_000), miss(1), miss(2)}, TranscriptPartial, 832_500.0 / 2_000_000, []Interval{{832_500, 2_000_000}}, 1},
 		{"all missing", []chunkOutcome{miss(0), miss(1), miss(2)}, TranscriptFailed, 0, []Interval{{0, 2_000_000}}, 0},
-		{"no chunks", nil, TranscriptFailed, 1, nil, 0},
+		{"no chunks", nil, TranscriptFailed, 0, nil, 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -245,6 +285,14 @@ func TestRunChunkFailure(t *testing.T) {
 		out, err := runChunk(cfg, tr, chunk, nil, false)
 		if err == nil || out != "" {
 			t.Errorf("runChunk(last=false) = (%q, %v), want (\"\", error)", out, err)
+		}
+	})
+	t.Run("permanent model error before the last attempt", func(t *testing.T) {
+		tr := &scriptedTranscriber{results: []ChunkResult{{}}, errs: []error{genai.APIError{Code: http.StatusBadRequest, Message: "invalid audio"}}}
+		out, err := runChunk(cfg, tr, chunk, nil, false)
+		var got chunkStepOutput
+		if err != nil || json.Unmarshal([]byte(out), &got) != nil || got.Status != chunkMissing {
+			t.Errorf("runChunk(400, last=false) = (%q, %v), want status %q and no error", out, err, chunkMissing)
 		}
 	})
 	t.Run("last attempt", func(t *testing.T) {

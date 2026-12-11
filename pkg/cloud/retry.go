@@ -53,14 +53,6 @@ type RetryPolicy struct {
 	rand  func(int64) int64
 }
 
-// DefaultRetryPolicy is used for every Gemini call.
-var DefaultRetryPolicy = RetryPolicy{}
-
-// Retry runs fn with DefaultRetryPolicy.
-func Retry(ctx context.Context, fn func(context.Context) error) error {
-	return DefaultRetryPolicy.Do(ctx, fn)
-}
-
 func (p RetryPolicy) withDefaults() RetryPolicy {
 	if p.Initial <= 0 {
 		p.Initial = defaultInitialWait
@@ -115,9 +107,10 @@ func (p RetryPolicy) Do(ctx context.Context, fn func(context.Context) error) err
 	}
 }
 
-// Retryable reports whether err is worth retrying: HTTP 429 or 5xx, a timeout,
-// a network error (connection reset, unexpected EOF, transport failure) or
-// ErrEmptyResponse.
+// Retryable reports whether err is worth retrying: HTTP 408, 429 or 5xx, a
+// timeout, a network error (dial or read failure, connection reset or refused,
+// unexpected EOF) or ErrEmptyResponse. Cancellation and permanent transport
+// errors (for example a TLS certificate error or a malformed URL) are not.
 func Retryable(err error) bool {
 	var apiErr genai.APIError
 	if errors.As(err, &apiErr) {
@@ -130,16 +123,37 @@ func Retryable(err error) bool {
 	if errors.Is(err, context.Canceled) {
 		return false
 	}
-	var netErr net.Error // includes *url.Error from the HTTP client
-	return errors.As(err, &netErr) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
+	var opErr *net.OpError // dial, read or write failure on the connection
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
 		errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, ErrEmptyResponse)
 }
 
+// PermanentAPIError reports whether err is an API error that retrying can't
+// fix, such as HTTP 400 (invalid request) or 403.
+func PermanentAPIError(err error) bool {
+	var apiErr genai.APIError
+	if errors.As(err, &apiErr) {
+		return !retryableCode(apiErr.Code)
+	}
+	var apiErrPtr *genai.APIError
+	if errors.As(err, &apiErrPtr) {
+		return !retryableCode(apiErrPtr.Code)
+	}
+	return false
+}
+
 func retryableCode(code int) bool {
-	return code == http.StatusTooManyRequests || code >= http.StatusInternalServerError
+	return code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code >= http.StatusInternalServerError
 }
 
 // ErrEmptyResponse marks a successful call that returned no usable content; it is retried.
