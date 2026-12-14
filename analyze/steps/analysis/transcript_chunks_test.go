@@ -24,8 +24,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
+	"github.com/GoogleCloudPlatform/media-search-solution/pkg/cloud"
 	"google.golang.org/genai"
 )
 
@@ -83,7 +85,10 @@ type scriptedTranscriber struct {
 	spans   []Interval
 }
 
-func (s *scriptedTranscriber) Transcribe(_ context.Context, span Interval) (ChunkResult, error) {
+func (s *scriptedTranscriber) Transcribe(_ context.Context, span Interval, recheck bool) (ChunkResult, error) {
+	if recheck != (len(s.spans) > 0) {
+		return ChunkResult{}, fmt.Errorf("Transcribe call %d for span %v: recheck = %v, want %v", len(s.spans)+1, span, recheck, len(s.spans) > 0)
+	}
 	i := len(s.spans)
 	s.spans = append(s.spans, span)
 	if i >= len(s.results) {
@@ -103,6 +108,7 @@ func TestTranscribeComplete(t *testing.T) {
 		wantSpans     []Interval // requested spans, in order
 		wantStarts    []int64    // start times of the returned words
 		wantNonSpeech []Interval
+		wantUnchecked []Interval
 	}{
 		{
 			name:       "complete on the first request",
@@ -169,11 +175,22 @@ func TestTranscribeComplete(t *testing.T) {
 			wantSpans: []Interval{c},
 		},
 		{
-			name:       "re-request fails",
-			tr:         &scriptedTranscriber{results: []ChunkResult{{Words: words(fewWords...), FinishReason: "STOP"}, {}}, errs: []error{nil, errUnavailable}},
-			wantErr:    true,
-			wantSpans:  []Interval{c, {827_400, 1_559_000}},
-			wantStarts: fewWords,
+			// Re-requests are best effort: the main words are kept and the span is reported.
+			name:          "re-request fails: main words kept, span unchecked",
+			tr:            &scriptedTranscriber{results: []ChunkResult{{Words: words(fewWords...), FinishReason: "STOP"}, {}}, errs: []error{nil, errUnavailable}},
+			wantSpans:     []Interval{c, {827_400, 1_559_000}},
+			wantStarts:    fewWords,
+			wantUnchecked: []Interval{{827_400, 1_559_000}},
+		},
+		{
+			name: "one of two re-requests fails: the other is still merged",
+			tr: &scriptedTranscriber{
+				results: []ChunkResult{{Words: words(slices.Concat(dense(826_000, 846_000), dense(1_000_000, 1_100_000), dense(1_200_000, 1_550_000))...), FinishReason: "STOP"}, {}, {Words: words(1_150_000)}},
+				errs:    []error{nil, errUnavailable, nil},
+			},
+			wantSpans:     []Interval{c, {846_400, 1_000_000}, {1_100_400, 1_200_000}},
+			wantStarts:    slices.Concat(dense(826_000, 846_000), dense(1_000_000, 1_100_000), []int64{1_150_000}, dense(1_200_000, 1_550_000)),
+			wantUnchecked: []Interval{{846_400, 1_000_000}},
 		},
 	}
 	for _, tc := range tests {
@@ -183,11 +200,54 @@ func TestTranscribeComplete(t *testing.T) {
 			for _, w := range res.Words {
 				starts = append(starts, w.StartMs)
 			}
-			if (err != nil) != tc.wantErr || !slices.Equal(tc.tr.spans, tc.wantSpans) || !slices.Equal(starts, tc.wantStarts) || !slices.Equal(res.NonSpeech, tc.wantNonSpeech) {
-				t.Errorf("transcribeComplete() = word starts %v, non-speech %v, err %v, requested %v; want %v, %v, error=%v, requested %v",
-					starts, res.NonSpeech, err, tc.tr.spans, tc.wantStarts, tc.wantNonSpeech, tc.wantErr, tc.wantSpans)
+			if (err != nil) != tc.wantErr || !slices.Equal(tc.tr.spans, tc.wantSpans) || !slices.Equal(starts, tc.wantStarts) ||
+				!slices.Equal(res.NonSpeech, tc.wantNonSpeech) || !slices.Equal(res.Unchecked, tc.wantUnchecked) {
+				t.Errorf("transcribeComplete() = word starts %v, non-speech %v, unchecked %v, err %v, requested %v; want %v, %v, %v, error=%v, requested %v",
+					starts, res.NonSpeech, res.Unchecked, err, tc.tr.spans, tc.wantStarts, tc.wantNonSpeech, tc.wantUnchecked, tc.wantErr, tc.wantSpans)
 			}
 		})
+	}
+}
+
+// cancellingTranscriber returns words for the main request, then cancels the
+// context and fails the re-request, like a job that is shutting down.
+type cancellingTranscriber struct{ cancel context.CancelFunc }
+
+func (c *cancellingTranscriber) Transcribe(_ context.Context, span Interval, recheck bool) (ChunkResult, error) {
+	if !recheck {
+		return ChunkResult{Words: words(826_000), FinishReason: "STOP"}, nil
+	}
+	c.cancel()
+	return ChunkResult{}, context.Canceled
+}
+
+func TestTranscribeCompleteCancelledDuringRerequest(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err := transcribeComplete(ctx, &cancellingTranscriber{cancel: cancel}, Interval{825_000, 1_559_000}, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("transcribeComplete(cancelled during re-request) error = %v, want context.Canceled", err)
+	}
+}
+
+// TestTranscribeRetryWorstCase keeps the worst case for one transcription
+// request (every call times out and every wait is the longest allowed) inside
+// the analysis job's 3-hour task timeout, so the last task attempt can still
+// save a failing chunk as missing.
+func TestTranscribeRetryWorstCase(t *testing.T) {
+	const taskTimeout = 3 * time.Hour // build/terraform/modules/workflow: timeout = "10800s"
+	for _, p := range []struct {
+		name   string
+		policy cloud.RetryPolicy
+	}{{"main", transcribeRetryPolicy}, {"recheck", recheckRetryPolicy}} {
+		budget := p.policy.Budget
+		if budget == 0 {
+			budget = 5 * time.Minute
+		}
+		worst := time.Duration(p.policy.MaxAttempts)*transcribeCallTimeout + budget
+		if worst > taskTimeout/2 {
+			t.Errorf("%s policy worst case = %v (%d × %v + %v), want at most %v", p.name, worst, p.policy.MaxAttempts, transcribeCallTimeout, budget, taskTimeout/2)
+		}
 	}
 }
 

@@ -20,6 +20,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 )
@@ -65,6 +66,7 @@ type Transcript struct {
 	Coverage   float64     `json:"coverage"`
 	Gaps       []Interval  `json:"gaps,omitempty"`
 	NonSpeech  []Interval  `json:"non_speech,omitempty"`
+	Unchecked  []Interval  `json:"unchecked,omitempty"` // re-requests that failed; the main transcription is kept
 	HasSpeech  bool        `json:"has_speech"`
 	Chunks     []Interval  `json:"chunks"`
 	Guards     GuardReport `json:"guards"`
@@ -294,11 +296,13 @@ type ChunkResult struct {
 	OutputTokens int32      `json:"output_tokens"`
 	Rerequests   int        `json:"rerequests"`
 	NonSpeech    []Interval `json:"non_speech,omitempty"` // re-requested spans that still had no words
+	Unchecked    []Interval `json:"unchecked,omitempty"`  // spans whose re-request failed
 }
 
-// transcriber transcribes one span of the media.
+// transcriber transcribes one span of the media. recheck is true for a
+// completeness re-request, which is optional and may use lighter retries.
 type transcriber interface {
-	Transcribe(ctx context.Context, span Interval) (ChunkResult, error)
+	Transcribe(ctx context.Context, span Interval, recheck bool) (ChunkResult, error)
 }
 
 // suspiciousSpans returns the parts of chunk c to request again: everything
@@ -361,10 +365,11 @@ func explainedBySilence(span Interval, silences []Interval) bool {
 // (music or ambience without speech) is recorded as non-speech and isn't
 // re-requested: that would only pay for the same audio again. A chunk with even
 // a few words is still checked, so speech cut off early is requested again.
-// Any request error is returned (the caller decides whether to retry the chunk
-// later), together with the words received so far.
+// Re-requests are best effort: if one fails, the main transcription is kept and
+// the span is recorded as unchecked. Only an error from the main request (or a
+// cancelled context) is returned, so the caller retries the chunk later.
 func transcribeComplete(ctx context.Context, tr transcriber, c Interval, silences []Interval) (ChunkResult, error) {
-	res, err := tr.Transcribe(ctx, c)
+	res, err := tr.Transcribe(ctx, c, false)
 	if err != nil {
 		return res, err
 	}
@@ -373,10 +378,15 @@ func transcribeComplete(ctx context.Context, tr transcriber, c Interval, silence
 		return res, nil
 	}
 	for _, span := range suspiciousSpans(c, res.Words, res.FinishReason, silences) {
-		extra, err := tr.Transcribe(ctx, span)
+		extra, err := tr.Transcribe(ctx, span, true)
 		res.Rerequests++
 		if err != nil {
-			return res, err
+			if cerr := ctx.Err(); cerr != nil {
+				return res, cerr
+			}
+			log.Printf("Re-request %d-%d ms failed; keeping the chunk without it: %v", span.StartMs, span.EndMs, err)
+			res.Unchecked = append(res.Unchecked, span)
+			continue
 		}
 		res.InputTokens += extra.InputTokens
 		res.OutputTokens += extra.OutputTokens
@@ -410,6 +420,7 @@ type chunkOutcome struct {
 	Missing   bool
 	Words     []Word
 	NonSpeech []Interval
+	Unchecked []Interval
 }
 
 // assembledTranscript is the stitched result of all chunk steps.
@@ -420,6 +431,7 @@ type assembledTranscript struct {
 	Coverage  float64    // share of the media owned by chunks that were transcribed
 	Gaps      []Interval // media owned by missing chunks
 	NonSpeech []Interval
+	Unchecked []Interval // spans whose completeness re-request failed
 }
 
 // assembleTranscript stitches the chunks that finished and reports the parts owned by missing chunks.
@@ -432,6 +444,7 @@ func assembleTranscript(chunks []chunkOutcome, durationMs int64) assembledTransc
 	for i, c := range chunks {
 		intervals[i] = c.Interval
 		a.NonSpeech = append(a.NonSpeech, c.NonSpeech...)
+		a.Unchecked = append(a.Unchecked, c.Unchecked...)
 		if !c.Missing {
 			words[i] = c.Words
 			continue

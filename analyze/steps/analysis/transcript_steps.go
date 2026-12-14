@@ -66,6 +66,7 @@ type TranscriptSummary struct {
 	Status     string      `json:"status"` // ok, partial, failed, no_audio
 	Coverage   float64     `json:"coverage"`
 	Gaps       []Interval  `json:"gaps,omitempty"`
+	Unchecked  []Interval  `json:"unchecked,omitempty"`
 	URI        string      `json:"uri,omitempty"`
 	Words      int         `json:"words"`
 	Utterances int         `json:"utterances"`
@@ -325,6 +326,7 @@ type chunkStepOutput struct {
 	InputTokens  int32      `json:"input_tokens"`
 	OutputTokens int32      `json:"output_tokens"`
 	NonSpeech    []Interval `json:"non_speech,omitempty"`
+	Unchecked    []Interval `json:"unchecked,omitempty"`
 	Error        string     `json:"error,omitempty"`
 }
 
@@ -410,8 +412,8 @@ func get_transcript(genaiRunConfig *common.GenaiRunConfig) {
 		if err != nil {
 			return "", err
 		}
-		if s.Status != TranscriptOK {
-			log.Printf("Warning: transcript is %s (coverage %.1f%%, gaps %v)", s.Status, 100*s.Coverage, s.Gaps)
+		if s.Status != TranscriptOK || len(s.Unchecked) > 0 {
+			log.Printf("Warning: transcript is %s (coverage %.1f%%, gaps %v, unchecked %v)", s.Status, 100*s.Coverage, s.Gaps, s.Unchecked)
 		}
 		b, _ := json.Marshal(s)
 		return string(b), nil
@@ -439,7 +441,7 @@ func runChunk(cfg *common.BasicRunConfig, tr transcriber, c Interval, silences [
 	}
 	b, _ := json.Marshal(chunkStepOutput{
 		Status: chunkOK, URI: uri, Words: len(res.Words), FinishReason: res.FinishReason, Rerequests: res.Rerequests,
-		InputTokens: res.InputTokens, OutputTokens: res.OutputTokens, NonSpeech: res.NonSpeech,
+		InputTokens: res.InputTokens, OutputTokens: res.OutputTokens, NonSpeech: res.NonSpeech, Unchecked: res.Unchecked,
 	})
 	return string(b), nil
 }
@@ -466,7 +468,7 @@ func assembleAndSave(cfg *common.BasicRunConfig, model string, durationMs int64,
 		if err := readDerived(cfg, chunkObject(cfg, c), &res); err != nil {
 			return TranscriptSummary{}, fmt.Errorf("read chunk %d-%d ms: %w", c.StartMs, c.EndMs, err)
 		}
-		outcomes[i] = chunkOutcome{Interval: c, Words: res.Words, NonSpeech: res.NonSpeech}
+		outcomes[i] = chunkOutcome{Interval: c, Words: res.Words, NonSpeech: res.NonSpeech, Unchecked: res.Unchecked}
 	}
 	a := assembleTranscript(outcomes, durationMs)
 	t := Transcript{
@@ -477,6 +479,7 @@ func assembleAndSave(cfg *common.BasicRunConfig, model string, durationMs int64,
 		Coverage:   a.Coverage,
 		Gaps:       a.Gaps,
 		NonSpeech:  a.NonSpeech,
+		Unchecked:  a.Unchecked,
 		HasSpeech:  !a.Report.TooLittleText,
 		Chunks:     chunks,
 		Guards:     a.Report,
@@ -485,7 +488,7 @@ func assembleAndSave(cfg *common.BasicRunConfig, model string, durationMs int64,
 	if t.HasSpeech {
 		t.Utterances = buildUtterances(a.Words)
 	}
-	s := TranscriptSummary{Status: a.Status, Coverage: a.Coverage, Gaps: a.Gaps, Words: len(a.Words), Utterances: len(t.Utterances), HasSpeech: t.HasSpeech, Guards: a.Report}
+	s := TranscriptSummary{Status: a.Status, Coverage: a.Coverage, Gaps: a.Gaps, Unchecked: a.Unchecked, Words: len(a.Words), Utterances: len(t.Utterances), HasSpeech: t.HasSpeech, Guards: a.Report}
 	if a.Status == TranscriptFailed {
 		return s, nil // nothing usable to store
 	}
@@ -533,12 +536,20 @@ type geminiTranscriber struct {
 // usually takes about 20 s); a request that hits it is retried.
 const transcribeCallTimeout = 5 * time.Minute
 
-// transcribeRetryPolicy keeps the worst case for one span (5 attempts that all
-// time out, plus at most 5 minutes of waiting) well inside the job's task
-// timeout, so the last attempt still gets to save a failing chunk as missing.
-var transcribeRetryPolicy = cloud.RetryPolicy{MaxAttempts: 5}
+// Retry policies for transcription requests. The model's 429s come from shared
+// capacity and can last 20 minutes or more, so a main request waits up to 10
+// minutes per task attempt (waits start at about 30 s, double, and are capped
+// at 2 min); with the job's task retries that covers about 40 minutes. The
+// worst case for one request, 10 calls that all time out plus 10 minutes of
+// waiting, is about 60 minutes, well inside the 3-hour task timeout.
+// Completeness re-requests are optional, so they use the default timing and
+// at most 3 attempts.
+var (
+	transcribeRetryPolicy = cloud.RetryPolicy{Initial: 30 * time.Second, MaxAttempts: 10, Budget: 10 * time.Minute}
+	recheckRetryPolicy    = cloud.RetryPolicy{MaxAttempts: 3}
+)
 
-func (g *geminiTranscriber) Transcribe(ctx context.Context, span Interval) (ChunkResult, error) {
+func (g *geminiTranscriber) Transcribe(ctx context.Context, span Interval, recheck bool) (ChunkResult, error) {
 	tmp, err := os.CreateTemp("", "chunk-*.mp3")
 	if err != nil {
 		return ChunkResult{}, err
@@ -563,7 +574,11 @@ func (g *geminiTranscriber) Transcribe(ctx context.Context, span Interval) (Chun
 	}
 	contents := []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{genai.NewPartFromBytes(audio, "audio/mpeg")}}}
 	var resp *genai.GenerateContentResponse
-	err = transcribeRetryPolicy.Do(ctx, func(rctx context.Context) error {
+	policy := transcribeRetryPolicy
+	if recheck {
+		policy = recheckRetryPolicy
+	}
+	err = policy.Do(ctx, func(rctx context.Context) error {
 		cctx, cancel := context.WithTimeout(rctx, transcribeCallTimeout)
 		defer cancel()
 		r, callErr := g.genaiRunConfig.GenAIClient.Models.GenerateContent(cctx, g.conf.Model, contents, gc)
