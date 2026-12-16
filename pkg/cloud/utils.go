@@ -39,7 +39,6 @@ const (
 	ConfigSeparator     = "."
 	EnvConfigFilePrefix = "GCP_CONFIG_PREFIX"
 	EnvConfigRuntime    = "GCP_RUNTIME"
-	MaxRetries          = 3
 )
 
 // Simple utility to see if a file exists
@@ -89,53 +88,83 @@ type ContentGenerator interface {
 	GenerateContent(ctx context.Context, systemInstruction string, cacheName string, contents []*genai.Content, outputSchema *genai.Schema) (*genai.GenerateContentResponse, error)
 }
 
-// GenerateMultiModalResponse A GenAI helper function for executing multi-modal requests with a retry limit.
+// modelRetryPolicy is the retry policy for GenerateMultiModalResponse: the
+// defaults (a package variable so tests can replace it).
+var modelRetryPolicy = RetryPolicy{}
+
+// GenerateMultiModalResponse runs a model request with capped exponential backoff and
+// full jitter (RetryPolicy). It retries the errors Retryable accepts and empty
+// responses; other errors (for example 400) are returned at once.
 func GenerateMultiModalResponse(
 	ctx context.Context,
 	inputTokenCounter metric.Int64Counter,
 	outputTokenCounter metric.Int64Counter,
 	retryCounter metric.Int64Counter,
-	tryCount int,
 	model ContentGenerator,
 	systemInstruction string,
 	cacheName string,
 	contents []*genai.Content,
-	outputSchema *genai.Schema) (value string, err error) {
-	resp, err := model.GenerateContent(ctx, systemInstruction, cacheName, contents, outputSchema)
-	// Check the error before touching resp: on an API error (404, 429, 5xx)
-	// resp is nil and reading its usage metadata would panic instead of retrying.
-	if err == nil && resp == nil {
-		err = errors.New("empty response from model")
-	}
-	if err == nil && resp.UsageMetadata != nil {
-		inputTokenCounter.Add(ctx, int64(resp.UsageMetadata.PromptTokenCount))
-		outputTokenCounter.Add(ctx, int64(resp.UsageMetadata.CandidatesTokenCount))
-	}
-	if err != nil {
-		if tryCount < MaxRetries {
+	outputSchema *genai.Schema) (string, error) {
+	attempt := 0
+	var value string
+	err := modelRetryPolicy.Do(ctx, func(ctx context.Context) error {
+		if attempt > 0 {
 			retryCounter.Add(ctx, 1)
-			return GenerateMultiModalResponse(ctx, inputTokenCounter, outputTokenCounter, retryCounter, tryCount+1, model, systemInstruction, cacheName, contents, outputSchema)
-		} else {
-			return "", err
 		}
+		attempt++
+		resp, err := model.GenerateContent(ctx, systemInstruction, cacheName, contents, outputSchema)
+		if err != nil {
+			log.Printf("Model request failed (attempt %d): %v", attempt, err)
+			return err
+		}
+		if resp == nil {
+			return ErrEmptyResponse
+		}
+		if resp.UsageMetadata != nil {
+			inputTokenCounter.Add(ctx, int64(resp.UsageMetadata.PromptTokenCount))
+			outputTokenCounter.Add(ctx, int64(resp.UsageMetadata.CandidatesTokenCount))
+		}
+		value = responseText(resp)
+		if value == "" {
+			log.Printf("Empty response from model (attempt %d): %s", attempt, emptyReason(resp))
+			return ErrEmptyResponse
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
 	}
+	return value, nil
+}
+
+func responseText(resp *genai.GenerateContentResponse) string {
+	var value string
 	for _, candidate := range resp.Candidates {
-		if candidate.Content != nil {
+		if candidate != nil && candidate.Content != nil {
 			for _, part := range candidate.Content.Parts {
-				value += fmt.Sprint(part.Text)
+				value += part.Text
 			}
 		}
 	}
-	if len(value) == 0 {
-		log.Println("Empty response from model, retrying...")
-		if tryCount < MaxRetries {
-			retryCounter.Add(ctx, 1)
-			return GenerateMultiModalResponse(ctx, inputTokenCounter, outputTokenCounter, retryCounter, tryCount+1, model, systemInstruction, cacheName, contents, outputSchema)
-		} else {
-			return "", errors.New("no candidates returned from model after retries")
+	return value
+}
+
+// emptyReason describes why a response has no text: block reason, finish
+// reasons, or "no candidates".
+func emptyReason(resp *genai.GenerateContentResponse) string {
+	var parts []string
+	if resp.PromptFeedback != nil && resp.PromptFeedback.BlockReason != "" {
+		parts = append(parts, fmt.Sprintf("blockReason=%s", resp.PromptFeedback.BlockReason))
+	}
+	for i, c := range resp.Candidates {
+		if c != nil {
+			parts = append(parts, fmt.Sprintf("candidate[%d].finishReason=%s", i, c.FinishReason))
 		}
 	}
-	return value, nil
+	if len(resp.Candidates) == 0 {
+		parts = append(parts, "no candidates")
+	}
+	return strings.Join(parts, " ")
 }
 
 // NewTextPart A delegate method for creating text parts

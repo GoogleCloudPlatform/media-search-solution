@@ -94,6 +94,9 @@ func transcriptionDefaults(t cloud.Transcription) cloud.Transcription {
 	if t.OverlapSeconds < 0 || t.OverlapSeconds >= t.MaxChunkSeconds {
 		t.OverlapSeconds = 15
 	}
+	if t.MaxConcurrentChunks <= 0 {
+		t.MaxConcurrentChunks = 1
+	}
 	return t
 }
 

@@ -43,8 +43,8 @@ func TestSegmentationDefaults(t *testing.T) {
 
 func TestTranscriptionDefaults(t *testing.T) {
 	got := transcriptionDefaults(cloud.Transcription{Enabled: true, OverlapSeconds: -1})
-	want := cloud.Transcription{Enabled: true, Model: "gemini-3.5-transcribe", MaxChunkSeconds: 840, OverlapSeconds: 15}
-	if got.Model != want.Model || got.MaxChunkSeconds != want.MaxChunkSeconds || got.OverlapSeconds != want.OverlapSeconds {
+	want := cloud.Transcription{Enabled: true, Model: "gemini-3.5-transcribe", MaxChunkSeconds: 840, OverlapSeconds: 15, MaxConcurrentChunks: 1}
+	if got.Model != want.Model || got.MaxChunkSeconds != want.MaxChunkSeconds || got.OverlapSeconds != want.OverlapSeconds || got.MaxConcurrentChunks != want.MaxConcurrentChunks {
 		t.Errorf("transcriptionDefaults(enabled, overlap=-1) = %+v, want %+v", got, want)
 	}
 }

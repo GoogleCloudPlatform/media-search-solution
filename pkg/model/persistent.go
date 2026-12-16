@@ -56,6 +56,10 @@ type Media struct {
 	FrameRate string `json:"frame_rate,omitempty" bigquery:"frame_rate"`
 	// TranscriptURI points to the stored word-level transcript JSON, if one was made.
 	TranscriptURI string `json:"transcript_uri,omitempty" bigquery:"transcript_uri"`
+	// TranscriptStatus is ok, partial, failed or no_audio; empty when transcription is off.
+	TranscriptStatus string `json:"transcript_status,omitempty" bigquery:"transcript_status"`
+	// TranscriptCoverage is the share of the media covered by the transcript (0-1).
+	TranscriptCoverage float64 `json:"transcript_coverage,omitempty" bigquery:"transcript_coverage"`
 }
 
 func NewMedia(fileName string) *Media {

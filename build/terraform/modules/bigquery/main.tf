@@ -214,6 +214,16 @@ resource "google_bigquery_table" "media_ds_media" {
         "name": "transcript_uri",
         "type": "STRING",
         "mode": "NULLABLE"
+    },
+    {
+        "name": "transcript_status",
+        "type": "STRING",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "transcript_coverage",
+        "type": "FLOAT",
+        "mode": "NULLABLE"
     }
 ]
 EOF

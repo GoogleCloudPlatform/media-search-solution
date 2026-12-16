@@ -79,32 +79,62 @@ func TestPlanAudioChunksLongFilm(t *testing.T) {
 
 func TestStitchChunks(t *testing.T) {
 	chunks := []Interval{{0, 100_000}, {85_000, 200_000}} // seam midpoint 92.5 s
-	words := [][]Word{
+	w := func(text string, start int64) Word { return Word{Text: text, StartMs: start, EndMs: start + 50} }
+	tests := []struct {
+		name           string
+		words          [][]Word
+		want           []string
+		wantDuplicates int
+		wantBroken     int
+	}{
 		{
-			{Text: "a", StartMs: 90_000, EndMs: 90_100},
-			{Text: "word", StartMs: 92_400, EndMs: 92_450},
-			{Text: "c", StartMs: 95_000, EndMs: 95_100}, // after the midpoint: chunk 1 owns it
+			"each chunk keeps its side of the midpoint",
+			[][]Word{{w("a", 90_000), w("b", 92_400), w("c", 95_000)}, {w("early", 92_000), w("d", 99_000)}},
+			[]string{"a", "b", "d"}, 0, 0,
 		},
 		{
-			{Text: "early", StartMs: 92_000, EndMs: 92_100}, // before the midpoint: chunk 0 owns it
-			{Text: "WORD", StartMs: 92_550, EndMs: 92_600},  // same word, other case, 150 ms later: duplicate
-			{Text: "go", StartMs: 96_000, EndMs: 96_100},
-			{Text: "go", StartMs: 96_200, EndMs: 96_300}, // exactly 200 ms later: kept
-			{Text: "go", StartMs: 96_399, EndMs: 96_450}, // 199 ms later: duplicate
-			{Text: "bad", StartMs: -1, EndMs: 99_000},    // broken time: counted, not silently filtered
+			"seam duplicate (other case, 150 ms later) is dropped",
+			[][]Word{{w("word", 92_400)}, {w("WORD", 92_550), w("next", 93_000)}},
+			[]string{"word", "next"}, 1, 0,
+		},
+		{
+			"seam repeat exactly 200 ms later is kept",
+			[][]Word{{w("go", 92_400)}, {w("go", 92_600)}},
+			[]string{"go", "go"}, 0, 0,
+		},
+		{
+			"repeats inside a chunk are real speech and kept",
+			[][]Word{{w("move", 10_000), w("move", 10_100), w("Move", 10_150)}, nil},
+			[]string{"move", "move", "Move"}, 0, 0,
+		},
+		{
+			"only the first word after a seam is compared",
+			[][]Word{{w("go", 92_400)}, {w("x", 92_500), w("go", 92_550)}},
+			[]string{"go", "x", "go"}, 0, 0,
+		},
+		{
+			"broken word times are counted, not silently filtered",
+			[][]Word{{w("a", 1_000)}, {{Text: "bad", StartMs: -1, EndMs: 99_000}}},
+			[]string{"a"}, 0, 1,
+		},
+		{
+			"a missing chunk contributes no words",
+			[][]Word{nil, {w("d", 99_000)}},
+			[]string{"d"}, 0, 0,
 		},
 	}
-	var report GuardReport
-	got := stitchChunks(chunks, words, &report)
-	var texts []string
-	for _, w := range got {
-		texts = append(texts, w.Text)
-	}
-	if want := []string{"a", "word", "go", "go"}; !slices.Equal(texts, want) {
-		t.Errorf("stitchChunks(...) words = %v, want %v", texts, want)
-	}
-	if want := (GuardReport{Duplicates: 2, BrokenTimes: 1}); report != want {
-		t.Errorf("stitchChunks(...) report = %+v, want %+v", report, want)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var report GuardReport
+			var texts []string
+			for _, x := range stitchChunks(chunks, tc.words, &report) {
+				texts = append(texts, x.Text)
+			}
+			if !slices.Equal(texts, tc.want) || report.Duplicates != tc.wantDuplicates || report.BrokenTimes != tc.wantBroken {
+				t.Errorf("stitchChunks(%v) = %v, duplicates %d, broken %d; want %v, %d, %d",
+					tc.words, texts, report.Duplicates, report.BrokenTimes, tc.want, tc.wantDuplicates, tc.wantBroken)
+			}
+		})
 	}
 }
 
