@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-17
+
+Upgrading from 1.1.0: run `terraform apply` first (new BigQuery columns, analysis job retries and timeout, workflow rule), then deploy the images, then re-embed existing media for the new embedding model with `tools/reembed`. See README section 7.
+
+### Security
+
+- ffmpeg/ffprobe arguments are tokenized before file names are substituted, and media paths are validated (absolute, no protocol URLs or control characters), so a crafted object name can't inject ffmpeg options.
+- BigQuery lookups bind the media ID and segment sequence as query parameters instead of formatting them into SQL; the API rejects media IDs that aren't UUIDs.
+- The web app renders model-generated segment scripts as text instead of HTML.
+
 ### Changed
 
 - **Transcript reliability:** each audio chunk is its own resumable step, so a rate-limited chunk no longer drops the whole transcript, and a finished chunk is never requested (or paid for) again. A failing chunk exits the job so Cloud Run's task retry resumes with only the missing chunks; on the last attempt it is recorded as missing and the transcript is saved as `partial`. Chunks are sent one at a time by default (`[transcription] max_concurrent_chunks = 1`). A chunk that stops early (`finishReason` other than `STOP`) or has more than 60 s without words that silence detection doesn't explain is re-requested once for that span. Re-requests are best effort: if one fails, the chunk keeps its main transcription and the span gets a second pass with the full retry window after all chunks are done, as its own resumable step. A span that still fails on the last attempt is listed as `unchecked`, counts against `transcript_coverage` and makes the transcript `partial`. A chunk that finishes normally without any words (music or ambience without speech) is not re-requested, so media without speech isn't transcribed twice. A chunk the model rejects permanently (for example HTTP 400) is recorded as missing at once instead of after every task retry.
@@ -15,10 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Proxies:** the proxy MP4 keeps its index (`moov`) at the start of the file (`-movflags +faststart`) and is never upscaled: sources narrower than 740 px keep their size (rounded down to an even width). Smaller proxies and an index at the front make every Gemini request and ffmpeg pass on the proxy faster; only new uploads are affected.
 - **Segmentation:** media is segmented on overlapping 5-minute windows instead of back-to-back 300-second chunks, so window edges no longer force segment breaks. Boundaries from neighbouring windows are merged at the seams and snapped to the nearest shot cut, pause between utterances or silence. Segment times are frame-accurate milliseconds (`start_ms`, `end_ms`) and never run past the end of the video. Set `[segmentation] mode = "chunked"` for the previous behaviour.
 - **Media IDs** are derived from the analyzed object name instead of the model-generated title, so two files that get the same title no longer share an ID.
-
 - **Models:** All agent models now use `gemini-3.8-flash` (previously `gemini-2.5-flash` / `gemini-2.5-pro`; `critical-pro` was mislabeled and pointed at `gemini-2.5-flash`).
 - **Embeddings:** Default embedding model is now `gemini-embedding-2` with a new `output_dimensionality` setting (default `768`, matching the previous `text-embedding-005` vector size). Existing deployments must re-embed: see "Upgrading an Existing Deployment to a New Embedding Model" in the README.
 - **Search:** `VECTOR_SEARCH` is restricted to embeddings from the configured model (`model_name`), so vectors from different models are never compared.
+- **Dependencies:** Go 1.26 and refreshed Go modules (including `google.golang.org/genai` v1.79.1, BigQuery, gRPC, OpenTelemetry, `x/net`, `x/crypto`); web app dependencies refreshed (axios 1.16, vite 6).
 
 ### Added
 
@@ -37,6 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Segment timestamp validation now accepts `MM:SS` in addition to `HH:MM:SS` (returned by newer models for short clips).
 - Search no longer loops forever on a BigQuery iterator error.
 - Renamed the embedding rate-limit TOML key from `MaxRequestsPerMinute` to `max_requests_per_minute` to match the config field. Note: this setting is not yet enforced by the pipeline.
+- Docker builds: Bazel is installed with a pinned, checksum-verified Bazelisk (`.bazelversion` 8.9.0); the apt repository's signing key URL returned 404, so all images failed to build.
+- Web app: the segment video stays inside its grid cell instead of covering the segment table; timestamps in `MM:SS` and `HH:MM:SS` both seek correctly; all line breaks in scripts are rendered; no empty cast table.
 
 ## [1.1.0] - 2025-11-12
 
@@ -79,6 +91,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Infrastructure deployment using Terraform.
 - Comprehensive deployment and usage guides.
 
-[Unreleased]: https://github.com/GoogleCloudPlatform/media-search-solution/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/GoogleCloudPlatform/media-search-solution/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/GoogleCloudPlatform/media-search-solution/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/GoogleCloudPlatform/media-search-solution/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/GoogleCloudPlatform/media-search-solution/releases/tag/v1.0.0
