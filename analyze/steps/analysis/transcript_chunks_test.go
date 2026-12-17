@@ -85,9 +85,9 @@ type scriptedTranscriber struct {
 	spans   []Interval
 }
 
-func (s *scriptedTranscriber) Transcribe(_ context.Context, span Interval, recheck bool) (ChunkResult, error) {
-	if recheck != (len(s.spans) > 0) {
-		return ChunkResult{}, fmt.Errorf("Transcribe call %d for span %v: recheck = %v, want %v", len(s.spans)+1, span, recheck, len(s.spans) > 0)
+func (s *scriptedTranscriber) Transcribe(_ context.Context, span Interval, quick bool) (ChunkResult, error) {
+	if quick != (len(s.spans) > 0) {
+		return ChunkResult{}, fmt.Errorf("Transcribe call %d for span %v: quick = %v, want %v", len(s.spans)+1, span, quick, len(s.spans) > 0)
 	}
 	i := len(s.spans)
 	s.spans = append(s.spans, span)
@@ -213,8 +213,8 @@ func TestTranscribeComplete(t *testing.T) {
 // context and fails the re-request, like a job that is shutting down.
 type cancellingTranscriber struct{ cancel context.CancelFunc }
 
-func (c *cancellingTranscriber) Transcribe(_ context.Context, span Interval, recheck bool) (ChunkResult, error) {
-	if !recheck {
+func (c *cancellingTranscriber) Transcribe(_ context.Context, span Interval, quick bool) (ChunkResult, error) {
+	if !quick {
 		return ChunkResult{Words: words(826_000), FinishReason: "STOP"}, nil
 	}
 	c.cancel()
@@ -239,7 +239,7 @@ func TestTranscribeRetryWorstCase(t *testing.T) {
 	for _, p := range []struct {
 		name   string
 		policy cloud.RetryPolicy
-	}{{"main", transcribeRetryPolicy}, {"recheck", recheckRetryPolicy}} {
+	}{{"main", transcribeRetryPolicy}, {"quick", quickRetryPolicy}} {
 		budget := p.policy.Budget
 		if budget == 0 {
 			budget = 5 * time.Minute
@@ -248,6 +248,124 @@ func TestTranscribeRetryWorstCase(t *testing.T) {
 		if worst > taskTimeout/2 {
 			t.Errorf("%s policy worst case = %v (%d × %v + %v), want at most %v", p.name, worst, p.policy.MaxAttempts, transcribeCallTimeout, budget, taskTimeout/2)
 		}
+	}
+}
+
+func TestApplyRechecks(t *testing.T) {
+	c := chunkOutcome{
+		Interval:  Interval{0, 840_000},
+		Words:     words(1_000, 500_000),
+		Unchecked: []Interval{{100_000, 200_000}, {300_000, 400_000}, {600_000, 700_000}, {700_000, 800_000}},
+	}
+	results := map[Interval]recheckOutcome{
+		{100_000, 200_000}: {Status: recheckOK, Words: words(150_000, 250_000)}, // 250 s is outside the span
+		{300_000, 400_000}: {Status: recheckNonSpeech},
+		{600_000, 700_000}: {Status: recheckUnchecked},
+		// {700_000, 800_000} has no result
+	}
+	got := applyRechecks(c, results)
+	var starts []int64
+	for _, w := range got.Words {
+		starts = append(starts, w.StartMs)
+	}
+	if want := []int64{1_000, 150_000, 500_000}; !slices.Equal(starts, want) {
+		t.Errorf("applyRechecks() word starts = %v, want %v", starts, want)
+	}
+	if want := []Interval{{300_000, 400_000}}; !slices.Equal(got.NonSpeech, want) {
+		t.Errorf("applyRechecks() non-speech = %v, want %v", got.NonSpeech, want)
+	}
+	if want := []Interval{{600_000, 700_000}, {700_000, 800_000}}; !slices.Equal(got.Unchecked, want) {
+		t.Errorf("applyRechecks() unchecked = %v, want %v", got.Unchecked, want)
+	}
+}
+
+func TestPendingRechecks(t *testing.T) {
+	outputs := []chunkStepOutput{
+		{Status: chunkOK, Unchecked: []Interval{{10, 20}}},
+		{Status: chunkMissing, Unchecked: []Interval{{30, 40}}}, // a missing chunk has no words to complete
+		{Status: chunkOK},
+		{Status: chunkOK, Unchecked: []Interval{{50, 60}, {70, 80}}},
+	}
+	if got, want := pendingRechecks(outputs), []Interval{{10, 20}, {50, 60}, {70, 80}}; !slices.Equal(got, want) {
+		t.Errorf("pendingRechecks() = %v, want %v", got, want)
+	}
+}
+
+// fixedTranscriber returns one result for every call and counts the calls.
+type fixedTranscriber struct {
+	res   ChunkResult
+	err   error
+	quick []bool
+}
+
+func (f *fixedTranscriber) Transcribe(_ context.Context, _ Interval, quick bool) (ChunkResult, error) {
+	f.quick = append(f.quick, quick)
+	return f.res, f.err
+}
+
+// TestRunRecheck covers the second-pass outcomes that don't write to GCS
+// (a span with words is written to the bucket and covered by the sandbox run).
+func TestRunRecheck(t *testing.T) {
+	cfg := &common.BasicRunConfig{Ctx: context.Background()}
+	span := Interval{100_000, 200_000}
+	err429 := genai.APIError{Code: http.StatusTooManyRequests, Message: "resource exhausted"}
+	tests := []struct {
+		name       string
+		tr         *fixedTranscriber
+		last       bool
+		started    time.Duration // how long ago the task attempt started
+		wantErr    bool
+		wantStatus string
+		wantCalls  int
+	}{
+		{name: "429 before the last attempt: error, task retries", tr: &fixedTranscriber{err: err429}, wantErr: true, wantCalls: 1},
+		{name: "429 on the last attempt: stays unchecked", tr: &fixedTranscriber{err: err429}, last: true, wantStatus: recheckUnchecked, wantCalls: 1},
+		{name: "permanent error: unchecked at once", tr: &fixedTranscriber{err: genai.APIError{Code: http.StatusBadRequest}}, wantStatus: recheckUnchecked, wantCalls: 1},
+		{name: "no words: non-speech", tr: &fixedTranscriber{res: ChunkResult{FinishReason: "STOP"}}, wantStatus: recheckNonSpeech, wantCalls: 1},
+		{name: "words only outside the span: non-speech", tr: &fixedTranscriber{res: ChunkResult{Words: words(50_000, 250_000)}}, wantStatus: recheckNonSpeech, wantCalls: 1},
+		{name: "late in the last attempt: skipped without a request", tr: &fixedTranscriber{err: err429}, last: true, started: 3 * time.Hour, wantStatus: recheckUnchecked},
+	}
+	saved := jobStart
+	t.Cleanup(func() { jobStart = saved })
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			jobStart = time.Now().Add(-tc.started)
+			out, err := runRecheck(cfg, tc.tr, span, tc.last)
+			var got recheckStepOutput
+			if err == nil {
+				if jerr := json.Unmarshal([]byte(out), &got); jerr != nil {
+					t.Fatalf("runRecheck() output %q is not JSON: %v", out, jerr)
+				}
+			}
+			if (err != nil) != tc.wantErr || got.Status != tc.wantStatus || len(tc.tr.quick) != tc.wantCalls || slices.Contains(tc.tr.quick, true) {
+				t.Errorf("runRecheck() = (status %q, err %v) after %d calls (quick %v); want (status %q, error=%v) after %d full-retry calls",
+					got.Status, err, len(tc.tr.quick), tc.tr.quick, tc.wantStatus, tc.wantErr, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestParseRecheckStep(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		present bool
+		want    string
+		wantErr bool
+	}{
+		{name: "ok", raw: `{"status":"ok","words":12}`, present: true, want: recheckOK},
+		{name: "non-speech", raw: `{"status":"non_speech"}`, present: true, want: recheckNonSpeech},
+		{name: "unchecked", raw: `{"status":"unchecked"}`, present: true, want: recheckUnchecked},
+		{name: "absent key (metadata read failed)", wantErr: true},
+		{name: "unknown status", raw: `{"status":"pending"}`, present: true, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseRecheckStep(tc.raw, tc.present)
+			if (err != nil) != tc.wantErr || (err == nil && got.Status != tc.want) {
+				t.Errorf("parseRecheckStep(%q, %v) = (%q, %v), want (%q, error=%v)", tc.raw, tc.present, got.Status, err, tc.want, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -294,6 +412,12 @@ func TestAssembleTranscript(t *testing.T) {
 		{"last two missing merge into one gap", []chunkOutcome{ok(0, 1_000), miss(1), miss(2)}, TranscriptPartial, 832_500.0 / 2_000_000, []Interval{{832_500, 2_000_000}}, 1},
 		{"all missing", []chunkOutcome{miss(0), miss(1), miss(2)}, TranscriptFailed, 0, []Interval{{0, 2_000_000}}, 0},
 		{"no chunks", nil, TranscriptFailed, 0, nil, 0},
+		{"unchecked span in a transcribed chunk: partial, counted against coverage",
+			[]chunkOutcome{ok(0, 1_000), {Interval: ints[1], Words: words(900_000), Unchecked: []Interval{{1_000_000, 1_200_000}}}, ok(2, 1_700_000)},
+			TranscriptPartial, 1 - 200_000.0/2_000_000, nil, 3},
+		{"unchecked span reaching into the next chunk's overlap is clipped",
+			[]chunkOutcome{{Interval: ints[0], Words: words(1_000), Unchecked: []Interval{{800_000, 840_000}}}, ok(1, 900_000), ok(2, 1_700_000)},
+			TranscriptPartial, 1 - 32_500.0/2_000_000, nil, 3},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

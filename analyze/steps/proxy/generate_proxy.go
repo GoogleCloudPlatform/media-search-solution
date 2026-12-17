@@ -31,7 +31,14 @@ import (
 )
 
 const (
-	DefaultArgsStringTemplate = "-analyzeduration 0 -probesize 5000000 -y -hide_banner -i %s -filter:v scale=w=%s:h=trunc(ow/a/2)*2 -f mp4 %s"
+	// DefaultArgsStringTemplate encodes the proxy. The width is capped at the
+	// target width but never upscaled (Gemini tokenizes video per frame, so a
+	// larger proxy adds no detail, only bytes), and kept even for H.264; the
+	// height follows the aspect ratio (-2: even). +faststart writes the MP4
+	// index (moov) at the front, so readers of the proxy (Gemini requests with
+	// time offsets, ffmpeg/ffprobe over the GCS mount) don't have to fetch it
+	// from the end of the file.
+	DefaultArgsStringTemplate = "-analyzeduration 0 -probesize 5000000 -y -hide_banner -i %s -filter:v scale=w=trunc(min(iw\\,%s)/2)*2:h=-2 -movflags +faststart -f mp4 %s"
 	TempFilePrefix            = "ffmpeg-output-"
 )
 

@@ -407,6 +407,20 @@ func get_transcript(genaiRunConfig *common.GenaiRunConfig) {
 	}
 	wg.Wait()
 
+	// Second pass: spans whose inline re-request failed are re-requested with
+	// the full retry window, each as its own resumable step, one at a time. A
+	// failure exits the task (the retry resumes with the remaining spans); on
+	// the last attempt the span stays unchecked.
+	chunkOutputs, err := readChunkSteps(cfg, chunks)
+	if err != nil {
+		log.Fatalf("transcript: %v", err)
+	}
+	for _, span := range pendingRechecks(chunkOutputs) {
+		common.NewBasicStepConfig(cfg, recheckStepKey(span), func() (string, error) {
+			return runRecheck(cfg, tr, span, lastTaskAttempt(os.LookupEnv))
+		}).RunStep()
+	}
+
 	step := common.NewBasicStepConfig(cfg, common.TRANSCRIPT_STEP, func() (string, error) {
 		s, err := assembleAndSave(cfg, conf.Model, probe.DurationMs, chunks)
 		if err != nil {
@@ -448,19 +462,17 @@ func runChunk(cfg *common.BasicRunConfig, tr transcriber, c Interval, silences [
 
 // assembleAndSave stitches the finished chunks, writes the transcript document and returns its summary.
 func assembleAndSave(cfg *common.BasicRunConfig, model string, durationMs int64, chunks []Interval) (TranscriptSummary, error) {
-	keys := make([]string, len(chunks))
-	for i, c := range chunks {
-		keys[i] = chunkStepKey(c)
+	chunkOutputs, err := readChunkSteps(cfg, chunks)
+	if err != nil {
+		return TranscriptSummary{}, err
 	}
-	outputs := cfg.GetStepsOutput(keys)
+	rechecks, err := readRechecks(cfg, pendingRechecks(chunkOutputs))
+	if err != nil {
+		return TranscriptSummary{}, err
+	}
 	outcomes := make([]chunkOutcome, len(chunks))
 	for i, c := range chunks {
-		raw, ok := outputs[keys[i]]
-		o, err := parseChunkStep(raw, ok)
-		if err != nil {
-			return TranscriptSummary{}, fmt.Errorf("chunk %d-%d ms: %w", c.StartMs, c.EndMs, err)
-		}
-		if o.Status != chunkOK {
+		if chunkOutputs[i].Status != chunkOK {
 			outcomes[i] = chunkOutcome{Interval: c, Missing: true}
 			continue
 		}
@@ -468,7 +480,7 @@ func assembleAndSave(cfg *common.BasicRunConfig, model string, durationMs int64,
 		if err := readDerived(cfg, chunkObject(cfg, c), &res); err != nil {
 			return TranscriptSummary{}, fmt.Errorf("read chunk %d-%d ms: %w", c.StartMs, c.EndMs, err)
 		}
-		outcomes[i] = chunkOutcome{Interval: c, Words: res.Words, NonSpeech: res.NonSpeech, Unchecked: res.Unchecked}
+		outcomes[i] = applyRechecks(chunkOutcome{Interval: c, Words: res.Words, NonSpeech: res.NonSpeech, Unchecked: res.Unchecked}, rechecks)
 	}
 	a := assembleTranscript(outcomes, durationMs)
 	t := Transcript{
@@ -518,6 +530,136 @@ func parseChunkStep(raw string, present bool) (chunkStepOutput, error) {
 	return o, nil
 }
 
+// readChunkSteps reads and parses every chunk step's output (see parseChunkStep).
+func readChunkSteps(cfg *common.BasicRunConfig, chunks []Interval) ([]chunkStepOutput, error) {
+	keys := make([]string, len(chunks))
+	for i, c := range chunks {
+		keys[i] = chunkStepKey(c)
+	}
+	outputs := cfg.GetStepsOutput(keys)
+	out := make([]chunkStepOutput, len(chunks))
+	for i, c := range chunks {
+		raw, ok := outputs[keys[i]]
+		o, err := parseChunkStep(raw, ok)
+		if err != nil {
+			return nil, fmt.Errorf("chunk %d-%d ms: %w", c.StartMs, c.EndMs, err)
+		}
+		out[i] = o
+	}
+	return out, nil
+}
+
+// pendingRechecks lists the unchecked spans of the transcribed chunks, in order.
+func pendingRechecks(chunkOutputs []chunkStepOutput) []Interval {
+	var out []Interval
+	for _, o := range chunkOutputs {
+		if o.Status == chunkOK {
+			out = append(out, o.Unchecked...)
+		}
+	}
+	return out
+}
+
+func recheckStepKey(span Interval) string {
+	return fmt.Sprintf("%s_r_%d_%d", common.TRANSCRIPT_STEP, span.StartMs, span.EndMs)
+}
+
+func recheckObject(cfg *common.BasicRunConfig, span Interval) string {
+	return fmt.Sprintf("%stranscripts/%s/recheck_%d_%d.json", common.DerivedPrefix, cfg.InputFile, span.StartMs, span.EndMs)
+}
+
+// recheckStepOutput is the (small) step metadata of one second-pass span.
+type recheckStepOutput struct {
+	Status       string `json:"status"` // recheckOK, recheckNonSpeech or recheckUnchecked
+	URI          string `json:"uri,omitempty"`
+	Words        int    `json:"words"`
+	InputTokens  int32  `json:"input_tokens"`
+	OutputTokens int32  `json:"output_tokens"`
+	Error        string `json:"error,omitempty"`
+}
+
+// recheckCutoff stops the second pass from starting new requests late in the
+// last task attempt, where a failing span no longer exits the task, so a long
+// list of unchecked spans can't run into the task timeout.
+const recheckCutoff = 2 * time.Hour
+
+// jobStart is when this task attempt started.
+var jobStart = time.Now()
+
+// runRecheck re-requests one unchecked span with the full retry window. On
+// failure it returns the error (the task retry resumes here), unless this is the
+// last attempt or the error is permanent: then the span stays unchecked.
+func runRecheck(cfg *common.BasicRunConfig, tr transcriber, span Interval, last bool) (string, error) {
+	if last && time.Since(jobStart) > recheckCutoff {
+		b, _ := json.Marshal(recheckStepOutput{Status: recheckUnchecked, Error: "skipped: late in the last task attempt"})
+		return string(b), nil
+	}
+	res, err := tr.Transcribe(cfg.Ctx, span, false)
+	if err != nil {
+		permanent := cloud.PermanentAPIError(err)
+		if !last && !permanent {
+			return "", fmt.Errorf("re-request %d-%d ms: %w", span.StartMs, span.EndMs, err)
+		}
+		log.Printf("Warning: re-request %d-%d ms failed (last attempt %v, permanent error %v), leaving it unchecked: %v", span.StartMs, span.EndMs, last, permanent, err)
+		b, _ := json.Marshal(recheckStepOutput{Status: recheckUnchecked, Error: tail(err.Error(), maxStoredErrorBytes)})
+		return string(b), nil
+	}
+	out := recheckStepOutput{Status: recheckNonSpeech, InputTokens: res.InputTokens, OutputTokens: res.OutputTokens}
+	if n := wordsIn(res.Words, span); n > 0 {
+		uri, err := writeDerived(cfg, recheckObject(cfg, span), res)
+		if err != nil {
+			return "", err
+		}
+		out.Status, out.URI, out.Words = recheckOK, uri, n
+	}
+	b, _ := json.Marshal(out)
+	return string(b), nil
+}
+
+// parseRecheckStep decodes a second-pass step's output; like parseChunkStep, an
+// absent or unreadable value is a read error, not an outcome.
+func parseRecheckStep(raw string, present bool) (recheckStepOutput, error) {
+	var o recheckStepOutput
+	if !present {
+		return o, errors.New("step output not found in object metadata")
+	}
+	if err := json.Unmarshal([]byte(raw), &o); err != nil {
+		return o, fmt.Errorf("parse step output: %w", err)
+	}
+	switch o.Status {
+	case recheckOK, recheckNonSpeech, recheckUnchecked:
+		return o, nil
+	}
+	return o, fmt.Errorf("unknown re-request status %q", o.Status)
+}
+
+// readRechecks loads the second-pass results for the given spans.
+func readRechecks(cfg *common.BasicRunConfig, spans []Interval) (map[Interval]recheckOutcome, error) {
+	keys := make([]string, len(spans))
+	for i, s := range spans {
+		keys[i] = recheckStepKey(s)
+	}
+	outputs := cfg.GetStepsOutput(keys)
+	out := make(map[Interval]recheckOutcome, len(spans))
+	for i, s := range spans {
+		raw, ok := outputs[keys[i]]
+		o, err := parseRecheckStep(raw, ok)
+		if err != nil {
+			return nil, fmt.Errorf("re-request %d-%d ms: %w", s.StartMs, s.EndMs, err)
+		}
+		r := recheckOutcome{Status: o.Status}
+		if o.Status == recheckOK {
+			var res ChunkResult
+			if err := readDerived(cfg, recheckObject(cfg, s), &res); err != nil {
+				return nil, fmt.Errorf("read re-request %d-%d ms: %w", s.StartMs, s.EndMs, err)
+			}
+			r.Words = res.Words
+		}
+		out[s] = r
+	}
+	return out, nil
+}
+
 func saveTranscriptSummary(cfg *common.BasicRunConfig, s TranscriptSummary) {
 	common.NewBasicStepConfig(cfg, common.TRANSCRIPT_STEP, func() (string, error) {
 		b, _ := json.Marshal(s)
@@ -542,14 +684,15 @@ const transcribeCallTimeout = 5 * time.Minute
 // at 2 min); with the job's task retries that covers about 40 minutes. The
 // worst case for one request, 10 calls that all time out plus 10 minutes of
 // waiting, is about 60 minutes, well inside the 3-hour task timeout.
-// Completeness re-requests are optional, so they use the default timing and
-// at most 3 attempts.
+// The inline completeness re-request inside a chunk step uses the default
+// timing and at most 3 attempts; spans it can't finish get a second pass with
+// the full policy (see get_transcript).
 var (
 	transcribeRetryPolicy = cloud.RetryPolicy{Initial: 30 * time.Second, MaxAttempts: 10, Budget: 10 * time.Minute}
-	recheckRetryPolicy    = cloud.RetryPolicy{MaxAttempts: 3}
+	quickRetryPolicy      = cloud.RetryPolicy{MaxAttempts: 3}
 )
 
-func (g *geminiTranscriber) Transcribe(ctx context.Context, span Interval, recheck bool) (ChunkResult, error) {
+func (g *geminiTranscriber) Transcribe(ctx context.Context, span Interval, quick bool) (ChunkResult, error) {
 	tmp, err := os.CreateTemp("", "chunk-*.mp3")
 	if err != nil {
 		return ChunkResult{}, err
@@ -575,8 +718,8 @@ func (g *geminiTranscriber) Transcribe(ctx context.Context, span Interval, reche
 	contents := []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{genai.NewPartFromBytes(audio, "audio/mpeg")}}}
 	var resp *genai.GenerateContentResponse
 	policy := transcribeRetryPolicy
-	if recheck {
-		policy = recheckRetryPolicy
+	if quick {
+		policy = quickRetryPolicy
 	}
 	err = policy.Do(ctx, func(rctx context.Context) error {
 		cctx, cancel := context.WithTimeout(rctx, transcribeCallTimeout)

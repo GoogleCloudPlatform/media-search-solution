@@ -299,10 +299,11 @@ type ChunkResult struct {
 	Unchecked    []Interval `json:"unchecked,omitempty"`  // spans whose re-request failed
 }
 
-// transcriber transcribes one span of the media. recheck is true for a
-// completeness re-request, which is optional and may use lighter retries.
+// transcriber transcribes one span of the media. quick is true for the inline
+// completeness re-request inside a chunk step, which uses short retries; spans
+// it leaves unchecked get a second pass with the full retry window.
 type transcriber interface {
-	Transcribe(ctx context.Context, span Interval, recheck bool) (ChunkResult, error)
+	Transcribe(ctx context.Context, span Interval, quick bool) (ChunkResult, error)
 }
 
 // suspiciousSpans returns the parts of chunk c to request again: everything
@@ -428,35 +429,81 @@ type assembledTranscript struct {
 	Words     []Word
 	Report    GuardReport
 	Status    string
-	Coverage  float64    // share of the media owned by chunks that were transcribed
+	Coverage  float64    // share of the media whose transcript is complete: not in a gap or an unchecked span
 	Gaps      []Interval // media owned by missing chunks
 	NonSpeech []Interval
-	Unchecked []Interval // spans whose completeness re-request failed
+	Unchecked []Interval // spans that still couldn't be re-requested after the second pass
 }
 
-// assembleTranscript stitches the chunks that finished and reports the parts owned by missing chunks.
+// Second-pass (recheck) outcomes for a span left unchecked by its chunk step.
+const (
+	recheckOK        = "ok"         // words found and merged into the chunk
+	recheckNonSpeech = "non_speech" // re-requested, no words: accepted as non-speech
+	recheckUnchecked = "unchecked"  // still failing on the last task attempt
+)
+
+// recheckOutcome is the result of a second-pass step for one span.
+type recheckOutcome struct {
+	Status string
+	Words  []Word
+}
+
+// applyRechecks merges second-pass results into a chunk: words found in an
+// unchecked span are added, a span without words becomes non-speech, and a
+// span without a usable result stays unchecked.
+func applyRechecks(o chunkOutcome, results map[Interval]recheckOutcome) chunkOutcome {
+	var still []Interval
+	for _, span := range o.Unchecked {
+		r, ok := results[span]
+		switch {
+		case ok && r.Status == recheckOK:
+			for _, w := range r.Words {
+				if w.StartMs >= span.StartMs && w.StartMs < span.EndMs {
+					o.Words = append(o.Words, w)
+				}
+			}
+		case ok && r.Status == recheckNonSpeech:
+			o.NonSpeech = append(o.NonSpeech, span)
+		default:
+			still = append(still, span)
+		}
+	}
+	sort.SliceStable(o.Words, func(i, j int) bool { return o.Words[i].StartMs < o.Words[j].StartMs })
+	o.Unchecked = still
+	return o
+}
+
+// assembleTranscript stitches the chunks that finished and reports the parts
+// owned by missing chunks. Unchecked spans may hold speech that was never
+// transcribed, so they count against coverage like gaps, and any unchecked
+// time makes the transcript partial.
 func assembleTranscript(chunks []chunkOutcome, durationMs int64) assembledTranscript {
 	var a assembledTranscript
 	intervals := make([]Interval, len(chunks))
 	words := make([][]Word, len(chunks))
 	missing := 0
-	var gapMs int64
+	var gapMs, uncheckedMs int64
 	for i, c := range chunks {
 		intervals[i] = c.Interval
 		a.NonSpeech = append(a.NonSpeech, c.NonSpeech...)
-		a.Unchecked = append(a.Unchecked, c.Unchecked...)
-		if !c.Missing {
-			words[i] = c.Words
-			continue
-		}
-		missing++
-		lo, hi := c.StartMs, c.EndMs
+		lo, hi := c.StartMs, c.EndMs // the part of the media this chunk owns
 		if i > 0 {
 			lo = (chunks[i-1].EndMs + c.StartMs) / 2
 		}
 		if i < len(chunks)-1 {
 			hi = (c.EndMs + chunks[i+1].StartMs) / 2
 		}
+		if !c.Missing {
+			words[i] = c.Words
+			for _, u := range c.Unchecked {
+				a.Unchecked = append(a.Unchecked, u)
+				if s, e := max(u.StartMs, lo), min(u.EndMs, hi); e > s {
+					uncheckedMs += e - s
+				}
+			}
+			continue
+		}
+		missing++
 		if n := len(a.Gaps); n > 0 && a.Gaps[n-1].EndMs == lo {
 			a.Gaps[n-1].EndMs = hi
 		} else {
@@ -468,13 +515,13 @@ func assembleTranscript(chunks []chunkOutcome, durationMs int64) assembledTransc
 	switch {
 	case len(chunks) == 0 || missing == len(chunks):
 		a.Status = TranscriptFailed
-	case missing > 0:
+	case missing > 0 || uncheckedMs > 0:
 		a.Status = TranscriptPartial
 	default:
 		a.Status = TranscriptOK
 	}
 	if durationMs > 0 && a.Status != TranscriptFailed {
-		a.Coverage = 1 - float64(gapMs)/float64(durationMs)
+		a.Coverage = 1 - float64(gapMs+uncheckedMs)/float64(durationMs)
 	}
 	return a
 }
