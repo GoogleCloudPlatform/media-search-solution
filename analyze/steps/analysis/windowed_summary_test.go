@@ -74,7 +74,7 @@ func TestMergeWindowSummaries(t *testing.T) {
 	}
 	cands := []Candidate{{101_000, KindCut}, {271_200, KindCut}}
 	seg := segmentationDefaults(cloud.Segmentation{})
-	got, stats := mergeWindowSummaries(windows, summaries, cands, seg, FrameRate{}, 600_000, 600)
+	got, stats := mergeWindowSummaries(windows, []int64{0, 240_000}, summaries, cands, seg, FrameRate{}, 600_000, 600)
 
 	if got.Title != "Film" || got.Summary != "first window" || got.LengthInSeconds != 600 {
 		t.Errorf("mergeWindowSummaries(...) metadata = (%q, %q, %d), want (\"Film\", \"first window\", 600)", got.Title, got.Summary, got.LengthInSeconds)
@@ -100,5 +100,50 @@ func TestMergeWindowSummaries(t *testing.T) {
 	}
 	if stats.raw != 4 {
 		t.Errorf("mergeWindowSummaries(...) raw boundaries = %d, want 4 (100, 268, 271, 420 s)", stats.raw)
+	}
+}
+
+// TestMergeWindowSummariesTimeOrigin merges a window sent as a range inside the
+// whole file (model times from the window start) and the same window sent as a
+// clip from a keyframe 3.5 s before it (model times from the keyframe): with
+// each request's time origin, both give the same boundaries.
+func TestMergeWindowSummariesTimeOrigin(t *testing.T) {
+	windows := planWindows(600, 300, 60) // [0,300) core [0,270); [240,600) core [270,600)
+	first := &model.MediaSummary{SegmentTimeStamps: []*model.TimeSpan{
+		{Start: "00:00:00", End: "00:01:40"},
+		{Start: "00:01:40", End: "00:05:00"}, // 100 s: snapped to the cut at 101.0 s
+	}}
+	wholeFile := []*model.TimeSpan{
+		{Start: "00:00:00", End: "00:00:31"},
+		{Start: "00:00:31", End: "00:03:00"}, // 271 s
+		{Start: "00:03:00", End: "00:06:00"}, // 420 s
+	}
+	fromKeyframe := []*model.TimeSpan{
+		{Start: "00:00:00", End: "00:00:02"},
+		{Start: "00:00:02", End: "00:00:35"}, // 238.5 s: in the lead-in, before the core
+		{Start: "00:00:35", End: "00:03:04"}, // 271.5 s
+		{Start: "00:03:04", End: "00:06:04"}, // 420.5 s
+	}
+	cands := []Candidate{{101_000, KindCut}, {271_200, KindCut}, {420_000, KindSilence}}
+	seg := segmentationDefaults(cloud.Segmentation{})
+	starts := func(origin int64, second []*model.TimeSpan) []int64 {
+		got, _ := mergeWindowSummaries(windows, []int64{0, origin}, []*model.MediaSummary{first, {SegmentTimeStamps: second}}, cands, seg, FrameRate{}, 600_000, 600)
+		var out []int64
+		for _, s := range got.SegmentTimeStamps {
+			out = append(out, s.StartMs)
+		}
+		return out
+	}
+	want := []int64{0, 101_000, 271_200, 420_000}
+	if got := starts(240_000, wholeFile); !slices.Equal(got, want) {
+		t.Errorf("range inside the whole file (origin 240 s): segment starts %v, want %v", got, want)
+	}
+	if got := starts(236_500, fromKeyframe); !slices.Equal(got, want) {
+		t.Errorf("clip from the keyframe (origin 236.5 s): segment starts %v, want %v", got, want)
+	}
+	// Timing the clip's answer from the window start instead puts its boundaries
+	// 3.5 s late, out of reach of the cut at 271.2 s.
+	if got := starts(240_000, fromKeyframe); slices.Equal(got, want) {
+		t.Errorf("clip timed from the window start: segment starts %v, want them to differ from %v", got, want)
 	}
 }

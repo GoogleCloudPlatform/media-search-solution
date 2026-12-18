@@ -55,7 +55,13 @@ type GenerateContentConfig struct {
 	// analyzed media file; a clip cut from it sets its own URI, and the offsets
 	// are then relative to the start of the clip.
 	FileURI string
-	Schema  *genai.Schema
+	// TimeOriginMs is the media time that the model's timestamps count from in
+	// this request: the start of the clipping interval inside the analyzed
+	// media, or the clip's first frame for a clip sent from its start. It isn't
+	// sent; callers use it to convert times between the prompt, the response
+	// and the media.
+	TimeOriginMs int64
+	Schema       *genai.Schema
 }
 
 // clipInterval returns the clipping interval of the request.

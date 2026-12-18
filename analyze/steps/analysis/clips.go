@@ -18,16 +18,25 @@ package main
 // proxy takes time in proportion to the proxy's size, while the same range sent
 // as its own small file takes seconds. So each window, segment and the
 // content-type check is cut out of the proxy with an ffmpeg stream copy (no
-// re-encoding) and sent as its own file, with the clipping interval relative
-// to the clip.
+// re-encoding) and sent as its own file.
 //
 // A stream copy can only start on a keyframe. The cut starts exactly on the
 // keyframe at or before the span start, found by probing the proxy, so the clip
 // needs no MP4 edit list to hide frames before the span: clip time 0 is that
-// keyframe, and an offset into the clip is the media time minus the keyframe
-// time. (The usual "-ss <start> -c copy" keeps the frames from the keyframe but
-// hides them with an edit list, so where such a clip starts depends on whether
-// the reader applies edit lists.)
+// keyframe. (The usual "-ss <start> -c copy" keeps the frames from the keyframe
+// but hides them with an edit list, so where such a clip starts depends on
+// whether the reader applies edit lists.)
+//
+// Time origin. The model counts time from the start of what it is shown, but
+// "start" differs: for a range inside the whole proxy it is the start of the
+// clipping interval, while for a clip it is the start of the file, even when
+// the interval starts later (measured with gemini-3.8-flash). So a clip is
+// always sent from its first frame, where both agree, and every request
+// records the media time its model times count from (TimeOriginMs);
+// mediaTimeMs and modelTimeMs convert between the two. Sending from the first
+// frame shows the model the lead-in before the span (from the keyframe to the
+// span start): window merging ignores it, and a segment is sent as a clip only
+// when its lead-in is at most maxSegmentLeadInMs.
 //
 // Clips are stored under _derived/clips/<file>/ in the analyzed media's bucket,
 // so the analysis workflow never analyzes them, and deleted when the job ends.
@@ -43,6 +52,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"cloud.google.com/go/storage"
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
@@ -62,6 +72,15 @@ const (
 	// clipStartToleranceMicros is how far from clip time 0 the clip's first
 	// video frame may be (an exact cut puts it at 0).
 	clipStartToleranceMicros = 1000
+	// maxSegmentLeadInMs is the longest lead-in (from the clip's keyframe to the
+	// segment start) for which a segment is sent as a clip. The model sees the
+	// lead-in, which belongs to the previous segment; with a longer one the
+	// segment is sent as a range inside the whole file. Most segments start on
+	// a shot cut, where the encoder usually put a keyframe.
+	maxSegmentLeadInMs = 1000
+	// anyLeadIn sends a clip whatever its lead-in (windows and chunks, whose
+	// merge ignores the lead-in).
+	anyLeadIn = -1
 
 	// The first video packet after seeking to a time: the keyframe at or before it.
 	keyframeProbeArgs = "-v error -select_streams v:0 -read_intervals %s -show_entries packet=pts,flags:stream=time_base -of json %s"
@@ -71,8 +90,12 @@ const (
 	clipProbeArgs = "-v error -select_streams v:0 -read_intervals %+#1 -show_entries packet=pts_time,flags:format=duration -of json %s"
 )
 
-// errNoVideo means the media has no video stream, so there is nothing to cut on.
-var errNoVideo = errors.New("no video stream")
+var (
+	// errNoVideo means the media has no video stream, so there is nothing to cut on.
+	errNoVideo = errors.New("no video stream")
+	// errLongLeadIn means the clip would start too long before the span.
+	errLongLeadIn = errors.New("the clip would start too early")
+)
 
 // clipSegments reports whether window, segment and content-type requests send
 // their own clip: [segmentation] clip_segments, true unless set to false.
@@ -80,20 +103,103 @@ func clipSegments(s cloud.Segmentation) bool {
 	return s.ClipSegments == nil || *s.ClipSegments
 }
 
-// useClip points req at its own clip of the media span [startMs, endMs), named
-// name. If the clip can't be made, req keeps the whole media file and its
-// offsets (the previous behaviour), so the request still runs, only slower.
-func useClip(genaiRunConfig *common.GenaiRunConfig, req *common.GenerateContentConfig, name string, startMs, endMs int64) {
+// mediaTimeMs converts a time the model reported in a request into media
+// time; originMs is the request's time origin (GenerateContentConfig.TimeOriginMs).
+// This and modelTimeMs are the only conversions between the two time bases.
+func mediaTimeMs(originMs, modelMs int64) int64 {
+	return originMs + modelMs
+}
+
+// modelTimeMs converts a media time into the time the model uses in a
+// request with the time origin originMs, for times put in its prompt.
+func modelTimeMs(originMs, mediaMs int64) int64 {
+	return mediaMs - originMs
+}
+
+// clipOutcome is how a request was sent.
+type clipOutcome int
+
+const (
+	clipOff        clipOutcome = iota // clips are turned off: a range inside the whole file
+	clipSent                          // its own clip, from the clip's first frame
+	clipLongLeadIn                    // the clip would start too early: a range inside the whole file
+	clipFailed                        // no clip could be made: a range inside the whole file
+)
+
+// useClip points req, a request for the media span [startMs, endMs) that is
+// set up as a range inside the whole file (offsets and TimeOriginMs startMs),
+// at its own clip named name, sent from the clip's first frame: the offsets
+// become 0 to the span end and the time origin is the clip's keyframe. If the
+// keyframe is more than maxLeadInMs before startMs (anyLeadIn: no limit), or
+// the clip can't be made, req keeps the whole file.
+func useClip(genaiRunConfig *common.GenaiRunConfig, req *common.GenerateContentConfig, name string, startMs, endMs, maxLeadInMs int64) clipOutcome {
 	if !clipSegments(genaiRunConfig.CloudConfig.Segmentation) {
-		return
+		return clipOff
 	}
-	c, err := makeClip(&genaiRunConfig.BasicRunConfig, name, startMs, endMs)
+	c, err := makeClip(&genaiRunConfig.BasicRunConfig, name, startMs, endMs, maxLeadInMs)
+	if errors.Is(err, errLongLeadIn) {
+		log.Printf("%s: %v; sending the range inside the whole file", clipLabel(name), err)
+		return clipLongLeadIn
+	}
 	if err != nil {
-		log.Printf("Warning: no clip for %s (%d-%d ms), sending offsets into the whole file: %v", name, startMs, endMs, err)
+		log.Printf("Warning: no clip for %s (%d-%d ms), sending the range inside the whole file: %v", clipLabel(name), startMs, endMs, err)
+		return clipFailed
+	}
+	fromClipStart(req, c, endMs)
+	return clipSent
+}
+
+// fromClipStart points req at clip c, sent from its first frame: offsets from 0
+// to the span end endMs, and the clip's keyframe as the time origin.
+func fromClipStart(req *common.GenerateContentConfig, c clip, endMs int64) {
+	req.FileURI = c.URI
+	req.StartOffsetMs, req.EndOffsetMs = 0, c.endOffsetMs(endMs)
+	req.TimeOriginMs = c.originMs()
+}
+
+// clipLabel names a clip in log lines: segment clips are named by sequence number.
+func clipLabel(name string) string {
+	if _, err := strconv.Atoi(name); err == nil {
+		return "Segment " + name
+	}
+	return "Clip " + name
+}
+
+// checkLeadIn returns errLongLeadIn when a clip starting at originMicros would
+// start more than maxLeadInMs before startMs (anyLeadIn: no limit).
+func checkLeadIn(originMicros, startMs, maxLeadInMs int64) error {
+	leadIn := startMs*1000 - originMicros
+	if maxLeadInMs != anyLeadIn && leadIn > maxLeadInMs*1000 {
+		return fmt.Errorf("%w: its keyframe is %.3f s before the start (limit %.3f s)", errLongLeadIn, float64(leadIn)/1e6, float64(maxLeadInMs)/1000)
+	}
+	return nil
+}
+
+// clipStats counts how a step's requests were sent. It is safe for concurrent use.
+type clipStats struct {
+	sent, longLeadIn, failed, off atomic.Int64
+}
+
+func (s *clipStats) add(o clipOutcome) {
+	if s == nil {
 		return
 	}
-	req.FileURI = c.URI
-	req.StartOffsetMs, req.EndOffsetMs = c.offsetsMs(startMs, endMs)
+	switch o {
+	case clipSent:
+		s.sent.Add(1)
+	case clipLongLeadIn:
+		s.longLeadIn.Add(1)
+	case clipFailed:
+		s.failed.Add(1)
+	default:
+		s.off.Add(1)
+	}
+}
+
+func (s *clipStats) String() string {
+	whole := s.longLeadIn.Load() + s.failed.Load() + s.off.Load()
+	return fmt.Sprintf("%d sent as clips, %d as ranges inside the whole file (%d with a lead-in over %d ms, %d where the clip failed, %d with clips off)",
+		s.sent.Load(), whole, s.longLeadIn.Load(), maxSegmentLeadInMs, s.failed.Load(), s.off.Load())
 }
 
 // clip is a span of the analyzed media cut out as its own file.
@@ -103,30 +209,27 @@ type clip struct {
 	DurationMicros int64  // length of the clip
 }
 
-// offsetsMs returns the clipping interval inside the clip for the media span
-// [startMs, endMs): the same media times measured from the clip's origin,
-// rounded to milliseconds. The start is never before the clip, and an end past
-// the clip (a span that runs to the end of the media) becomes the clip's end.
-func (c clip) offsetsMs(startMs, endMs int64) (int64, int64) {
-	start := microsToMs(startMs*1000 - c.OriginMicros)
-	end := microsToMs(endMs*1000 - c.OriginMicros)
-	if start < 0 {
-		start = 0
-	}
-	if last := c.DurationMicros / 1000; end > last {
-		end = last
-	}
-	return start, end
+// originMs is the clip's origin in milliseconds: the time origin of a request
+// that sends the clip from its first frame.
+func (c clip) originMs() int64 {
+	return microsToMs(c.OriginMicros)
+}
+
+// endOffsetMs returns the media time endMs as an offset into the clip,
+// rounded to milliseconds. An end past the clip (a span that runs to the end
+// of the media) becomes the clip's end.
+func (c clip) endOffsetMs(endMs int64) int64 {
+	return min(microsToMs(endMs*1000-c.OriginMicros), c.DurationMicros/1000)
 }
 
 // covers checks that the clip holds the media span [startMs, endMs): it starts
-// at or before the span (within keyframeSlackMs) and has time left after the
-// span start. The clip may end before endMs only at the end of the media.
+// at or before the span (within keyframeSlackMs) and runs past the span start.
+// The clip may end before endMs only at the end of the media.
 func (c clip) covers(startMs, endMs int64) error {
 	if c.OriginMicros > (startMs+keyframeSlackMs)*1000 {
 		return fmt.Errorf("clip starts at %d µs, after the span start %d ms", c.OriginMicros, startMs)
 	}
-	if start, end := c.offsetsMs(startMs, endMs); end <= start {
+	if endMs <= startMs || startMs*1000-c.OriginMicros >= c.DurationMicros {
 		return fmt.Errorf("clip of %d µs from %d µs doesn't reach the span %d-%d ms", c.DurationMicros, c.OriginMicros, startMs, endMs)
 	}
 	return nil
@@ -251,26 +354,42 @@ func (p clipProbe) check() error {
 	return nil
 }
 
+// keyframeBefore returns the media time, in microseconds, of the keyframe at
+// or before startMs in src (within keyframeSlackMs after it): where a clip of
+// a span starting at startMs starts.
+func keyframeBefore(src string, startMs int64) (int64, error) {
+	interval := formatMicros((startMs+keyframeSlackMs)*1000) + "%+#1"
+	out, se, err := runFF(ffprobePath(), keyframeProbeArgs, interval, src)
+	if err != nil {
+		return 0, fmt.Errorf("find keyframe: %w: %s", err, tail(se, maxStoredErrorBytes))
+	}
+	kf, err := parseKeyframeProbe(out)
+	if err != nil {
+		return 0, err
+	}
+	return max(kf.micros(), 0), nil
+}
+
 // cutClip copies the media span [startMs, endMs) of src into dst without
 // re-encoding, starting on the keyframe at or before startMs, and returns the
 // clip with its origin and duration (URI unset). Both paths are local; src is
 // usually on the GCS mount.
 func cutClip(src, dst string, startMs, endMs int64) (clip, error) {
-	interval := formatMicros((startMs+keyframeSlackMs)*1000) + "%+#1"
-	out, se, err := runFF(ffprobePath(), keyframeProbeArgs, interval, src)
-	if err != nil {
-		return clip{}, fmt.Errorf("find keyframe: %w: %s", err, tail(se, maxStoredErrorBytes))
-	}
-	kf, err := parseKeyframeProbe(out)
+	origin, err := keyframeBefore(src, startMs)
 	if err != nil {
 		return clip{}, err
 	}
-	c := clip{OriginMicros: max(kf.micros(), 0)}
+	return cutClipAt(src, dst, origin, startMs, endMs)
+}
+
+// cutClipAt is cutClip from a keyframe found with keyframeBefore.
+func cutClipAt(src, dst string, originMicros, startMs, endMs int64) (clip, error) {
+	c := clip{OriginMicros: originMicros}
 	length := (endMs+clipTailMs)*1000 - c.OriginMicros
 	if _, se, err := runFF(ffmpegPath(), clipCutArgs, formatMicros(c.OriginMicros), src, formatMicros(length), dst); err != nil {
 		return clip{}, fmt.Errorf("cut: %w: %s", err, tail(se, maxStoredErrorBytes))
 	}
-	out, se, err = runFF(ffprobePath(), clipProbeArgs, dst)
+	out, se, err := runFF(ffprobePath(), clipProbeArgs, dst)
 	if err != nil {
 		return clip{}, fmt.Errorf("probe clip: %w: %s", err, tail(se, maxStoredErrorBytes))
 	}
@@ -288,16 +407,17 @@ func cutClip(src, dst string, startMs, endMs int64) (clip, error) {
 	return c, nil
 }
 
-// cutClipToTemp cuts the span into a new local temporary file. The caller
-// removes the file; on error there is no file left.
-func cutClipToTemp(src string, startMs, endMs int64) (string, clip, error) {
+// cutClipToTemp cuts the span from the keyframe at originMicros into a new
+// local temporary file. The caller removes the file; on error there is no
+// file left.
+func cutClipToTemp(src string, originMicros, startMs, endMs int64) (string, clip, error) {
 	tmp, err := os.CreateTemp("", "clip-*.mp4")
 	if err != nil {
 		return "", clip{}, err
 	}
 	path := tmp.Name()
 	tmp.Close()
-	c, err := cutClip(src, path, startMs, endMs)
+	c, err := cutClipAt(src, path, originMicros, startMs, endMs)
 	if err != nil {
 		os.Remove(path)
 		return "", clip{}, err
@@ -317,13 +437,21 @@ func clipObject(cfg *common.BasicRunConfig, name string) string {
 }
 
 // makeClip cuts the media span [startMs, endMs) into the clip called name and
-// stores it next to the media.
-func makeClip(cfg *common.BasicRunConfig, name string, startMs, endMs int64) (clip, error) {
+// stores it next to the media. It returns errLongLeadIn, without cutting, when
+// the clip would start more than maxLeadInMs before startMs (see checkLeadIn).
+func makeClip(cfg *common.BasicRunConfig, name string, startMs, endMs, maxLeadInMs int64) (clip, error) {
 	src, err := inputPath(cfg)
 	if err != nil {
 		return clip{}, err
 	}
-	local, c, err := cutClipToTemp(src, startMs, endMs)
+	origin, err := keyframeBefore(src, startMs)
+	if err != nil {
+		return clip{}, err
+	}
+	if err := checkLeadIn(origin, startMs, maxLeadInMs); err != nil {
+		return clip{}, err
+	}
+	local, c, err := cutClipToTemp(src, origin, startMs, endMs)
 	if err != nil {
 		return clip{}, err
 	}

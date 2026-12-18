@@ -32,17 +32,19 @@ const (
 	SEGMENT_SUMMARY_STEP_MODEL = "creative-flash"
 )
 
-func get_segment_summary(genaiRunConfig *common.GenaiRunConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance) (string, error) {
+func get_segment_summary(genaiRunConfig *common.GenaiRunConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats) (string, error) {
 	stepConfig, err := common.NewGenaiStepConfig(getSegmentSummaryStepKey(segmentSequenceNumber), genaiRunConfig, nil)
 	if err != nil {
 		return "", err
 	}
 
-	stepConfig.StepLogic = getSegmentSummaryLogicFunc(stepConfig, mediaSummary, contentType, segmentSequenceNumber, utts)
+	stepConfig.StepLogic = getSegmentSummaryLogicFunc(stepConfig, mediaSummary, contentType, segmentSequenceNumber, utts, clipUse)
 	return stepConfig.StepLogic()
 }
 
-func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance) func() (string, error) {
+// getSegmentSummaryLogicFunc describes one segment. clipUse counts how the
+// segment's request was sent.
+func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats) func() (string, error) {
 
 	return func() (string, error) {
 		prompt, err := generateSegmentSummaryPrompt(config, mediaSummary, contentType, segmentSequenceNumber)
@@ -76,11 +78,14 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 			generateContentConfig.StartOffsetMs = startMs
 			generateContentConfig.EndOffsetMs = endMs
 		}
+		generateContentConfig.TimeOriginMs = startMs
+		// Send the segment as its own clip, named after its sequence number, when
+		// the clip starts at most maxSegmentLeadInMs before it; the model then
+		// counts time from the clip's keyframe.
+		clipUse.add(useClip(config.GenaiRunConfig, generateContentConfig, strconv.Itoa(segmentSequenceNumber+1), startMs, endMs, maxSegmentLeadInMs))
 		if utts != nil {
-			generateContentConfig.Prompt += transcriptPromptBlock(utts, startMs, endMs, true)
+			generateContentConfig.Prompt += transcriptPromptBlock(utts, generateContentConfig.TimeOriginMs, startMs, endMs, true)
 		}
-		// Send the segment as its own clip, named after its sequence number.
-		useClip(config.GenaiRunConfig, generateContentConfig, strconv.Itoa(segmentSequenceNumber+1), startMs, endMs)
 
 		return config.GenerateContentWithClippingInterval(generateContentConfig)
 	}
