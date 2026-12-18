@@ -47,6 +47,9 @@ type WindowConfig struct {
 func (c WindowConfig) getStepKey() string {
 	return fmt.Sprintf("%s_w_%d_%d", common.CONTENT_SUMMARY_STEP, c.Window.StartSec, c.Window.EndSec)
 }
+func (c WindowConfig) getClipName() string {
+	return fmt.Sprintf("window_%d_%d", c.Window.StartSec, c.Window.EndSec)
+}
 func (c WindowConfig) getLength() int          { return c.Window.EndSec - c.Window.StartSec }
 func (c WindowConfig) getLengthStr() string    { return fmt.Sprint(c.getLength()) }
 func (c WindowConfig) isChunk() bool           { return c.Multi }

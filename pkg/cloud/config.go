@@ -154,6 +154,10 @@ type Segmentation struct {
 	SceneThreshold string `toml:"scene_threshold"`  // ffmpeg scene-change score for cut detection.
 	SilenceNoiseDb int    `toml:"silence_noise_db"` // silencedetect noise floor in dB (negative).
 	SilenceMinMs   int    `toml:"silence_min_ms"`   // Minimum silence and speech-gap length used as a candidate.
+	// ClipSegments sends each window, segment and the content-type check to the
+	// model as its own clip cut from the media (stream copy), instead of a time
+	// range inside the whole file. Unset means true.
+	ClipSegments *bool `toml:"clip_segments"`
 }
 
 // Config represents the overall configuration for the application.

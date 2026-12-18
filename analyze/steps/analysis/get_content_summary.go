@@ -45,6 +45,7 @@ type ContentSummaryConfigAPI interface {
 	getStartOffsetSec() int
 	getEndOffsetSec() int
 	getPromptSuffix() string
+	getClipName() string
 }
 
 type ContentSummaryConfig struct {
@@ -84,6 +85,11 @@ func (c ContentSummaryConfig) getPromptSuffix() string {
 	return ""
 }
 
+// getClipName is unused: the whole-file summary sends the whole file.
+func (c ContentSummaryConfig) getClipName() string {
+	return ""
+}
+
 type ChunkConfig struct {
 	ContentSummaryConfig
 	StartOffsetSec int
@@ -113,6 +119,10 @@ func (c ChunkConfig) isChunk() bool {
 
 func (c ChunkConfig) getStepKey() string {
 	return fmt.Sprintf("%s_%d_%d", common.CONTENT_SUMMARY_STEP, c.StartOffsetSec, c.EndOffsetSec)
+}
+
+func (c ChunkConfig) getClipName() string {
+	return fmt.Sprintf("chunk_%d_%d", c.StartOffsetSec, c.EndOffsetSec)
 }
 
 func (c ChunkConfig) convertChunkTimeStampToTimeStamp(chunkTimeStamp string) string {
@@ -294,6 +304,9 @@ func doSummaryGeneration(config *common.GenaiStepConfig, summaryConfig ContentSu
 	if summaryConfig.isChunk() {
 		generateContentConfig.StartOffset = summaryConfig.getStartOffsetSec()
 		generateContentConfig.EndOffset = summaryConfig.getEndOffsetSec()
+		// Cut the window or chunk once; the validation retries below reuse the clip.
+		useClip(config.GenaiRunConfig, generateContentConfig, summaryConfig.getClipName(),
+			int64(summaryConfig.getStartOffsetSec())*1000, int64(summaryConfig.getEndOffsetSec())*1000)
 	}
 
 	var stepErr error

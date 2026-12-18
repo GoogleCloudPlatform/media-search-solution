@@ -17,6 +17,8 @@ package common
 import (
 	"testing"
 	"time"
+
+	"google.golang.org/genai"
 )
 
 func TestClipInterval(t *testing.T) {
@@ -39,18 +41,20 @@ func TestClipInterval(t *testing.T) {
 	}
 }
 
-func TestContentCacheMetaDataKeyWithChunk(t *testing.T) {
-	tests := []struct {
-		start, end time.Duration
-		want       string
-	}{
-		// Whole seconds keep the key format of earlier releases, so existing caches are reused.
-		{300 * time.Second, 600 * time.Second, "ims_genai_cache_creative-flash_abc_300_600"},
-		{10_010 * time.Millisecond, 25_500 * time.Millisecond, "ims_genai_cache_creative-flash_abc_10010ms_25500ms"},
+func TestClippedContents(t *testing.T) {
+	const uri = "gs://low-res/_derived/clips/film.mp4/3.mp4"
+	got := clippedContents("Describe the segment.", uri, 1_300*time.Millisecond, 5_700*time.Millisecond)
+	if len(got) != 1 || got[0].Role != genai.RoleUser || len(got[0].Parts) != 2 {
+		t.Fatalf("clippedContents(...) = %+v, want one user content with a text part and a video part", got)
 	}
-	for _, tc := range tests {
-		if got := getContentCacheMetaDataKeyWithChunk("creative-flash", "abc", tc.start, tc.end); got != tc.want {
-			t.Errorf("getContentCacheMetaDataKeyWithChunk(%q, %q, %v, %v) = %q, want %q", "creative-flash", "abc", tc.start, tc.end, got, tc.want)
-		}
+	if text := got[0].Parts[0].Text; text != "Describe the segment." {
+		t.Errorf("clippedContents(...) text = %q, want %q", text, "Describe the segment.")
+	}
+	video := got[0].Parts[1]
+	if video.FileData == nil || video.FileData.FileURI != uri || video.FileData.MIMEType != GENAI_INPUT_FILE_TYPE {
+		t.Errorf("clippedContents(...) file = %+v, want %s (%s)", video.FileData, uri, GENAI_INPUT_FILE_TYPE)
+	}
+	if m := video.VideoMetadata; m == nil || m.StartOffset != 1_300*time.Millisecond || m.EndOffset != 5_700*time.Millisecond {
+		t.Errorf("clippedContents(...) video metadata = %+v, want offsets 1.3s-5.7s", m)
 	}
 }
