@@ -236,9 +236,10 @@ func formatClock(ms int64) string {
 	return fmt.Sprintf("%02d:%06.3f", ms/60000, float64(ms%60000)/1000)
 }
 
-// transcriptPromptBlock renders the speech in [startMs, endMs) with times
-// relative to startMs, for appending to the summary or segment prompt.
-func transcriptPromptBlock(utts []Utterance, startMs, endMs int64, forSegment bool) string {
+// transcriptPromptBlock renders the speech in [startMs, endMs) for appending to
+// the summary or segment prompt, with times relative to originMs: the time
+// origin of the request (see mediaTimeMs), at or before startMs.
+func transcriptPromptBlock(utts []Utterance, originMs, startMs, endMs int64, forSegment bool) string {
 	us := utterancesIn(utts, startMs, endMs)
 	if len(us) == 0 {
 		return "\n\nTranscript of the speech in this media: (no speech detected)\n"
@@ -246,10 +247,7 @@ func transcriptPromptBlock(utts []Utterance, startMs, endMs int64, forSegment bo
 	var b strings.Builder
 	b.WriteString("\n\nTranscript of the speech in this media (times are relative to the start of the provided media, mm:ss.mmm; speaker labels are unverified):\n")
 	for _, u := range us {
-		s, e := u.StartMs-startMs, u.EndMs-startMs
-		if e > endMs-startMs {
-			e = endMs - startMs
-		}
+		s, e := modelTimeMs(originMs, u.StartMs), modelTimeMs(originMs, min(u.EndMs, endMs))
 		spk := u.Speaker
 		if spk == "" {
 			spk = "spk"

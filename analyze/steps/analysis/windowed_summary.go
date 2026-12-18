@@ -40,19 +40,31 @@ const SegmentationModeWindowed = "windowed"
 type WindowConfig struct {
 	ContentSummaryConfig
 	Window Window
-	Multi  bool   // more than one window: clip the video to the window
-	Suffix string // transcript block for the window
+	Multi  bool        // more than one window: clip the video to the window
+	Utts   []Utterance // transcript for the window's prompt (nil: none)
 }
 
 func (c WindowConfig) getStepKey() string {
 	return fmt.Sprintf("%s_w_%d_%d", common.CONTENT_SUMMARY_STEP, c.Window.StartSec, c.Window.EndSec)
 }
-func (c WindowConfig) getLength() int          { return c.Window.EndSec - c.Window.StartSec }
-func (c WindowConfig) getLengthStr() string    { return fmt.Sprint(c.getLength()) }
-func (c WindowConfig) isChunk() bool           { return c.Multi }
-func (c WindowConfig) getStartOffsetSec() int  { return c.Window.StartSec }
-func (c WindowConfig) getEndOffsetSec() int    { return c.Window.EndSec }
-func (c WindowConfig) getPromptSuffix() string { return c.Suffix }
+func (c WindowConfig) getClipName() string {
+	return fmt.Sprintf("window_%d_%d", c.Window.StartSec, c.Window.EndSec)
+}
+func (c WindowConfig) getLength() int         { return c.Window.EndSec - c.Window.StartSec }
+func (c WindowConfig) getLengthStr() string   { return fmt.Sprint(c.getLength()) }
+func (c WindowConfig) isChunk() bool          { return c.Multi }
+func (c WindowConfig) getStartOffsetSec() int { return c.Window.StartSec }
+func (c WindowConfig) getEndOffsetSec() int   { return c.Window.EndSec }
+
+// getPromptSuffix is the transcript block for the window's request: the speech
+// from originMs (the window start, or its clip's keyframe) to the window end,
+// timed from originMs.
+func (c WindowConfig) getPromptSuffix(originMs int64) string {
+	if c.Utts == nil {
+		return ""
+	}
+	return transcriptPromptBlock(c.Utts, originMs, originMs, int64(c.Window.EndSec)*1000, false)
+}
 
 func segmentationDefaults(s cloud.Segmentation) cloud.Segmentation {
 	if s.WindowSeconds <= 0 {
@@ -111,9 +123,7 @@ func get_content_summary_windowed(genaiRunConfig *common.GenaiRunConfig, base *C
 			ContentSummaryConfig: *base,
 			Window:               w,
 			Multi:                len(windows) > 1,
-		}
-		if utts != nil {
-			configs[i].Suffix = transcriptPromptBlock(utts, int64(w.StartSec)*1000, int64(w.EndSec)*1000, false)
+			Utts:                 utts,
 		}
 	}
 	// Windows are independent: run them in parallel (each is its own resumable step).
@@ -160,15 +170,18 @@ func consolidateWindows(genaiRunConfig *common.GenaiRunConfig, configs []*Window
 	cands := buildCandidates(cand.CutsMs, cand.Silences, utts, int64(seg.SilenceMinMs), probe.DurationMs, fps)
 
 	windows := make([]Window, len(configs))
+	origins := make([]int64, len(configs))
 	summaries := make([]*model.MediaSummary, len(configs))
 	for i, c := range configs {
 		windows[i] = c.Window
+		output := outputs[c.getStepKey()]
+		origins[i] = storedTimeOriginMs(output, int64(c.Window.StartSec)*1000)
 		summaries[i] = &model.MediaSummary{}
-		if err := json.Unmarshal([]byte(outputs[c.getStepKey()]), summaries[i]); err != nil {
+		if err := json.Unmarshal([]byte(output), summaries[i]); err != nil {
 			return "", fmt.Errorf("window %d-%d: %w", c.Window.StartSec, c.Window.EndSec, err)
 		}
 	}
-	out, stats := mergeWindowSummaries(windows, summaries, cands, seg, fps, probe.DurationMs, configs[0].ContentLength)
+	out, stats := mergeWindowSummaries(windows, origins, summaries, cands, seg, fps, probe.DurationMs, configs[0].ContentLength)
 	b, err := json.Marshal(out)
 	if err != nil {
 		return "", err
@@ -185,7 +198,9 @@ type mergeStats struct {
 // mergeWindowSummaries combines per-window summaries into one: metadata from
 // the first window, cast de-duplicated across windows, and segment boundaries
 // taken from each window's core, snapped, seam-merged and turned into spans.
-func mergeWindowSummaries(windows []Window, summaries []*model.MediaSummary, cands []Candidate, seg cloud.Segmentation, fps FrameRate, durationMs int64, contentLenSec int) (model.MediaSummary, mergeStats) {
+// origins[i] is the time origin of window i's request (its start, or its
+// clip's keyframe), which its model times count from.
+func mergeWindowSummaries(windows []Window, origins []int64, summaries []*model.MediaSummary, cands []Candidate, seg cloud.Segmentation, fps FrameRate, durationMs int64, contentLenSec int) (model.MediaSummary, mergeStats) {
 	castSeen := map[string]bool{}
 	var cast []*model.CastMember
 	var raw []Boundary
@@ -206,11 +221,11 @@ func mergeWindowSummaries(windows []Window, summaries []*model.MediaSummary, can
 			if err != nil {
 				continue
 			}
-			abs := w.StartSec + sec
-			if abs < w.CoreStartSec || abs >= w.CoreEndSec {
-				continue // outside this window's core: the neighbour owns it
+			at := mediaTimeMs(origins[i], int64(sec)*1000)
+			if at < int64(w.CoreStartSec)*1000 || at >= int64(w.CoreEndSec)*1000 {
+				continue // outside this window's core (or in its clip's lead-in): the neighbour owns it
 			}
-			ms, kind, dist := snapBoundary(int64(abs)*1000, cands, int64(seg.SnapWindowMs), fps)
+			ms, kind, dist := snapBoundary(at, cands, int64(seg.SnapWindowMs), fps)
 			raw = append(raw, Boundary{Ms: ms, Window: i, Kind: kind, SnapDist: dist})
 		}
 	}

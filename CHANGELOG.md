@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Faster window and segment requests:** windows, segments and the content-type check are sent to Gemini as their own clips instead of time ranges inside the whole proxy. A range request takes longer the bigger the proxy is (on the 1.2.0 test runs, segment requests averaged 116 s for a film with a 584 MB proxy), while the same range sent as its own file takes a few seconds. Clips are cut with an ffmpeg stream copy that starts on the keyframe at or before the span, and are sent from their first frame, because in a clip the model counts time from the start of the file; the prompt's length and transcript, and the times in the answer, are measured from that keyframe. A segment is sent as a clip only when the keyframe is at most 1 s before it (otherwise as a range inside the whole proxy, as before), and the job logs how many were. Clips are stored under `_derived/clips/<file>/` in the low-resolution bucket and deleted when the job ends; `scripts/cleanup_media_file.sh` also deletes clips a failed job left behind. Set `[segmentation] clip_segments = false` for the previous behaviour.
+
+### Removed
+
+- The per-window and per-segment context caches. Each one was created for a single request, kept for an hour and never deleted, and requests through it were no faster. The cache for the whole-file summary of short media is unchanged.
+
 ## [1.2.0] - 2026-12-17
 
 Upgrading from 1.1.0: run `terraform apply` first (new BigQuery columns, analysis job retries and timeout, workflow rule), then deploy the images, then re-embed existing media for the new embedding model with `tools/reembed`. See README section 7.

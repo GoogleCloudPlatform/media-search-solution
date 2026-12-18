@@ -223,8 +223,25 @@ By default (`[transcription]` and `[segmentation]` in `configs/.env.toml`) the A
 2. Transcribes the speech with `gemini-3.5-transcribe` (word timestamps; media longer than 14 minutes is split into overlapping chunks and stitched). Each chunk is its own resumable step: a finished chunk is never requested again, a rate-limited chunk is retried with exponential backoff, and if it still fails the job exits and Cloud Run's task retry resumes with only the missing chunks. On the last attempt a chunk that still fails is recorded as missing, and the transcript is saved as `partial` with its gaps. Chunks that stop early or leave stretches of more than 60 seconds without words (that detected silences don't explain) are re-requested once for that span. If that quick re-request fails, the chunk keeps its main transcription, and after all chunks are done the span gets a second pass with the full retry window (as its own resumable step). A span that still fails on the last attempt is listed as `unchecked`: it counts against coverage and makes the transcript `partial`, because it may hold speech that was never transcribed. Media without an audio track skips transcription (`no_audio`); a chunk where the model finds no words at all (music or ambience only) is not re-requested, and media without speech is stored with `has_speech: false` and no transcript text. The transcript is stored at `gs://<low-res bucket>/_derived/transcripts/<file>.json`; its `status` (`ok`, `partial`, `failed`, `no_audio`) and coverage are also stored on the BigQuery media row (`transcript_status`, `transcript_coverage`).
 3. Runs the segmentation model on **overlapping 5-minute windows** (1-minute overlap) with the window's transcript in the prompt. Each window only contributes boundaries from its middle part, so no window edge can force a break; near-duplicate boundaries from neighbouring windows are merged.
 4. Snaps every boundary to the nearest shot cut outside speech, pause between utterances, or silence (within 1.5 s), so segments don't cut through speech. Segment times are stored with millisecond precision (`start_ms`, `end_ms`) aligned to video frames, together with what the boundary was snapped to (`boundary_source`) and the segment's transcript.
+5. Sends every window, every segment and the content-type check (the first 30 seconds) to Gemini as **its own clip** instead of a time range inside the whole proxy. A request for a range inside the proxy takes longer the bigger the proxy is (about 2 minutes per segment on a 584 MB feature-film proxy), while the same range sent as its own file takes seconds. Each clip is cut from the proxy with an ffmpeg stream copy (no re-encoding), from the keyframe at or before the span to one second after it. It is sent from its first frame, because in a clip the model counts time from the start of the file: the length and transcript in the prompt, and the times in the answer, are measured from the clip's keyframe. Windows always use their clip; boundaries before a window's middle part, including the clip's lead-in, are ignored as before. A segment uses its clip only when the keyframe is at most 1 second before the segment start, which is usual for segments that start on a shot cut; otherwise it's sent as a range inside the whole proxy, as before, so the model never sees more than a second of the previous segment. The job logs how many segment requests used a clip (`Segment requests: …`). Clips are stored at `gs://<low-res bucket>/_derived/clips/<file>/` (`<sequence>.mp4` for segments, `window_<start>_<end>.mp4` for windows, `content_type.mp4`) and deleted when the job ends. If a clip can't be cut, that request falls back to the range inside the whole proxy and the job logs a warning. Set `[segmentation] clip_segments = false` to always send ranges inside the whole proxy.
 
 Set `[segmentation] mode = "chunked"` and `[transcription] enabled = false` to get the previous behaviour (back-to-back 300-second chunks, whole-second times). Objects under `_derived/` are never analyzed.
+
+A job that fails on its last attempt leaves its clips behind; `scripts/cleanup_media_file.sh` (section 5) deletes them. To have Cloud Storage delete leftover clips automatically, add a lifecycle rule to the low-resolution bucket in `build/terraform/modules/low_res/main.tf` and run `terraform apply`:
+
+```hcl
+  lifecycle_rule {
+    condition {
+      age            = 1
+      matches_prefix = ["_derived/clips/"]
+    }
+    action {
+      type = "Delete"
+    }
+  }
+```
+
+Clips are only used while their job runs, so deleting them after a day is safe, and the rule doesn't touch the transcripts and boundary candidates under `_derived/`. Add the rule in Terraform rather than with `gcloud`: the next `terraform apply` would remove a rule added outside Terraform.
 
 `gemini-3.5-transcribe` is served on the `global`, `us` and `eu` locations; the analysis job uses the `global` endpoint.
 
@@ -319,6 +336,7 @@ If you need to remove a specific video and all its associated data (including pr
 The script performs the following actions:
 *   Deletes the original video from the high-resolution Cloud Storage bucket.
 *   Deletes the generated proxy video from the low-resolution Cloud Storage bucket.
+*   Deletes the analysis job's data under `_derived/` in the low-resolution bucket: the transcript, the boundary candidates, and any clips a failed job left behind.
 *   Deletes all associated metadata records from the BigQuery tables.
 
 To run the cleanup script, execute the following command from the root of the repository, replacing `<VIDEO_FILE_NAME>` with the name of the file you want to delete (e.g., `my-test-video.mp4`):

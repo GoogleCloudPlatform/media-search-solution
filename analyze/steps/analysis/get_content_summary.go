@@ -44,7 +44,8 @@ type ContentSummaryConfigAPI interface {
 	isChunk() bool
 	getStartOffsetSec() int
 	getEndOffsetSec() int
-	getPromptSuffix() string
+	getPromptSuffix(originMs int64) string
+	getClipName() string
 }
 
 type ContentSummaryConfig struct {
@@ -80,7 +81,12 @@ func (c ContentSummaryConfig) getEndOffsetSec() int {
 	return c.ContentLength
 }
 
-func (c ContentSummaryConfig) getPromptSuffix() string {
+func (c ContentSummaryConfig) getPromptSuffix(originMs int64) string {
+	return ""
+}
+
+// getClipName is unused: the whole-file summary sends the whole file.
+func (c ContentSummaryConfig) getClipName() string {
 	return ""
 }
 
@@ -115,13 +121,63 @@ func (c ChunkConfig) getStepKey() string {
 	return fmt.Sprintf("%s_%d_%d", common.CONTENT_SUMMARY_STEP, c.StartOffsetSec, c.EndOffsetSec)
 }
 
-func (c ChunkConfig) convertChunkTimeStampToTimeStamp(chunkTimeStamp string) string {
-	chunkTimeStampSec, err := timeToSeconds(chunkTimeStamp)
-	if err != nil {
-		return ""
-	}
-	return convertIntSecondsToHHMMSS(chunkTimeStampSec + c.StartOffsetSec)
+func (c ChunkConfig) getClipName() string {
+	return fmt.Sprintf("chunk_%d_%d", c.StartOffsetSec, c.EndOffsetSec)
+}
 
+// mediaSpans converts the chunk's segment times, model times counted from
+// originMs, into media times in whole seconds. Segments inside a clip's
+// lead-in (before the chunk start) are dropped, and the first one kept starts
+// at the chunk start, so consecutive chunks still meet.
+func (c ChunkConfig) mediaSpans(spans []*model.TimeSpan, originMs int64) []*model.TimeSpan {
+	var out []*model.TimeSpan
+	for _, s := range spans {
+		start, err1 := timeToSeconds(s.Start)
+		end, err2 := timeToSeconds(s.End)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		startSec := max(msToSeconds(mediaTimeMs(originMs, int64(start)*1000)), c.StartOffsetSec)
+		endSec := msToSeconds(mediaTimeMs(originMs, int64(end)*1000))
+		if endSec <= startSec {
+			continue
+		}
+		s.Start, s.End = convertIntSecondsToHHMMSS(startSec), convertIntSecondsToHHMMSS(endSec)
+		out = append(out, s)
+	}
+	return out
+}
+
+func msToSeconds(ms int64) int {
+	return int(math.Round(float64(ms) / 1000))
+}
+
+// timeOriginKey stores the time origin of a window or chunk request with its
+// summary, so the merge can convert the model's times (see mediaTimeMs).
+const timeOriginKey = "time_origin_ms"
+
+// withTimeOrigin adds the request's time origin to a window or chunk summary (JSON).
+func withTimeOrigin(summary string, originMs int64) (string, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(summary), &fields); err != nil {
+		return "", err
+	}
+	fields[timeOriginKey] = json.RawMessage(strconv.FormatInt(originMs, 10))
+	b, err := json.Marshal(fields)
+	return string(b), err
+}
+
+// storedTimeOriginMs reads the time origin stored with a window or chunk
+// summary. Summaries written without one (earlier releases) count from the
+// window or chunk start, defaultMs.
+func storedTimeOriginMs(summary string, defaultMs int64) int64 {
+	var v struct {
+		TimeOriginMs *int64 `json:"time_origin_ms"`
+	}
+	if json.Unmarshal([]byte(summary), &v) != nil || v.TimeOriginMs == nil {
+		return defaultMs
+	}
+	return *v.TimeOriginMs
 }
 
 func get_content_summary(genaiRunConfig *common.GenaiRunConfig) {
@@ -236,16 +292,8 @@ func consolidateChunkSummaries(config *common.GenaiRunConfig, chunkConfigs []*Ch
 		summaryStr := summaryPersistStrs[chunkConfig.getStepKey()]
 		summaryObj := &model.MediaSummary{}
 		json.Unmarshal([]byte(summaryStr), summaryObj)
-		for _, segment := range summaryObj.SegmentTimeStamps {
-			startTime := chunkConfig.convertChunkTimeStampToTimeStamp(segment.Start)
-			endTime := chunkConfig.convertChunkTimeStampToTimeStamp(segment.End)
-			if startTime == "" || endTime == "" {
-				continue
-			}
-			segment.Start = startTime
-			segment.End = endTime
-			consolidatedSegments = append(consolidatedSegments, segment)
-		}
+		originMs := storedTimeOriginMs(summaryStr, int64(chunkConfig.StartOffsetSec)*1000)
+		consolidatedSegments = append(consolidatedSegments, chunkConfig.mediaSpans(summaryObj.SegmentTimeStamps, originMs)...)
 		summaryObjs[i] = summaryObj
 	}
 
@@ -276,25 +324,31 @@ func consolidateChunkSummaries(config *common.GenaiRunConfig, chunkConfigs []*Ch
 
 func doSummaryGeneration(config *common.GenaiStepConfig, summaryConfig ContentSummaryConfigAPI) (string, error) {
 	contentType := summaryConfig.getContentType()
+	generateContentConfig := &common.GenerateContentConfig{
+		ModelName:         CONTENT_SUMMARY_STEP_MODEL,
+		SystemInstruction: config.GenaiRunConfig.TemplateService.GetTemplateBy(contentType).SystemInstructions,
+		Schema:            model.NewMediaSummarySchema(),
+	}
+
 	videoLength := summaryConfig.getLengthStr()
+	if summaryConfig.isChunk() {
+		startMs, endMs := int64(summaryConfig.getStartOffsetSec())*1000, int64(summaryConfig.getEndOffsetSec())*1000
+		generateContentConfig.StartOffset = summaryConfig.getStartOffsetSec()
+		generateContentConfig.EndOffset = summaryConfig.getEndOffsetSec()
+		generateContentConfig.TimeOriginMs = startMs
+		// Cut the window or chunk once; the validation retries below reuse the
+		// clip. The model is shown the clip from its keyframe, so the prompt's
+		// length (and transcript) run from there.
+		if useClip(config.GenaiRunConfig, generateContentConfig, summaryConfig.getClipName(), startMs, endMs, anyLeadIn) == clipSent {
+			videoLength = strconv.FormatInt((generateContentConfig.EndOffsetMs+999)/1000, 10)
+		}
+	}
 
 	prompt, err := generatePrompt(config, videoLength, contentType)
 	if err != nil {
 		return "", err
 	}
-	prompt += summaryConfig.getPromptSuffix()
-
-	generateContentConfig := &common.GenerateContentConfig{
-		ModelName:         CONTENT_SUMMARY_STEP_MODEL,
-		SystemInstruction: config.GenaiRunConfig.TemplateService.GetTemplateBy(contentType).SystemInstructions,
-		Prompt:            prompt,
-		Schema:            model.NewMediaSummarySchema(),
-	}
-
-	if summaryConfig.isChunk() {
-		generateContentConfig.StartOffset = summaryConfig.getStartOffsetSec()
-		generateContentConfig.EndOffset = summaryConfig.getEndOffsetSec()
-	}
+	generateContentConfig.Prompt = prompt + summaryConfig.getPromptSuffix(generateContentConfig.TimeOriginMs)
 
 	var stepErr error
 	var out string
@@ -311,6 +365,10 @@ func doSummaryGeneration(config *common.GenaiStepConfig, summaryConfig ContentSu
 
 		normalizedOutput, err := normalizeAndValidateOutput(config, out, videoLength)
 		if err == nil {
+			if summaryConfig.isChunk() {
+				// The merge needs the origin to convert the model's times.
+				return withTimeOrigin(normalizedOutput, generateContentConfig.TimeOriginMs)
+			}
 			return normalizedOutput, nil
 		}
 		stepErr = err

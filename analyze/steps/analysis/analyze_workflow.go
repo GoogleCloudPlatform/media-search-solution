@@ -46,4 +46,5 @@ func main() {
 	get_segment_summaries(genaiRunConfig)
 	persist_analysis_result(genaiRunConfig)
 	generate_embeddings(genaiRunConfig)
+	delete_clips(&genaiRunConfig.BasicRunConfig)
 }
