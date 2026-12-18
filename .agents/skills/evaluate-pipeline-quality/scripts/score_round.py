@@ -159,7 +159,7 @@ def expected_files(a):
   man = list(csv.DictReader(open(a.manifest, newline="", encoding="utf-8")))
   if a.round_tsv:
     names = {r["file"] for r in csv.DictReader(open(a.round_tsv, newline="", encoding="utf-8"), delimiter="\t")}
-    return [m for m in man if m["file"][:-4] + a.suffix + ".mp4" in names]
+    return [m for m in man if os.path.splitext(m["file"])[0] + a.suffix + ".mp4" in names]
   return [m for m in man if a.set in m["sets"].split(";")]
 
 
@@ -189,7 +189,7 @@ def main():
   rows, ex, logs = bq_rows(a), executions(a), log_counts(a)
   files = {}
   for m in expected_files(a):
-    f = f"{m['file'][:-4]}{a.suffix}.mp4"
+    f = f"{os.path.splitext(m['file'])[0]}{a.suffix}.mp4"  # the proxy name, whatever the source's extension
     r = rows.get(f)
     tp = os.path.join(work, f"{f}.json")
     t = json.load(open(tp)) if os.path.exists(tp) else None

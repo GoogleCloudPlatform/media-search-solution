@@ -18,7 +18,7 @@
 #
 #   SOURCE=gs://my-bucket/open_corpus_v1 SET=pr SUFFIX=__pr51 bash run_round.sh plan
 #   ... bash run_round.sh preflight   # buckets exist, corpus files present with pinned sizes, suffix unused
-#   ... bash run_round.sh copy        # copy the set into the high-res bucket as <stem><SUFFIX>.mp4, paced
+#   ... bash run_round.sh copy        # copy the set into the high-res bucket as <stem><SUFFIX>.<source extension>, paced
 #   ... bash run_round.sh status      # analysis job executions for this round
 #
 # Settings (environment):
@@ -91,7 +91,7 @@ print(f"copying takes about {copy_min:.0f} min; long films then need up to about
     gcloud storage buckets describe "gs://$HIRES" --project="$PROJECT" --format="value(name)" >/dev/null
     gcloud storage buckets describe "gs://$LOWRES" --project="$PROJECT" --format="value(name)" >/dev/null
     # ls exits non-zero when nothing matches (the normal case); don't let pipefail end the script.
-    used=$({ gcloud storage ls "gs://$HIRES/*${SUFFIX}.mp4" 2>/dev/null || true; } | wc -l | tr -d ' ')
+    used=$({ gcloud storage ls "gs://$HIRES/*${SUFFIX}.*" 2>/dev/null || true; } | wc -l | tr -d ' ')
     [ "$used" -eq 0 ] || { echo "suffix $SUFFIX is already used by $used objects in gs://$HIRES; pick a new one" >&2; exit 1; }
     bad=0
     while IFS=$'\t' read -r file bytes _; do
@@ -107,17 +107,21 @@ print(f"copying takes about {copy_min:.0f} min; long films then need up to about
   copy)
     need SOURCE SUFFIX PROJECT HIRES
     out="round_${SUFFIX#__}.tsv"
-    printf 'file\tsource\tbytes\tcopied_at_utc\n' > "$out"
+    # file: the name the analysis job works on (the proxy is always <stem><SUFFIX>.mp4);
+    # hires_object: the copy, which keeps the source's extension (.avi, .webm, .mkv, .mpg, .mov or .mp4).
+    printf 'file\tsource\tbytes\tcopied_at_utc\thires_object\n' > "$out"
     n=0
     while IFS=$'\t' read -r file bytes duration; do
-      stem="${file%.mp4}"
+      stem="${file%.*}"
+      ext="${file##*.}"
       if [ "$n" -gt 0 ]; then
         if [ "${duration%.*}" -ge 1200 ]; then sleep "$LONG_GAP"; else sleep "$SHORT_GAP"; fi
       fi
-      gcloud storage cp "${SOURCE%/}/$file" "gs://$HIRES/${stem}${SUFFIX}.mp4" --project="$PROJECT" --no-user-output-enabled
-      printf '%s\t%s\t%s\t%s\n' "${stem}${SUFFIX}.mp4" "${SOURCE%/}/$file" "$bytes" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$out"
+      gcloud storage cp "${SOURCE%/}/$file" "gs://$HIRES/${stem}${SUFFIX}.${ext}" --project="$PROJECT" --no-user-output-enabled
+      printf '%s\t%s\t%s\t%s\t%s\n' "${stem}${SUFFIX}.mp4" "${SOURCE%/}/$file" "$bytes" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        "${stem}${SUFFIX}.${ext}" >> "$out"
       n=$((n + 1))
-      echo "copied $n: ${stem}${SUFFIX}.mp4"
+      echo "copied $n: ${stem}${SUFFIX}.${ext}"
     done < <(list_set)
     echo "wrote $out; first copy at $(awk -F'\t' 'NR==2{print $4}' "$out") (use it as --since when scoring)"
     ;;

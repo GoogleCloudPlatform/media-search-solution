@@ -9,7 +9,8 @@ Test a change on a fixed reference corpus and report it against a baseline, so e
 same files, the same pacing and the same checks.
 
 A **round** copies one corpus set into the deployment's high-res bucket under fresh object names
-(`<file stem><suffix>.mp4`, for example `doa_1949_ia__pr51.mp4`). The pipeline processes each file as usual. The
+(`<file stem><suffix>.<extension>`, for example `doa_1949_ia__pr51.mp4`; the copy keeps the source's extension, and the
+proxy and every stored result use `<file stem><suffix>.mp4`). The pipeline processes each file as usual. The
 scripts then score the round from what the pipeline stored, compare it with a baseline round, and the agent writes the
 report.
 
