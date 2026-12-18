@@ -32,6 +32,7 @@ const (
 	MEDIA_PROBE_STEP            = "ims_media_probe"
 	TRANSCRIPT_STEP             = "ims_transcript"
 	BOUNDARY_CANDIDATES_STEP    = "ims_boundary_candidates"
+	SHOT_LIST_STEP              = "ims_shot_list"
 
 	// DerivedPrefix is the object prefix (in the analyzed media's bucket) for
 	// data the analysis job writes itself. Objects under it are never analyzed.
