@@ -17,9 +17,12 @@
 
   python3 compare_rounds.py results_baseline.json results_new.json [--out compare_baseline_vs_new.json]
 
-Files are matched by corpus id, so rounds with different suffixes line up. A regression is: a check that passed in the
-baseline and doesn't now; a file whose transcript was complete and isn't; more segment integrity errors; more
-boundaries inside speech; a failed or slower-than-1.5x job; or a cost per media minute more than 20% higher.
+Files are matched by corpus id, so rounds with different suffixes line up. The baseline may cover more files than the
+new round (a release round as the baseline of a pr round): checks and the inside-speech share are then compared on the
+files both rounds have, and cost per media minute only when both rounds have the same files.
+A regression is: a check that passed on those files in the baseline and doesn't now; a file whose transcript was
+complete and isn't; more segment integrity errors; more boundaries inside speech; a failed or slower-than-1.5x job; or
+a cost per media minute more than 20% higher.
 """
 import argparse
 import json
@@ -44,11 +47,20 @@ def main():
   fb = {v["id"]: (f, v) for f, v in B["files"].items()}
   regressions, rows = [], []
 
-  ca = {c["check"]: c["status"] for c in A["checks"]}
+  same_files = set(fa) == set(fb)
+  id_a = {f: v["id"] for f, v in A["files"].items()}
+
+  def status(res):  # the rule score_round.py uses
+    return "no data" if not res or any(x["result"] is None for x in res) else ("pass" if all(x["result"] for x in res) else "fail")
+
+  ca = {c["check"]: c for c in A["checks"]}
   checks = []
   for c in B["checks"]:
-    was = ca.get(c["check"])
-    checks.append({"check": c["check"], "baseline": was, "new": c["status"]})
+    base = ca.get(c["check"])
+    # The baseline's status on the files this round has, so a smaller set isn't compared with a bigger one.
+    was = status([x for x in base["files"] if id_a.get(x["file"]) in fb]) if base else None
+    checks.append({"check": c["check"], "baseline": was, "baseline_all_files": base["status"] if base else None,
+                   "new": c["status"]})
     if was == "pass" and c["status"] != "pass":
       regressions.append(f"check '{c['check']}': pass -> {c['status']}")
 
@@ -81,25 +93,30 @@ def main():
       regressions.append(f"{cid}: job time {mx} -> {my} min")
 
   cx, cy = g(A, "cost", "per_media_minute"), g(B, "cost", "per_media_minute")
-  if cx and cy and cy > 1.2 * cx:
+  # Cost is a round-wide total, so it is only comparable when both rounds have the same files.
+  if same_files and cx and cy and cy > 1.2 * cx:
     regressions.append(f"cost per media minute {cx} -> {cy}")
 
   def share(files):  # boundaries inside an utterance over all boundaries, round-wide
     n = sum(len(g(v, "segments", "inside_own_utterance", default=None) or []) for v in files.values())
     d = sum(g(v, "segments", "boundaries", default=0) or 0 for v in files.values())
     return round(n / d, 3) if d else None
-  sx, sy = share(A["files"]), share(B["files"])
+  sx, sy = share({f: v for f, v in A["files"].items() if v["id"] in fb}), share(B["files"])
   if sx is not None and sy is not None and sy > sx + 0.02:
     regressions.append(f"round-wide share of boundaries inside speech {sx} -> {sy}")
-  out = {"baseline": A.get("suffix"), "new": B.get("suffix"), "checks": checks, "files": rows,
+  out = {"baseline": A.get("suffix"), "new": B.get("suffix"), "same_files": same_files,
+         "files_only_in_baseline": sorted(set(fa) - set(fb)), "checks": checks, "files": rows,
          "inside_speech_share": {"baseline": sx, "new": sy},
          "cost": {"baseline": A.get("cost"), "new": B.get("cost")}, "regressions": regressions}
   path = a.out or f"compare_{str(A.get('suffix', 'a')).lstrip('_')}_vs_{str(B.get('suffix', 'b')).lstrip('_')}.json"
   json.dump(out, open(path, "w"), indent=1)
+  if not same_files:
+    print(f"baseline has {len(fa)} files, this round {len(fb)}: checks and inside-speech share compared on the "
+          f"{len(set(fa) & set(fb))} files both have")
   for c in checks:
     mark = "  " if c["baseline"] == c["new"] else "->"
     print(f"{mark} {c['check']}: {c['baseline']} -> {c['new']}")
-  print(f"cost per media minute: {cx} -> {cy}")
+  print(f"cost per media minute: {cx} -> {cy}" + ("" if same_files else " (different files, not compared)"))
   print(f"share of boundaries inside speech: {sx} -> {sy}")
   print(f"{len(regressions)} regressions" + (":" if regressions else ""))
   for r in regressions:

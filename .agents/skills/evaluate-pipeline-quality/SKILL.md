@@ -21,8 +21,8 @@ report.
 - **The corpus in your own bucket.** Fetch it once with `test/corpus/get_open_corpus.sh` into
   `gs://<your-bucket>/open_corpus_v1/`. It downloads every file from its public source and checks its SHA-256, so every
   test bed runs on identical bytes. Nothing is re-hosted.
-- **A baseline round** of the same corpus version and set, scored with `scripts/score_round.py`. If there is none,
-  this round becomes the baseline; say so in the report.
+- **A baseline round** of the same corpus version that has this round's files (the same set, or a `release` round),
+  scored with `scripts/score_round.py`. If there is none, this round becomes the baseline; say so in the report.
 - **Tools:** `gcloud`, `bq` and `python3`, authenticated to the project.
 
 ## Procedure
