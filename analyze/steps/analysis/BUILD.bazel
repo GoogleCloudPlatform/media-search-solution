@@ -25,6 +25,8 @@ go_library(
         "get_segment_summaries.go",
         "get_segment_summary.go",
         "persist.go",
+        "shot_list_step.go",
+        "shots.go",
         "transcript.go",
         "transcript_steps.go",
         "windowed_summary.go",
@@ -56,6 +58,7 @@ go_test(
     srcs = [
         "analysis_helpers_test.go",
         "boundaries_test.go",
+        "shots_test.go",
         "transcript_chunks_test.go",
         "transcript_test.go",
         "windowed_summary_test.go",

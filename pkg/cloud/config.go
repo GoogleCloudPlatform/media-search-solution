@@ -156,6 +156,24 @@ type Segmentation struct {
 	SilenceMinMs   int    `toml:"silence_min_ms"`   // Minimum silence and speech-gap length used as a candidate.
 }
 
+// Shots configures the shot list built inside each segment from the cut pass's
+// scene scores. Segment boundaries keep using segmentation.scene_threshold.
+type Shots struct {
+	Enabled bool `toml:"enabled"` // Build the shot list after segmentation (windowed mode only).
+	// ScoreFloor is the lowest scene score stored for each frame by the cut pass,
+	// so other thresholds can be tried later without decoding the video again.
+	ScoreFloor   float64 `toml:"score_floor"`
+	CutThreshold float64 `toml:"cut_threshold"` // Frames scoring at least this are shot cuts.
+	MinShotMs    int     `toml:"min_shot_ms"`   // A cut closer than this to the previous one (or a segment edge) is dropped.
+	// MotionGuard drops a cut scoring below segmentation.scene_threshold when
+	// MotionNeighbours or more other frames within MotionWindowMs either side
+	// score MotionScore or more: fast camera movement, not a cut.
+	MotionGuard      bool    `toml:"motion_guard"`
+	MotionNeighbours int     `toml:"motion_neighbours"`
+	MotionWindowMs   int     `toml:"motion_window_ms"`
+	MotionScore      float64 `toml:"motion_score"`
+}
+
 // Config represents the overall configuration for the application.
 type Config struct {
 	Application struct {
@@ -174,6 +192,7 @@ type Config struct {
 	ContentType        ContentType                       `toml:"content_type"`          // Content type configuration.
 	Transcription      Transcription                     `toml:"transcription"`         // Optional transcript step.
 	Segmentation       Segmentation                      `toml:"segmentation"`          // Segmentation strategy.
+	Shots              Shots                             `toml:"shots"`                 // Shot list inside each segment.
 }
 
 func (c *Config) Replace(newConfig *Config) {
@@ -188,6 +207,7 @@ func (c *Config) Replace(newConfig *Config) {
 	c.ContentType = newConfig.ContentType
 	c.Transcription = newConfig.Transcription
 	c.Segmentation = newConfig.Segmentation
+	c.Shots = newConfig.Shots
 }
 
 // NewConfig creates a new Config instance with initialized maps.

@@ -76,8 +76,11 @@ type TranscriptSummary struct {
 
 // CandidateData is stored at _derived/boundaries/<object>.json.
 type CandidateData struct {
-	CutsMs   []int64    `json:"cuts_ms"`
+	CutsMs   []int64    `json:"cuts_ms"` // cuts scoring above segmentation.scene_threshold, used for snapping
 	Silences []Interval `json:"silences"`
+	// Cuts holds every frame scoring at least shots.score_floor with its score,
+	// for the shot list. Boundary data written before scores were kept lacks it.
+	Cuts []CutScore `json:"cuts,omitempty"`
 }
 
 const (
@@ -217,6 +220,8 @@ var (
 func get_boundary_candidates(genaiRunConfig *common.GenaiRunConfig) {
 	cfg := &genaiRunConfig.BasicRunConfig
 	seg := segmentationDefaults(genaiRunConfig.CloudConfig.Segmentation)
+	shots := shotsDefaults(genaiRunConfig.CloudConfig.Shots, seg)
+	sceneThreshold, _ := strconv.ParseFloat(seg.SceneThreshold, 64) // segmentationDefaults keeps it parseable
 	step := common.NewBasicStepConfig(cfg, common.BOUNDARY_CANDIDATES_STEP, func() (string, error) {
 		path, err := inputPath(cfg)
 		if err != nil {
@@ -233,12 +238,17 @@ func get_boundary_candidates(genaiRunConfig *common.GenaiRunConfig) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				_, se, err := runFF(ffmpegPath(), cutArgs, path, fmt.Sprintf("scale=320:-2,select=gt(scene\\,%s),showinfo", seg.SceneThreshold))
+				// One pass prints every frame scoring at least the floor with its score: cuts
+				// above scene_threshold snap segment boundaries (as before), and the shot
+				// list reads the lower scores.
+				floor := strconv.FormatFloat(shots.ScoreFloor, 'f', -1, 64)
+				_, se, err := runFF(ffmpegPath(), cutArgs, path, fmt.Sprintf("scale=320:-2,select=gte(scene\\,%s),metadata=print", floor))
 				if err != nil {
 					cutErr = fmt.Errorf("cut detection: %w", err)
 					return
 				}
-				data.CutsMs = parseCuts(se)
+				data.Cuts = parseCutScores(se)
+				data.CutsMs = cutsAbove(data.Cuts, sceneThreshold)
 			}()
 		}
 		if probe.HasAudio {
@@ -264,20 +274,10 @@ func get_boundary_candidates(genaiRunConfig *common.GenaiRunConfig) {
 		if err != nil {
 			return "", err
 		}
-		b, _ := json.Marshal(map[string]any{"uri": uri, "cuts": len(data.CutsMs), "silences": len(data.Silences)})
+		b, _ := json.Marshal(map[string]any{"uri": uri, "cuts": len(data.CutsMs), "scored_frames": len(data.Cuts), "silences": len(data.Silences)})
 		return string(b), nil
 	})
 	step.RunStep()
-}
-
-func parseCuts(stderr string) []int64 {
-	out := []int64{}
-	for _, m := range ptsRe.FindAllStringSubmatch(stderr, -1) {
-		if v, err := strconv.ParseFloat(m[1], 64); err == nil { // if NO error
-			out = append(out, int64(v*1000))
-		}
-	}
-	return out
 }
 
 // parseSilences pairs each silence_end line with the most recent silence_start,

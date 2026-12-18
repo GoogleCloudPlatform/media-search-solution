@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Shot list:** the analysis job lists the shots inside each segment and writes them to `gs://<low-res bucket>/_derived/shots/<file>.json` (windowed segmentation only; `[shots]` in `configs/.env.toml`). Shots use a lower cut threshold (`cut_threshold = 0.15`) than segment snapping, so softer cuts are found too. A motion guard drops a cut below `[segmentation] scene_threshold` when the frames around it also score high, because that is fast camera movement rather than a cut. A shot is never shorter than `min_shot_ms` (500 ms) unless its whole segment is, and a shot that crosses a segment boundary is split, so every shot belongs to one segment. Nothing reads the list yet; shot descriptions, storage and search come in later releases. If the step fails, the analysis continues without it.
+
+### Changed
+
+- **Cut detection** keeps the scene score of every frame scoring at least `[shots] score_floor` (0.08) in the boundary data (`cuts` in `_derived/boundaries/<file>.json`), so other shot settings can be tried without decoding the video again. It is still one ffmpeg pass, and segment boundaries still snap only to cuts above `[segmentation] scene_threshold` (0.3), so segmentation is unchanged.
+- `scripts/cleanup_media_file.sh` also deletes the shot list.
+
 ## [1.2.0] - 2026-12-17
 
 Upgrading from 1.1.0: run `terraform apply` first (new BigQuery columns, analysis job retries and timeout, workflow rule), then deploy the images, then re-embed existing media for the new embedding model with `tools/reembed`. See README section 7.
