@@ -90,7 +90,8 @@ print(f"copying takes about {copy_min:.0f} min; long films then need up to about
     [[ "$SUFFIX" == __* ]] || { echo "SUFFIX should start with __" >&2; exit 2; }
     gcloud storage buckets describe "gs://$HIRES" --project="$PROJECT" --format="value(name)" >/dev/null
     gcloud storage buckets describe "gs://$LOWRES" --project="$PROJECT" --format="value(name)" >/dev/null
-    used=$(gcloud storage ls "gs://$HIRES/*${SUFFIX}.mp4" 2>/dev/null | wc -l | tr -d ' ')
+    # ls exits non-zero when nothing matches (the normal case); don't let pipefail end the script.
+    used=$({ gcloud storage ls "gs://$HIRES/*${SUFFIX}.mp4" 2>/dev/null || true; } | wc -l | tr -d ' ')
     [ "$used" -eq 0 ] || { echo "suffix $SUFFIX is already used by $used objects in gs://$HIRES; pick a new one" >&2; exit 1; }
     bad=0
     while IFS=$'\t' read -r file bytes _; do
