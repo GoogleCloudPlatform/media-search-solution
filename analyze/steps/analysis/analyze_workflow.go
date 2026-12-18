@@ -43,7 +43,7 @@ func main() {
 	}
 	get_content_type(genaiRunConfig)
 	get_content_summary(genaiRunConfig)
-	if genaiRunConfig.CloudConfig.Shots.Enabled && genaiRunConfig.CloudConfig.Segmentation.Mode == SegmentationModeWindowed {
+	if shotListEnabled(genaiRunConfig.CloudConfig) {
 		get_shot_list(genaiRunConfig)
 	}
 	get_segment_summaries(genaiRunConfig)

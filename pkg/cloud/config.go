@@ -160,6 +160,10 @@ type Segmentation struct {
 // scene scores. Segment boundaries keep using segmentation.scene_threshold.
 type Shots struct {
 	Enabled bool `toml:"enabled"` // Build the shot list after segmentation (windowed mode only).
+	// DropRepeatedFrames has the cut pass also score the frames left after
+	// dropping single repeated frames (24 fps film in 29.97 fps video repeats
+	// one frame in five), and cuts shots on those scores. Unset means true.
+	DropRepeatedFrames *bool `toml:"drop_repeated_frames"`
 	// ScoreFloor is the lowest scene score stored for each frame by the cut pass,
 	// so other thresholds can be tried later without decoding the video again.
 	ScoreFloor   float64 `toml:"score_floor"`

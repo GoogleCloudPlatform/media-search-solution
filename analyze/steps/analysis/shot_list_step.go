@@ -38,6 +38,9 @@ type ShotList struct {
 // ShotSettings records what the list was built with, so lists from different
 // settings can be told apart.
 type ShotSettings struct {
+	// Frames tells which scores the cuts were picked from: FramesDedup,
+	// FramesRaw or FramesSnapping.
+	Frames           string  `json:"frames"`
 	CutThreshold     float64 `json:"cut_threshold"`
 	StrongThreshold  float64 `json:"strong_threshold"` // always a cut (segmentation.scene_threshold)
 	MinShotMs        int     `json:"min_shot_ms"`
@@ -46,7 +49,8 @@ type ShotSettings struct {
 	MotionWindowMs   int     `json:"motion_window_ms"`
 	MotionScore      float64 `json:"motion_score"`
 	// Scored is false when the boundary data predates stored scores, so only
-	// the cuts above segmentation.scene_threshold were available.
+	// the cuts above segmentation.scene_threshold were available (Frames is
+	// FramesSnapping).
 	Scored bool `json:"scored"`
 }
 
@@ -85,20 +89,13 @@ func buildAndWriteShotList(cfg *common.BasicRunConfig, seg cloud.Segmentation, s
 		return "", fmt.Errorf("read boundary candidates: %w", err)
 	}
 	strong, _ := strconv.ParseFloat(seg.SceneThreshold, 64)
-	frames, scored := cand.Cuts, true
-	if len(frames) == 0 && len(cand.CutsMs) > 0 {
-		// Boundary data from before scores were stored: only the snapping cuts are known.
-		scored = false
-		for _, ms := range cand.CutsMs {
-			frames = append(frames, CutScore{Ms: ms, Score: 1})
-		}
-	}
+	frames, source := shotFrames(cand, dropRepeatedFrames(shots))
 	cuts := shotCuts(frames, shots, strong, probe.fps())
 	list := ShotList{
 		Settings: ShotSettings{
-			CutThreshold: shots.CutThreshold, StrongThreshold: strong, MinShotMs: shots.MinShotMs,
+			Frames: source, CutThreshold: shots.CutThreshold, StrongThreshold: strong, MinShotMs: shots.MinShotMs,
 			MotionGuard: shots.MotionGuard, MotionNeighbours: shots.MotionNeighbours,
-			MotionWindowMs: shots.MotionWindowMs, MotionScore: shots.MotionScore, Scored: scored,
+			MotionWindowMs: shots.MotionWindowMs, MotionScore: shots.MotionScore, Scored: source != FramesSnapping,
 		},
 		Segments: buildShotList(summary.SegmentTimeStamps, cuts, int64(shots.MinShotMs)),
 	}
@@ -110,7 +107,7 @@ func buildAndWriteShotList(cfg *common.BasicRunConfig, seg cloud.Segmentation, s
 	for _, s := range list.Segments {
 		n += len(s.Shots)
 	}
-	log.Printf("Shot list: %d shots in %d segments (cut threshold %g, motion guard %v)", n, len(list.Segments), shots.CutThreshold, shots.MotionGuard)
-	b, _ := json.Marshal(map[string]any{"uri": uri, "segments": len(list.Segments), "shots": n, "scored": scored})
+	log.Printf("Shot list: %d shots in %d segments (%s scores, cut threshold %g, motion guard %v)", n, len(list.Segments), source, shots.CutThreshold, shots.MotionGuard)
+	b, _ := json.Marshal(map[string]any{"uri": uri, "segments": len(list.Segments), "shots": n, "frames": source})
 	return string(b), nil
 }

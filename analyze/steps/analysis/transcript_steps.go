@@ -30,6 +30,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -76,19 +77,47 @@ type TranscriptSummary struct {
 
 // CandidateData is stored at _derived/boundaries/<object>.json.
 type CandidateData struct {
-	CutsMs   []int64    `json:"cuts_ms"` // cuts scoring above segmentation.scene_threshold, used for snapping
+	CutsMs   []int64    `json:"cuts_ms"` // raw cuts scoring above segmentation.scene_threshold, used for snapping
 	Silences []Interval `json:"silences"`
 	// Cuts holds every frame scoring at least shots.score_floor with its score,
 	// for the shot list. Boundary data written before scores were kept lacks it.
 	Cuts []CutScore `json:"cuts,omitempty"`
+	// CutsDedup holds the same for the frames left after repeated frames are
+	// dropped (dedupFilter), each scored against the previous frame kept; the
+	// shot list prefers it. It is null when the cut pass didn't score them (no
+	// shot list, or shots.drop_repeated_frames off; older boundary data lacks
+	// it) and [] when it did and no frame reached the floor, so it has no
+	// omitempty.
+	CutsDedup []CutScore `json:"cuts_dedup"`
+}
+
+// setCuts stores the cut pass's scores. Snapping reads only the raw scores, so
+// segment boundaries don't depend on [shots].
+func (d *CandidateData) setCuts(raw, dedup []CutScore, sceneThreshold float64) {
+	d.Cuts, d.CutsDedup = raw, dedup
+	d.CutsMs = cutsAbove(raw, sceneThreshold)
 }
 
 const (
 	probeArgs   = "-v error -show_entries stream=codec_type,r_frame_rate:format=duration -of json %s"
 	audioArgs   = "-v error -y -ss %s -to %s -i %s -vn -ac 1 -ar 16000 -b:a 64k %s"
-	cutArgs     = "-v info -i %s -an -vf %s -f null -"
 	silenceArgs = "-v info -i %s -vn -af %s -f null -"
+	// The cut pass's filter graph (cutGraph) writes its scores to files; its
+	// outputs are discarded.
+	cutArgs      = "-v error -i %s -filter_complex %s -map [raw] -f null -"
+	cutDedupArgs = cutArgs + " -map [dedup] -f null -"
 )
+
+// dedupFilter drops a frame that repeats the previous one, but never two frames
+// in a row. That removes the repeated frame of film transferred to video (one
+// frame in five for 24 fps film in 29.97 fps video), which otherwise makes the
+// next frame score as high as the camera's whole movement between the two, while
+// a hold, flash or fade is never dropped entirely.
+const dedupFilter = "mpdecimate=max=1"
+
+// filterSafePath matches paths that can be written into a filter graph as they
+// are: : , ; [ ] ' \ and spaces are filter graph syntax.
+var filterSafePath = regexp.MustCompile(`^/[A-Za-z0-9/._-]+$`)
 
 func ffprobePath() string { return common.Getenv("FFPROBE_PATH", "bin/ffprobe") }
 func ffmpegPath() string  { return common.Getenv("FFMPEG_PATH", "bin/ffmpeg") }
@@ -222,6 +251,8 @@ func get_boundary_candidates(genaiRunConfig *common.GenaiRunConfig) {
 	seg := segmentationDefaults(genaiRunConfig.CloudConfig.Segmentation)
 	shots := shotsDefaults(genaiRunConfig.CloudConfig.Shots, seg)
 	sceneThreshold, _ := strconv.ParseFloat(seg.SceneThreshold, 64) // segmentationDefaults keeps it parseable
+	// Only the shot list reads the de-duplicated scores.
+	dedup := shotListEnabled(genaiRunConfig.CloudConfig) && dropRepeatedFrames(shots)
 	step := common.NewBasicStepConfig(cfg, common.BOUNDARY_CANDIDATES_STEP, func() (string, error) {
 		path, err := inputPath(cfg)
 		if err != nil {
@@ -238,17 +269,16 @@ func get_boundary_candidates(genaiRunConfig *common.GenaiRunConfig) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				// One pass prints every frame scoring at least the floor with its score: cuts
-				// above scene_threshold snap segment boundaries (as before), and the shot
-				// list reads the lower scores.
-				floor := strconv.FormatFloat(shots.ScoreFloor, 'f', -1, 64)
-				_, se, err := runFF(ffmpegPath(), cutArgs, path, fmt.Sprintf("scale=320:-2,select=gte(scene\\,%s),metadata=print", floor))
+				// One decode keeps every frame scoring at least the floor with its score:
+				// raw cuts above scene_threshold snap segment boundaries (as before), and
+				// the shot list reads the lower scores, measured after repeated frames are
+				// dropped when drop_repeated_frames is on.
+				raw, deduped, err := detectCuts(path, shots.ScoreFloor, dedup)
 				if err != nil {
 					cutErr = fmt.Errorf("cut detection: %w", err)
 					return
 				}
-				data.Cuts = parseCutScores(se)
-				data.CutsMs = cutsAbove(data.Cuts, sceneThreshold)
+				data.setCuts(raw, deduped, sceneThreshold)
 			}()
 		}
 		if probe.HasAudio {
@@ -274,10 +304,67 @@ func get_boundary_candidates(genaiRunConfig *common.GenaiRunConfig) {
 		if err != nil {
 			return "", err
 		}
-		b, _ := json.Marshal(map[string]any{"uri": uri, "cuts": len(data.CutsMs), "scored_frames": len(data.Cuts), "silences": len(data.Silences)})
+		summary := map[string]any{"uri": uri, "cuts": len(data.CutsMs), "scored_frames": len(data.Cuts), "silences": len(data.Silences)}
+		if data.CutsDedup != nil {
+			summary["scored_frames_dedup"] = len(data.CutsDedup)
+		}
+		b, _ := json.Marshal(summary)
 		return string(b), nil
 	})
 	step.RunStep()
+}
+
+// detectCuts runs the cut pass on the media at path: one decode, scaled to 320
+// px wide, with ffmpeg's scene score for every frame against the one before it.
+// raw holds every frame scoring at least floor. With dedup, deduped holds the
+// same for the frames left after dedupFilter, scored against the previous frame
+// kept (an empty, non-nil list when none reached the floor); otherwise it is nil.
+func detectCuts(path string, floor float64, dedup bool) (raw, deduped []CutScore, err error) {
+	dir, err := os.MkdirTemp("", "cuts-")
+	if err != nil {
+		return nil, nil, err
+	}
+	defer os.RemoveAll(dir)
+	if !filterSafePath.MatchString(dir) {
+		return nil, nil, fmt.Errorf("temporary directory %q can't be named in an ffmpeg filter graph", dir)
+	}
+	rawFile, dedupFile, args := filepath.Join(dir, "raw.txt"), "", cutArgs
+	if dedup {
+		dedupFile, args = filepath.Join(dir, "dedup.txt"), cutDedupArgs
+	}
+	if _, se, err := runFF(ffmpegPath(), args, path, cutGraph(floor, rawFile, dedupFile)); err != nil {
+		return nil, nil, fmt.Errorf("%w: %s", err, tail(se, maxStoredErrorBytes))
+	}
+	read := func(file string) ([]CutScore, error) {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return nil, fmt.Errorf("read scene scores: %w", err)
+		}
+		return parseCutScores(string(b)), nil
+	}
+	if raw, err = read(rawFile); err != nil {
+		return nil, nil, err
+	}
+	if dedup {
+		if deduped, err = read(dedupFile); err != nil {
+			return nil, nil, err
+		}
+	}
+	return raw, deduped, nil
+}
+
+// cutGraph is the cut pass's filter graph. Frames are scaled once; the [raw]
+// branch writes every frame scoring at least floor, with its scene score, to
+// rawFile in metadata=print's format. When dedupFile isn't empty, a [dedup]
+// branch does the same after dedupFilter, so each frame it keeps is scored
+// against the previous frame kept. The files must match filterSafePath.
+func cutGraph(floor float64, rawFile, dedupFile string) string {
+	sel := fmt.Sprintf(`select=gte(scene\,%s)`, strconv.FormatFloat(floor, 'f', -1, 64))
+	if dedupFile == "" {
+		return fmt.Sprintf("[0:v]scale=320:-2,%s,metadata=print:file=%s[raw]", sel, rawFile)
+	}
+	return fmt.Sprintf("[0:v]scale=320:-2,split=2[r][d];[r]%s,metadata=print:file=%s[raw];[d]%s,%s,metadata=print:file=%s[dedup]",
+		sel, rawFile, dedupFilter, sel, dedupFile)
 }
 
 // parseSilences pairs each silence_end line with the most recent silence_start,

@@ -14,8 +14,9 @@
 
 package main
 
-// Pure shot-list helpers (no I/O): the cut pass's scene scores, the motion
-// guard, the minimum shot length and splitting shots at segment boundaries.
+// Pure shot-list helpers (no I/O): the cut pass's scene scores, which of them
+// the shots are cut on, the motion guard, the minimum shot length and splitting
+// shots at segment boundaries.
 
 import (
 	"math"
@@ -66,7 +67,7 @@ const motionNearMs = 70
 // at or below every threshold that reads the stored scores.
 func shotsDefaults(s cloud.Shots, seg cloud.Segmentation) cloud.Shots {
 	if s.CutThreshold <= 0 {
-		s.CutThreshold = 0.15
+		s.CutThreshold = 0.12
 	}
 	if s.ScoreFloor <= 0 {
 		s.ScoreFloor = 0.08
@@ -95,14 +96,54 @@ func shotsDefaults(s cloud.Shots, seg cloud.Segmentation) cloud.Shots {
 	return s
 }
 
-// parseCutScores reads the cut pass's metadata=print log, where each selected
-// frame's "pts_time:" line is followed by its "lavfi.scene_score=" line. Times
-// are rounded to the millisecond (pts_time is printed in seconds, so 4.004 is
-// 4003.999... before rounding); boundaries are quantized to frames later anyway.
-func parseCutScores(stderr string) []CutScore {
+// dropRepeatedFrames reports whether shots are cut on the scores measured after
+// repeated frames are dropped: [shots] drop_repeated_frames, true unless set to
+// false.
+func dropRepeatedFrames(s cloud.Shots) bool {
+	return s.DropRepeatedFrames == nil || *s.DropRepeatedFrames
+}
+
+// shotListEnabled reports whether the analysis builds a shot list: [shots]
+// enabled, with windowed segmentation.
+func shotListEnabled(c *cloud.Config) bool {
+	return c.Shots.Enabled && c.Segmentation.Mode == SegmentationModeWindowed
+}
+
+// Which scores a shot list was cut on (ShotSettings.Frames).
+const (
+	FramesDedup    = "dedup"    // scored after repeated frames were dropped (CandidateData.CutsDedup)
+	FramesRaw      = "raw"      // every frame scored against the one before it (CandidateData.Cuts)
+	FramesSnapping = "snapping" // boundary data from before scores were kept: only the snapping cuts
+)
+
+// shotFrames picks the scored frames to cut shots on: the de-duplicated scores
+// when the cut pass measured them and dedup is set, then the raw scores, then,
+// for boundary data from before scores were kept, the snapping cuts as frames
+// scoring 1. It also returns which it picked.
+func shotFrames(cand CandidateData, dedup bool) ([]CutScore, string) {
+	if dedup && cand.CutsDedup != nil {
+		return cand.CutsDedup, FramesDedup
+	}
+	if len(cand.Cuts) > 0 || len(cand.CutsMs) == 0 {
+		return cand.Cuts, FramesRaw
+	}
+	frames := make([]CutScore, len(cand.CutsMs))
+	for i, ms := range cand.CutsMs {
+		frames[i] = CutScore{Ms: ms, Score: 1}
+	}
+	return frames, FramesSnapping
+}
+
+// parseCutScores reads a metadata=print file from the cut pass, where each
+// selected frame's "frame:N pts:P pts_time:T" line is followed by its
+// "lavfi.scene_score=S" line (the same lines it logs, with a "[Parsed_metadata_N
+// @ 0x...] " prefix, when no file is set). Times are rounded to the millisecond
+// (pts_time is printed in seconds, so 4.004 is 4003.999... before rounding);
+// boundaries are quantized to frames later anyway.
+func parseCutScores(text string) []CutScore {
 	out := []CutScore{}
 	t, haveT := 0.0, false
-	for _, line := range strings.Split(stderr, "\n") {
+	for _, line := range strings.Split(text, "\n") {
 		if m := ptsRe.FindStringSubmatch(line); m != nil {
 			v, err := strconv.ParseFloat(m[1], 64)
 			t, haveT = v, err == nil
