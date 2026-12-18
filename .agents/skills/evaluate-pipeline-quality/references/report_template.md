@@ -2,7 +2,7 @@
 
 - **Change under test:** <PR number and title, release tag, or the config change>
 - **Deployment:** <project>; analysis image `<digest>`; `.env.toml` changed: <yes/no and what>
-- **Corpus:** open tier v1, set `<smoke | pr | release>` (<n> files, <media minutes> min); pacing 45 s / 60 s
+- **Corpus:** open corpus `<v2>`, set `<smoke | pr | release>` (<n> files, <media minutes> min); pacing 45 s / 60 s
 - **Rounds:** baseline `<suffix>` (<date>), this round `<suffix>` (<first copy time> to <last completion>)
 
 ## At a glance

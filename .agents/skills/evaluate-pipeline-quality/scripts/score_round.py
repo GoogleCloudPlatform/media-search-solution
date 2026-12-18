@@ -16,7 +16,8 @@
 """Score one regression round of the pipeline on the open reference corpus.
 
 Reads only what the pipeline stored and what Google Cloud recorded:
-  - the corpus manifest (test/corpus/open_corpus_v1.csv): expected category, duration, frame rate, audio, hard cases
+  - the corpus manifest (default test/corpus/open_corpus_v2.csv; pass --manifest test/corpus/open_corpus_v1.csv for a
+    v1 round): expected category, duration, frame rate, audio, hard cases
   - BigQuery `<dataset>.media` rows whose media_url ends with <suffix>.mp4: category, frame rate, transcript, segments
   - transcripts at gs://<low-res bucket>/_derived/transcripts/<file>.json
   - step metadata on the low-res objects (media probe, content type)
@@ -171,7 +172,8 @@ def main():
   ap.add_argument("--since", required=True, help="RFC 3339 UTC time of the round's first copy")
   ap.add_argument("--set", default="pr", choices=["smoke", "pr", "release"], help="corpus set, if --round-tsv isn't given")
   ap.add_argument("--round-tsv", help="round_<tag>.tsv written by run_round.sh copy (the files actually copied)")
-  ap.add_argument("--manifest", default=os.path.join(root, "test/corpus/open_corpus_v1.csv"))
+  ap.add_argument("--manifest", default=os.path.join(root, "test/corpus/open_corpus_v2.csv"),
+                  help="corpus manifest (default: v2); rounds of corpus v1 need test/corpus/open_corpus_v1.csv")
   ap.add_argument("--project", default=os.environ.get("PROJECT") or tf_output(root, "project_id"))
   ap.add_argument("--lowres", default=os.environ.get("LOWRES") or tf_output(root, "low_res_bucket"))
   ap.add_argument("--dataset", default="media_ds")

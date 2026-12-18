@@ -16,7 +16,7 @@
 #
 # run_round.sh: run one regression round of the pipeline on a set of the open reference corpus.
 #
-#   SOURCE=gs://my-bucket/open_corpus_v1 SET=pr SUFFIX=__pr51 bash run_round.sh plan
+#   SOURCE=gs://my-bucket/open_corpus_v2 SET=pr SUFFIX=__pr51 bash run_round.sh plan
 #   ... bash run_round.sh preflight   # buckets exist, corpus files present with pinned sizes, suffix unused
 #   ... bash run_round.sh copy        # copy the set into the high-res bucket as <stem><SUFFIX>.<source extension>, paced
 #   ... bash run_round.sh status      # analysis job executions for this round
@@ -26,12 +26,12 @@
 #   SUFFIX   required: a suffix never used before, starting with "__" (object names keep their step state)
 #   SET      smoke | pr | release (default pr)
 #   PROJECT, HIRES, LOWRES, REGION, JOB: default to the Terraform outputs, us-central1 and media-analysis-job
-#   MANIFEST default: test/corpus/open_corpus_v1.csv in this repo
+#   MANIFEST default: test/corpus/open_corpus_v2.csv in this repo (pass test/corpus/open_corpus_v1.csv for a v1 round)
 #   COST_PER_MEDIA_MIN  for the plan's estimate, in USD (default 0.031, measured on release v1.2.0 at list price)
 set -euo pipefail
 
 ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
-MANIFEST="${MANIFEST:-$ROOT/test/corpus/open_corpus_v1.csv}"
+MANIFEST="${MANIFEST:-$ROOT/test/corpus/open_corpus_v2.csv}"
 SET="${SET:-pr}"
 REGION="${REGION:-us-central1}"
 JOB="${JOB:-media-analysis-job}"

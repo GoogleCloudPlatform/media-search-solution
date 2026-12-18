@@ -19,10 +19,11 @@
 
 ## Golden task
 
-Reproduce a known round from the same inputs:
+Reproduce a known round from the same inputs. That round ran on corpus v1, so pass the v1 manifest:
 
 ```bash
-python3 scripts/score_round.py --suffix __open2 --since 2026-12-16T22:14:00Z --set release
+python3 scripts/score_round.py --suffix __open2 --since 2026-12-16T22:14:00Z --set release \
+  --manifest ../../../test/corpus/open_corpus_v1.csv
 python3 scripts/compare_rounds.py results_open1.json results_open2.json
 ```
 

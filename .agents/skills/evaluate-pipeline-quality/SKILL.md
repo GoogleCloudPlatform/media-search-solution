@@ -20,24 +20,26 @@ report.
   `low_res_bucket` from `terraform -chdir=build/terraform output`, or from the `PROJECT`, `HIRES` and `LOWRES`
   environment variables.
 - **The corpus in your own bucket.** Fetch it once with `test/corpus/get_open_corpus.sh` into
-  `gs://<your-bucket>/open_corpus_v1/`. It downloads every file from its public source and checks its SHA-256, so every
+  `gs://<your-bucket>/open_corpus_v2/`. It downloads every file from its public source and checks its SHA-256, so every
   test bed runs on identical bytes. Nothing is re-hosted.
 - **A baseline round** of the same corpus version that has this round's files (the same set, or a `release` round),
   scored with `scripts/score_round.py`. If there is none, this round becomes the baseline; say so in the report.
+  Rounds of corpus v1 (`test/corpus/open_corpus_v1.csv`) aren't baselines for v2 rounds; to re-score one, pass the v1
+  manifest (`MANIFEST=` for `run_round.sh`, `--manifest` for `score_round.py`).
 - **Tools:** `gcloud`, `bq` and `python3`, authenticated to the project.
 
 ## Procedure
 
-1. **Plan the round.** Pick the set (`smoke`: 1 file; `pr`: 15 short files, 44 min; `release`: all 28, 11.25 h) and a
+1. **Plan the round.** Pick the set (`smoke`: 1 file; `pr`: 15 short files, 44 min; `release`: all 30, 11.56 h) and a
    suffix that has never been used, for example `__pr51`. Run:
 
    ```bash
-   SOURCE=gs://<your-bucket>/open_corpus_v1 SET=pr SUFFIX=__pr51 bash scripts/run_round.sh plan
+   SOURCE=gs://<your-bucket>/open_corpus_v2 SET=pr SUFFIX=__pr51 bash scripts/run_round.sh plan
    ```
 
    It lists the files, the media minutes and an estimated cost and duration.
 2. **Ask for approval.** Show the plan and the estimated cost to the person who asked, and wait for an explicit yes.
-   A release round costs about USD 20 at list price; never start one unasked.
+   A release round costs about USD 21 at list price; never start one unasked.
 3. **Check, then copy.** `run_round.sh preflight` checks that the buckets exist, the corpus files are in `SOURCE` with
    the pinned sizes, and no object with the suffix exists yet. `run_round.sh copy` then copies the files, 45 s apart
    for files under 20 minutes and 60 s apart for longer ones, and writes `round_<suffix>.tsv`.
@@ -64,7 +66,7 @@ report.
 | Reliability | job minutes, task retries, 429s, failed re-requests, missing chunks, exits | No lost files; no file near the task timeout |
 | Cost | input and output tokens per model from Cloud Monitoring, at list price, and cost per media minute | Within about 20% of the baseline |
 
-Search probes (`test/corpus/search_probes_open_v1.csv`) are scored by hand for now: the search API doesn't return a
+Search probes (`test/corpus/search_probes_open_v2.csv`) are scored by hand for now: the search API doesn't return a
 distance yet, so thresholds and negative controls can't be checked automatically.
 
 ## Pitfalls
