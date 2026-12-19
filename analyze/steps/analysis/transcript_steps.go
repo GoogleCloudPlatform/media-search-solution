@@ -324,6 +324,7 @@ type chunkStepOutput struct {
 	Words        int        `json:"words"`
 	FinishReason string     `json:"finish_reason,omitempty"`
 	Rerequests   int        `json:"rerequests"`
+	Duplicates   int        `json:"duplicates,omitempty"`
 	Repetitions  int        `json:"repetitions,omitempty"`
 	InputTokens  int32      `json:"input_tokens"`
 	OutputTokens int32      `json:"output_tokens"`
@@ -457,7 +458,7 @@ func runChunk(cfg *common.BasicRunConfig, tr transcriber, c Interval, silences [
 	}
 	b, _ := json.Marshal(chunkStepOutput{
 		Status: chunkOK, URI: uri, Words: len(res.Words), FinishReason: res.FinishReason, Rerequests: res.Rerequests,
-		Repetitions: res.Repetitions, InputTokens: res.InputTokens, OutputTokens: res.OutputTokens, NonSpeech: res.NonSpeech, Unchecked: res.Unchecked,
+		Duplicates: res.Duplicates, Repetitions: res.Repetitions, InputTokens: res.InputTokens, OutputTokens: res.OutputTokens, NonSpeech: res.NonSpeech, Unchecked: res.Unchecked,
 	})
 	return string(b), nil
 }
@@ -482,7 +483,7 @@ func assembleAndSave(cfg *common.BasicRunConfig, model string, durationMs int64,
 		if err := readDerived(cfg, chunkObject(cfg, c), &res); err != nil {
 			return TranscriptSummary{}, fmt.Errorf("read chunk %d-%d ms: %w", c.StartMs, c.EndMs, err)
 		}
-		outcomes[i] = applyRechecks(chunkOutcome{Interval: c, Words: res.Words, Repetitions: res.Repetitions, NonSpeech: res.NonSpeech, Unchecked: res.Unchecked}, rechecks)
+		outcomes[i] = applyRechecks(chunkOutcome{Interval: c, Words: res.Words, Duplicates: res.Duplicates, Repetitions: res.Repetitions, NonSpeech: res.NonSpeech, Unchecked: res.Unchecked}, rechecks)
 	}
 	a := assembleTranscript(outcomes, durationMs)
 	t := Transcript{

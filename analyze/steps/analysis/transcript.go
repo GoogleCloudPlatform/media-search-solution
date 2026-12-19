@@ -53,7 +53,7 @@ type Interval struct {
 type GuardReport struct {
 	BrokenTimes   int  `json:"broken_times"`    // missing/negative/inverted or > 3 s long
 	PastEnd       int  `json:"past_end"`        // started at or after the media end
-	Duplicates    int  `json:"duplicates"`      // dropped at chunk seams
+	Duplicates    int  `json:"duplicates"`      // dropped at chunk seams or as overlapping identical words
 	Repetitions   int  `json:"repetitions"`     // dropped as runaway repetition loops
 	TooLittleText bool `json:"too_little_text"` // fewer than minSpeechWords words
 	Speakers      int  `json:"speakers"`        // distinct labels (unverified)
@@ -77,17 +77,18 @@ type Transcript struct {
 }
 
 const (
-	minSpeechWords  = 3
-	maxWordMs       = 3000
-	utteranceGapMs  = 350
-	sentenceGapMs   = 150
-	seamDuplicateMs = 200
-	silenceSearchMs = 60000
+	minSpeechWords     = 3
+	maxWordMs          = 3000
+	utteranceGapMs     = 350
+	sentenceGapMs      = 150
+	seamDuplicateMs    = 200
+	overlapDuplicateMs = 100 // max start-time delta for collapsing overlapping identical words
+	silenceSearchMs    = 60000
 
 	repetitionRunMinWords   = 15   // consecutive identical normalized non-empty words
 	repetitionNgramMinN     = 2    // shortest repeated phrase length
 	repetitionNgramMaxN     = 5    // longest repeated phrase length
-	repetitionNgramMinCount = 8    // consecutive repeats of an n-gram
+	repetitionNgramMinCount = 12   // consecutive repeats of an n-gram
 	repetitionBurstWindowMs = 1000 // sliding window for zero-duration word bursts
 	repetitionBurstMaxWords = 20   // more than this many zero-duration words in a window is flagged
 )
@@ -160,8 +161,8 @@ func stitchChunks(chunks []Interval, words [][]Word, report *GuardReport) []Word
 	return out
 }
 
-// applyGuards drops words with broken, out-of-range, or runaway-repetition
-// tokens and records counts.
+// applyGuards drops broken, out-of-range, runaway-repetition, and
+// overlapping-duplicate words and records counts.
 func applyGuards(words []Word, durationMs int64, report *GuardReport) []Word {
 	out := words[:0:0]
 	for _, w := range words {
@@ -181,6 +182,8 @@ func applyGuards(words []Word, durationMs int64, report *GuardReport) []Word {
 	var dropped int
 	out, dropped, _ = dropRepetitions(out)
 	report.Repetitions += dropped
+	out, dropped = dedupOverlappingWords(out)
+	report.Duplicates += dropped
 	speakers := map[string]bool{}
 	for _, w := range out {
 		if w.Speaker != "" {
@@ -198,6 +201,57 @@ func normalizeWord(s string) string {
 	return strings.TrimFunc(strings.ToLower(s), func(r rune) bool {
 		return unicode.IsPunct(r) || unicode.IsSpace(r)
 	})
+}
+
+// isOverlappingDuplicate reports whether b repeats a's non-empty normalized
+// text with overlapping positive-duration timestamps (exact match or start
+// delta within overlapDuplicateMs and b starting before a ends).
+func isOverlappingDuplicate(a Word, aNorm string, b Word, bNorm string) bool {
+	if aNorm == "" || bNorm != aNorm {
+		return false
+	}
+	if brokenTimes(a) || brokenTimes(b) || a.EndMs <= a.StartMs || b.EndMs <= b.StartMs {
+		return false
+	}
+	if b.StartMs == a.StartMs && b.EndMs == a.EndMs {
+		return true
+	}
+	return b.StartMs >= a.StartMs && b.StartMs-a.StartMs <= overlapDuplicateMs && b.StartMs < a.EndMs
+}
+
+// dedupOverlappingWords collapses consecutive overlapping copies of the same
+// normalized non-empty word with positive duration from words (expected sorted
+// by StartMs), keeping the first copy of each cluster. Zero-duration words,
+// broken timestamps, and disjoint or touching repeats (b.StartMs >= a.EndMs)
+// are left untouched.
+func dedupOverlappingWords(words []Word) ([]Word, int) {
+	if len(words) < 2 {
+		return words, 0
+	}
+	var kept []Word
+	dropped := 0
+	last := words[0]
+	lastNorm := normalizeWord(last.Text)
+	for i := 1; i < len(words); i++ {
+		b := words[i]
+		bNorm := normalizeWord(b.Text)
+		if isOverlappingDuplicate(last, lastNorm, b, bNorm) {
+			if kept == nil {
+				kept = make([]Word, i, len(words)-1)
+				copy(kept, words[:i])
+			}
+			dropped++
+			continue
+		}
+		if kept != nil {
+			kept = append(kept, b)
+		}
+		last, lastNorm = b, bNorm
+	}
+	if kept == nil {
+		return words, 0
+	}
+	return kept, dropped
 }
 
 // dropRepetitions removes runaway repetition loops from words (expected sorted
@@ -233,7 +287,7 @@ func dropRepetitions(words []Word) ([]Word, int, []Interval) {
 		i = j
 	}
 
-	// Consecutive n-gram (n = 2..5) of non-empty words repeated >= 8 times.
+	// Consecutive n-gram (n = 2..5) of non-empty words repeated >= repetitionNgramMinCount times.
 	for n := repetitionNgramMinN; n <= repetitionNgramMaxN; n++ {
 		for i := 0; i+n*repetitionNgramMinCount <= len(norm); {
 			hasEmpty := false
@@ -481,6 +535,7 @@ type ChunkResult struct {
 	InputTokens  int32      `json:"input_tokens"`
 	OutputTokens int32      `json:"output_tokens"`
 	Rerequests   int        `json:"rerequests"`
+	Duplicates   int        `json:"duplicates,omitempty"`  // overlapping identical words collapsed
 	Repetitions  int        `json:"repetitions,omitempty"` // words dropped as runaway repetition loops
 	NonSpeech    []Interval `json:"non_speech,omitempty"`  // re-requested spans that still had no words
 	Unchecked    []Interval `json:"unchecked,omitempty"`   // spans whose re-request failed or still looped
@@ -559,8 +614,8 @@ func wordsInSpan(words []Word, span Interval) []Word {
 }
 
 // transcribeComplete transcribes chunk c, drops any runaway repetition loops,
-// and re-requests dropped loop spans (of at least minRerequestMs) and
-// suspicious gaps once. Words from a clean re-request are merged in; a span
+// collapses overlapping duplicate words, and re-requests dropped loop spans (of
+// at least minRerequestMs) and suspicious gaps once. Words from a clean re-request are merged in; a span
 // that still has no words is accepted as non-speech. A chunk that finished
 // normally without any words (music or ambience without speech) is recorded as
 // non-speech and isn't re-requested: that would only pay for the same audio
@@ -584,6 +639,11 @@ func transcribeComplete(ctx context.Context, tr transcriber, c Interval, silence
 		log.Printf("Chunk %d-%d ms dropped %d repeated words across %v", c.StartMs, c.EndMs, dropped, loopSpans)
 		res.Words = kept
 		res.Repetitions += dropped
+	}
+	if deduped, n := dedupOverlappingWords(res.Words); n > 0 {
+		log.Printf("Chunk %d-%d ms dropped %d overlapping duplicate words", c.StartMs, c.EndMs, n)
+		res.Words = deduped
+		res.Duplicates += n
 	}
 	rereq := suspiciousSpans(c, res.Words, res.FinishReason, silences)
 	for _, s := range loopSpans {
@@ -619,6 +679,11 @@ func transcribeComplete(ctx context.Context, tr transcriber, c Interval, silence
 		}
 		res.Words = append(res.Words, added...)
 		sort.SliceStable(res.Words, func(i, j int) bool { return res.Words[i].StartMs < res.Words[j].StartMs })
+		if deduped, n := dedupOverlappingWords(res.Words); n > 0 {
+			log.Printf("Chunk %d-%d ms dropped %d overlapping duplicate words after re-request %d-%d ms", c.StartMs, c.EndMs, n, span.StartMs, span.EndMs)
+			res.Words = deduped
+			res.Duplicates += n
+		}
 	}
 	return res, nil
 }
@@ -636,6 +701,7 @@ type chunkOutcome struct {
 	Interval
 	Missing     bool
 	Words       []Word
+	Duplicates  int
 	Repetitions int
 	NonSpeech   []Interval
 	Unchecked   []Interval
@@ -716,6 +782,7 @@ func assembleTranscript(chunks []chunkOutcome, durationMs int64) assembledTransc
 		}
 		if !c.Missing {
 			words[i] = c.Words
+			a.Report.Duplicates += c.Duplicates
 			a.Report.Repetitions += c.Repetitions
 			for _, u := range c.Unchecked {
 				a.Unchecked = append(a.Unchecked, u)

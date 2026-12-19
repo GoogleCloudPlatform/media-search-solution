@@ -323,6 +323,128 @@ func TestTranscribeCompleteRepetitionLoop(t *testing.T) {
 			t.Errorf("got non-speech=%v, words=%d, Repetitions=%d; want %v, 1, 15", res.NonSpeech, len(res.Words), res.Repetitions, want)
 		}
 	})
+
+	t.Run("excited 2-gram x8 is kept without re-request", func(t *testing.T) {
+		excited := repeatPhrase([]string{"We", "won,"}, 8, 22_000, 340) // 16 words across ~5.2 s
+		for i := range excited {
+			if i%2 == 0 {
+				excited[i].EndMs = excited[i].StartMs + 220
+			} else {
+				excited[i].EndMs = excited[i].StartMs + 300
+			}
+		}
+		all := slices.Concat(before, excited, after)
+		tr := &scriptedTranscriber{
+			results: []ChunkResult{{Words: all, FinishReason: "STOP"}},
+			errs:    []error{nil},
+		}
+		res, err := transcribeComplete(context.Background(), tr, c, nil)
+		if err != nil {
+			t.Fatalf("transcribeComplete() error = %v, want nil", err)
+		}
+		if len(tr.spans) != 1 || len(res.Unchecked) != 0 || res.Repetitions != 0 || len(res.Words) != len(all) {
+			t.Errorf("got spans=%v, unchecked=%v, Repetitions=%d, words=%d; want 1 span, nil, 0, %d",
+				tr.spans, res.Unchecked, res.Repetitions, len(res.Words), len(all))
+		}
+	})
+}
+
+func TestTranscribeCompleteOverlappingDuplicates(t *testing.T) {
+	t.Run("MAX_TOKENS chunk and re-request dedup without double-counting on assemble", func(t *testing.T) {
+		c := Interval{1_800_000, 1_900_000}
+		mainWords := []Word{
+			{Text: "worse,", StartMs: 1_880_218, EndMs: 1_880_518},
+			{Text: "worse,", StartMs: 1_880_218, EndMs: 1_880_518},
+			{Text: "worse,", StartMs: 1_880_118, EndMs: 1_880_518},
+			{Text: "worse,", StartMs: 1_880_218, EndMs: 1_880_518},
+			{Text: "worse,", StartMs: 1_880_218, EndMs: 1_880_518},
+		}
+		// Add words across the head so only the MAX_TOKENS tail is re-requested.
+		head := words(dense(1_805_000, 1_865_000)...)
+		tail := []Word{
+			{Text: "done", StartMs: 1_885_000, EndMs: 1_885_300},
+			{Text: "done", StartMs: 1_885_000, EndMs: 1_885_300},
+			{Text: "done", StartMs: 1_885_050, EndMs: 1_885_300},
+		}
+		tr := &scriptedTranscriber{
+			results: []ChunkResult{
+				{Words: slices.Concat(head, mainWords), FinishReason: "MAX_TOKENS"},
+				{Words: tail, FinishReason: "STOP"},
+			},
+			errs: []error{nil, nil},
+		}
+		res, err := transcribeComplete(context.Background(), tr, c, nil)
+		if err != nil {
+			t.Fatalf("transcribeComplete() error = %v, want nil", err)
+		}
+		if res.Duplicates != 6 || len(res.Words) != len(head)+2 {
+			t.Errorf("got Duplicates=%d, words=%d; want 6, %d", res.Duplicates, len(res.Words), len(head)+2)
+		}
+		a := assembleTranscript([]chunkOutcome{{
+			Interval:    Interval{0, 1_900_000},
+			Words:       res.Words,
+			Duplicates:  res.Duplicates,
+			Repetitions: res.Repetitions,
+		}}, 1_900_000)
+		if a.Report.Duplicates != 6 || len(a.Words) != len(head)+2 {
+			t.Errorf("assembleTranscript() Duplicates=%d, words=%d; want 6, %d", a.Report.Duplicates, len(a.Words), len(head)+2)
+		}
+	})
+
+	t.Run("re-request overlapping surviving boundary word is collapsed", func(t *testing.T) {
+		c := Interval{0, 60_000}
+		before := append(words(dense(1_000, 20_000)...), Word{Text: "hey", StartMs: 21_950, EndMs: 22_300})
+		loop := repeatPhrase([]string{"ah"}, 15, 22_000, 500) // dropped: [22_000, 29_100)
+		after := words(dense(35_000, 55_000)...)
+		tr := &scriptedTranscriber{
+			results: []ChunkResult{
+				{Words: slices.Concat(before, loop, after), FinishReason: "STOP"},
+				{Words: []Word{{Text: "Hey,", StartMs: 22_000, EndMs: 22_300}, {Text: "there", StartMs: 22_400, EndMs: 22_700}}, FinishReason: "STOP"},
+			},
+			errs: []error{nil, nil},
+		}
+		res, err := transcribeComplete(context.Background(), tr, c, nil)
+		if err != nil {
+			t.Fatalf("transcribeComplete() error = %v, want nil", err)
+		}
+		if res.Duplicates != 1 || res.Repetitions != 15 || len(res.Words) != len(before)+1+len(after) {
+			t.Errorf("got Duplicates=%d, Repetitions=%d, words=%d; want 1, 15, %d",
+				res.Duplicates, res.Repetitions, len(res.Words), len(before)+1+len(after))
+		}
+		a := assembleTranscript([]chunkOutcome{{
+			Interval:    c,
+			Words:       res.Words,
+			Duplicates:  res.Duplicates,
+			Repetitions: res.Repetitions,
+		}}, 60_000)
+		if a.Report.Duplicates != 1 || a.Report.Repetitions != 15 {
+			t.Errorf("assembleTranscript() report=%+v; want Duplicates=1, Repetitions=15", a.Report)
+		}
+	})
+
+	t.Run("stored chunk duplicates and seam duplicate both count once", func(t *testing.T) {
+		chunks := []chunkOutcome{
+			{
+				Interval: Interval{0, 100_000},
+				Words: []Word{
+					{Text: "echo", StartMs: 10_000, EndMs: 10_200},
+					{Text: "echo", StartMs: 10_000, EndMs: 10_200}, // caught in applyGuards
+					{Text: "seam", StartMs: 92_400, EndMs: 92_550},
+				},
+			},
+			{
+				Interval: Interval{85_000, 200_000},
+				Words: []Word{
+					{Text: "seam", StartMs: 92_500, EndMs: 92_650}, // caught in stitchChunks (100 ms < 200 ms)
+					{Text: "tail", StartMs: 110_000, EndMs: 110_200},
+				},
+			},
+		}
+		a := assembleTranscript(chunks, 200_000)
+		if a.Report.Duplicates != 2 || len(a.Words) != 3 {
+			t.Errorf("assembleTranscript() Duplicates=%d, words=%+v; want 2, 3 words", a.Report.Duplicates, a.Words)
+		}
+	})
 }
 
 // TestTranscribeRetryWorstCase keeps the worst case for one transcription

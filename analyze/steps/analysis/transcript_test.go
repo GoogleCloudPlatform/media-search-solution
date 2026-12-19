@@ -255,32 +255,48 @@ func TestApplyGuardsRepetitions(t *testing.T) {
 	})
 
 	t.Run("n-gram thresholds and no double-counting", func(t *testing.T) {
-		var r2x7 GuardReport
-		if got := applyGuards(repeatPhrase([]string{"go", "now"}, 7, 0, 200), 60_000, &r2x7); len(got) != 14 || r2x7.Repetitions != 0 {
-			t.Errorf("2-gram x7: kept %d, Repetitions=%d; want 14, 0", len(got), r2x7.Repetitions)
+		// Excited repeated dialogue: 2-gram x8 across ~5.5 s with 200-600 ms words.
+		durs := [][2]int64{{200, 450}, {250, 500}, {200, 400}, {300, 600}, {200, 450}, {250, 500}, {200, 400}, {300, 550}}
+		var excited []Word
+		cur := int64(1_000)
+		for _, d := range durs {
+			excited = append(excited,
+				Word{Text: "We", StartMs: cur, EndMs: cur + d[0]},
+				Word{Text: "won,", StartMs: cur + d[0] + 20, EndMs: cur + d[0] + 20 + d[1]},
+			)
+			cur += d[0] + 20 + d[1] + 50
+		}
+		var r2x8 GuardReport
+		if got := applyGuards(excited, 60_000, &r2x8); len(got) != 16 || r2x8.Repetitions != 0 || r2x8.Duplicates != 0 {
+			t.Errorf("2-gram x8: kept %d, report=%+v; want 16, Repetitions=0, Duplicates=0", len(got), r2x8)
 		}
 
-		var r2x8 GuardReport
-		in2x8 := slices.Concat(
+		var r2x11 GuardReport
+		if got := applyGuards(repeatPhrase([]string{"go", "now"}, 11, 0, 200), 60_000, &r2x11); len(got) != 22 || r2x11.Repetitions != 0 {
+			t.Errorf("2-gram x11: kept %d, Repetitions=%d; want 22, 0", len(got), r2x11.Repetitions)
+		}
+
+		var r2x12 GuardReport
+		in2x12 := slices.Concat(
 			[]Word{{Text: "before", StartMs: 0, EndMs: 100}},
-			repeatPhrase([]string{"go", "now"}, 8, 1_000, 200),
+			repeatPhrase([]string{"go", "now"}, 12, 1_000, 200),
 			[]Word{{Text: "after", StartMs: 10_000, EndMs: 10_100}},
 		)
-		if got := applyGuards(in2x8, 60_000, &r2x8); len(got) != 2 || got[0].Text != "before" || got[1].Text != "after" || r2x8.Repetitions != 16 {
-			t.Errorf("2-gram x8: kept %+v, Repetitions=%d; want [before after], 16", got, r2x8.Repetitions)
+		if got := applyGuards(in2x12, 60_000, &r2x12); len(got) != 2 || got[0].Text != "before" || got[1].Text != "after" || r2x12.Repetitions != 24 {
+			t.Errorf("2-gram x12: kept %+v, Repetitions=%d; want [before after], 24", got, r2x12.Repetitions)
 		}
 
-		var r3x8 GuardReport
-		if got := applyGuards(repeatPhrase([]string{"one", "two", "three"}, 8, 0, 200), 60_000, &r3x8); len(got) != 0 || r3x8.Repetitions != 24 {
-			t.Errorf("3-gram x8: kept %d, Repetitions=%d; want 0, 24", len(got), r3x8.Repetitions)
+		var r3x12 GuardReport
+		if got := applyGuards(repeatPhrase([]string{"one", "two", "three"}, 12, 0, 200), 60_000, &r3x12); len(got) != 0 || r3x12.Repetitions != 36 {
+			t.Errorf("3-gram x12: kept %d, Repetitions=%d; want 0, 36", len(got), r3x12.Repetitions)
 		}
 
-		// 2-gram x16 is also a 4-gram x8; each word must be counted once (32, not 64)
+		// 2-gram x24 is also a 4-gram x12; each word must be counted once (48, not 96)
 		// and merged into a single flagged span.
-		in2x16 := repeatPhrase([]string{"foo", "bar"}, 16, 1_000, 200)
-		kept, dropped, spans := dropRepetitions(in2x16)
-		if len(kept) != 0 || dropped != 32 || len(spans) != 1 {
-			t.Errorf("2-gram x16: kept %d, dropped=%d, spans=%v; want 0, 32, 1 span", len(kept), dropped, spans)
+		in2x24 := repeatPhrase([]string{"foo", "bar"}, 24, 1_000, 200)
+		kept, dropped, spans := dropRepetitions(in2x24)
+		if len(kept) != 0 || dropped != 48 || len(spans) != 1 {
+			t.Errorf("2-gram x24: kept %d, dropped=%d, spans=%v; want 0, 48, 1 span", len(kept), dropped, spans)
 		}
 	})
 
@@ -313,6 +329,115 @@ func TestApplyGuardsRepetitions(t *testing.T) {
 		var rScat GuardReport
 		if got := applyGuards(scattered, 60_000, &rScat); len(got) != 10 || rScat.Repetitions != 0 || rScat.BrokenTimes != 0 {
 			t.Errorf("10 scattered zero-dur: kept %d, report=%+v; want 10, Repetitions=0, BrokenTimes=0", len(got), rScat)
+		}
+	})
+}
+
+func TestApplyGuardsOverlappingDuplicates(t *testing.T) {
+	t.Run("5x overlapping identical word with 100 ms offset collapses to 1", func(t *testing.T) {
+		in := []Word{
+			{Text: "worse,", StartMs: 1_880_218, EndMs: 1_880_518},
+			{Text: "worse,", StartMs: 1_880_218, EndMs: 1_880_518},
+			{Text: "Worse", StartMs: 1_880_118, EndMs: 1_880_518},
+			{Text: "worse,", StartMs: 1_880_218, EndMs: 1_880_518},
+			{Text: "worse,", StartMs: 1_880_218, EndMs: 1_880_518},
+		}
+		var r GuardReport
+		got := applyGuards(in, 2_000_000, &r)
+		want := []Word{{Text: "Worse", StartMs: 1_880_118, EndMs: 1_880_518}}
+		if !slices.Equal(got, want) || r.Duplicates != 4 || r.Repetitions != 0 || !r.TooLittleText {
+			t.Errorf("got=%+v, report=%+v; want %+v, Duplicates=4, Repetitions=0, TooLittleText=true", got, r, want)
+		}
+	})
+
+	t.Run("3-word sentence repeated 4x with overlapping timestamps", func(t *testing.T) {
+		offsets := []int64{0, 0, 50, 0}
+		var in []Word
+		for i, off := range offsets {
+			in = append(in,
+				Word{Text: "it", StartMs: 1_000 + off, EndMs: 1_150},
+				Word{Text: "gets", StartMs: 1_150 + off, EndMs: 1_350},
+			)
+			wOff := int64(0)
+			if i == 3 {
+				wOff = -100 // 100 ms earlier than the other copies, consecutive after sort
+			}
+			in = append(in, Word{Text: "worse,", StartMs: 1_450 + wOff, EndMs: 1_750})
+		}
+		var r GuardReport
+		got := applyGuards(in, 60_000, &r)
+		want := []Word{
+			{Text: "it", StartMs: 1_000, EndMs: 1_150},
+			{Text: "gets", StartMs: 1_150, EndMs: 1_350},
+			{Text: "worse,", StartMs: 1_350, EndMs: 1_750},
+		}
+		if !slices.Equal(got, want) || r.Duplicates != 9 || r.Repetitions != 0 || r.TooLittleText {
+			t.Errorf("got=%+v, report=%+v; want %+v, Duplicates=9, Repetitions=0, TooLittleText=false", got, r, want)
+		}
+	})
+
+	t.Run("disjoint and touching repeats are kept", func(t *testing.T) {
+		// 50 ms gap between copies.
+		disjoint := []Word{
+			{Text: "move", StartMs: 1_000, EndMs: 1_150},
+			{Text: "move", StartMs: 1_200, EndMs: 1_350},
+			{Text: "move", StartMs: 1_400, EndMs: 1_550},
+			{Text: "move", StartMs: 1_600, EndMs: 1_750},
+			{Text: "move", StartMs: 1_800, EndMs: 1_950},
+		}
+		var rDis GuardReport
+		if got := applyGuards(disjoint, 60_000, &rDis); len(got) != 5 || rDis.Duplicates != 0 {
+			t.Errorf("disjoint 5x: kept %d, Duplicates=%d; want 5, 0", len(got), rDis.Duplicates)
+		}
+
+		// Touching back-to-back (b.StartMs == a.EndMs), including 80 ms start delta.
+		touching := []Word{
+			{Text: "move", StartMs: 1_000, EndMs: 1_080},
+			{Text: "move", StartMs: 1_080, EndMs: 1_160},
+			{Text: "move", StartMs: 1_160, EndMs: 1_310},
+			{Text: "move", StartMs: 1_310, EndMs: 1_460},
+			{Text: "move", StartMs: 1_460, EndMs: 1_610},
+		}
+		var rTouch GuardReport
+		if got := applyGuards(touching, 60_000, &rTouch); len(got) != 5 || rTouch.Duplicates != 0 {
+			t.Errorf("touching 5x: kept %d, Duplicates=%d; want 5, 0", len(got), rTouch.Duplicates)
+		}
+	})
+
+	t.Run("zero-duration, offset > 100 ms, different words, punctuation, and broken times", func(t *testing.T) {
+		in := []Word{
+			{Text: "hm", StartMs: 500, EndMs: 500},
+			{Text: "hm", StartMs: 500, EndMs: 500}, // zero-duration untouched
+			{Text: "far", StartMs: 1_000, EndMs: 1_500},
+			{Text: "far", StartMs: 1_101, EndMs: 1_500}, // 101 ms delta > overlapDuplicateMs
+			{Text: "left", StartMs: 2_000, EndMs: 2_300},
+			{Text: "right", StartMs: 2_000, EndMs: 2_300}, // cross-talk: different normalized words
+			{Text: "...", StartMs: 3_000, EndMs: 3_200},
+			{Text: "...", StartMs: 3_000, EndMs: 3_200}, // empty after normalizeWord
+		}
+		var r GuardReport
+		if got := applyGuards(in, 60_000, &r); len(got) != len(in) || r.Duplicates != 0 || r.BrokenTimes != 0 {
+			t.Errorf("got %d words, report=%+v; want %d, Duplicates=0, BrokenTimes=0", len(got), r, len(in))
+		}
+
+		// Comparisons anchor to the kept word so offsets do not chain indefinitely.
+		chain := []Word{
+			{Text: "go", StartMs: 1_000, EndMs: 1_300},
+			{Text: "go", StartMs: 1_080, EndMs: 1_380},
+			{Text: "go", StartMs: 1_160, EndMs: 1_460},
+		}
+		var rChain GuardReport
+		if got := applyGuards(chain, 60_000, &rChain); len(got) != 2 || rChain.Duplicates != 1 {
+			t.Errorf("chain: kept %+v, Duplicates=%d; want 2 words, 1", got, rChain.Duplicates)
+		}
+
+		// Direct call to dedupOverlappingWords leaves broken timestamps untouched.
+		broken := []Word{
+			{Text: "bad", StartMs: 1_000, EndMs: 5_000},
+			{Text: "bad", StartMs: 1_000, EndMs: 5_000},
+		}
+		if got, dropped := dedupOverlappingWords(broken); len(got) != 2 || dropped != 0 {
+			t.Errorf("broken: kept %d, dropped=%d; want 2, 0", len(got), dropped)
 		}
 	})
 }
