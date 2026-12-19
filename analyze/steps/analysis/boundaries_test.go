@@ -90,7 +90,7 @@ func TestBuildCandidates(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			// Pauses: 5000-6000 (midpoint 5500), 9000-9200 (below minGapMs), 12000-30000 (midpoint 21000).
-			got := buildCandidates(tc.cuts, tc.silences, utts, 300, 60000, FrameRate{})
+			got := buildCandidates(cutCandidates(tc.cuts), tc.silences, utts, 300, 60000, FrameRate{}, false, false)
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("buildCandidates(cuts=%v, silences=%v) = %v, want %v", tc.cuts, tc.silences, got, tc.want)
 			}
@@ -117,12 +117,67 @@ func TestBuildCandidatesCollapseAndQuantize(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := buildCandidates(tc.cuts, tc.silences, tc.utts, 300, 60_000, tc.fps)
+			got := buildCandidates(cutCandidates(tc.cuts), tc.silences, tc.utts, 300, 60_000, tc.fps, false, false)
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("buildCandidates(cuts=%v, silences=%v, fps=%v) = %v, want %v", tc.cuts, tc.silences, tc.fps, got, tc.want)
 			}
 		})
 	}
+}
+
+func TestBuildCandidatesTransitions(t *testing.T) {
+	utts := []Utterance{{StartMs: 2000, EndMs: 5000}, {StartMs: 6000, EndMs: 9000}} // pause 5000-6000
+
+	t.Run("speech toggle tags +speech and leaves gap/silence outside speech", func(t *testing.T) {
+		trans := []Candidate{{3000, KindCut}, {4000, KindDissolve}}
+		sils := []Interval{{3200, 3800}} // midpoint 3500 inside utterance
+		gotOn := buildCandidates(trans, sils, utts, 300, 60_000, FrameRate{}, true, true)
+		wantOn := []Candidate{{3000, "cut+speech"}, {4000, "dissolve+speech"}, {5500, KindGap}}
+		if !slices.Equal(gotOn, wantOn) {
+			t.Errorf("allowInSpeech=true: got %v, want %v", gotOn, wantOn)
+		}
+		gotOff := buildCandidates(trans, sils, utts, 300, 60_000, FrameRate{}, false, true)
+		wantOff := []Candidate{{5500, KindGap}}
+		if !slices.Equal(gotOff, wantOff) {
+			t.Errorf("allowInSpeech=false: got %v, want %v", gotOff, wantOff)
+		}
+		// 100 ms guard: 2100 ms is NOT strictly inside (2000+100, 5000-100).
+		gotEdge := buildCandidates([]Candidate{{2100, KindCut}, {2101, KindCut}}, nil, utts, 300, 60_000, FrameRate{}, false, true)
+		wantEdge := []Candidate{{2100, KindCut}, {5500, KindGap}}
+		if !slices.Equal(gotEdge, wantEdge) {
+			t.Errorf("100 ms guard: got %v, want %v", gotEdge, wantEdge)
+		}
+	})
+
+	t.Run("pause promotion keeps cut+gap over fade in same pause", func(t *testing.T) {
+		// Fade precedes cut by 300 ms inside the pause; both promote to +gap,
+		// then 500 ms collapse keeps cut+gap.
+		trans := []Candidate{{5200, KindFade}, {5500, KindCut}}
+		got := buildCandidates(trans, nil, utts, 300, 60_000, FrameRate{}, true, true)
+		want := []Candidate{{5500, KindCutGap}}
+		if !slices.Equal(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("promoteAllInPause=false preserves v1.2.0 single-promotion per pause", func(t *testing.T) {
+		longPause := []Utterance{{StartMs: 2000, EndMs: 5000}, {StartMs: 10000, EndMs: 12000}}
+		got := buildCandidates(cutCandidates([]int64{6000, 8000}), nil, longPause, 300, 60_000, FrameRate{}, false, false)
+		want := []Candidate{{6000, KindCutGap}, {8000, KindCut}}
+		if !slices.Equal(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("outside-speech transition beats inside-speech transition on collapse", func(t *testing.T) {
+		// 1950 is outside speech (fade); 2200 is inside speech (cut+speech), 250 ms later.
+		trans := []Candidate{{1950, KindFade}, {2200, KindCut}}
+		got := buildCandidates(trans, nil, utts, 300, 60_000, FrameRate{}, true, true)
+		want := []Candidate{{1950, KindFade}, {5500, KindGap}}
+		if !slices.Equal(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	})
 }
 
 func TestSnapBoundary(t *testing.T) {
@@ -142,9 +197,66 @@ func TestSnapBoundary(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			ms, kind, dist := snapBoundary(tc.ms, cands, tc.reach, tc.fps)
+			ms, kind, dist := snapBoundary(tc.ms, cands, tc.reach, tc.reach, tc.fps)
 			if ms != tc.wantMs || kind != tc.wantKind || dist != tc.wantDist {
 				t.Errorf("snapBoundary(%d, reach=%d) = (%d, %q, %d), want (%d, %q, %d)", tc.ms, tc.reach, ms, kind, dist, tc.wantMs, tc.wantKind, tc.wantDist)
+			}
+		})
+	}
+}
+
+func TestSnapBoundaryTransitions(t *testing.T) {
+	tests := []struct {
+		name     string
+		ms       int64
+		cands    []Candidate
+		transMs  int64
+		fallback int64
+		wantMs   int64
+		wantKind string
+		wantDist int64
+	}{
+		{
+			"dissolve at +4 s beats gap at +0.1 s",
+			10_000, []Candidate{{10_100, KindGap}, {14_000, KindDissolve}}, 5000, 1500,
+			14_000, KindDissolve, 4000,
+		},
+		{
+			"gap at +4 s is ignored past fallback reach",
+			10_000, []Candidate{{14_000, KindGap}}, 5000, 1500,
+			10_000, KindModel, 0,
+		},
+		{
+			"dissolve at +0.3 s beats strong cut at +4 s",
+			10_000, []Candidate{{10_300, KindDissolve}, {14_000, KindCut}}, 5000, 1500,
+			10_300, KindDissolve, 300,
+		},
+		{
+			"equal distance: cut beats dissolve even when later",
+			10_000, []Candidate{{9_000, KindDissolve}, {11_000, KindCut}}, 5000, 1500,
+			11_000, KindCut, 1000,
+		},
+		{
+			"equal distance: cut+gap beats cut",
+			10_000, []Candidate{{9_000, KindCut}, {11_000, KindCutGap}}, 5000, 1500,
+			11_000, KindCutGap, 1000,
+		},
+		{
+			"equal distance: cut beats cut+speech",
+			10_000, []Candidate{{9_000, "cut+speech"}, {11_000, KindCut}}, 5000, 1500,
+			11_000, KindCut, 1000,
+		},
+		{
+			"equal distance: fade beats cut+speech",
+			10_000, []Candidate{{9_000, "cut+speech"}, {11_000, KindFade}}, 5000, 1500,
+			11_000, KindFade, 1000,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ms, kind, dist := snapBoundary(tc.ms, tc.cands, tc.transMs, tc.fallback, FrameRate{})
+			if ms != tc.wantMs || kind != tc.wantKind || dist != tc.wantDist {
+				t.Errorf("snapBoundary(%d) = (%d, %q, %d), want (%d, %q, %d)", tc.ms, ms, kind, dist, tc.wantMs, tc.wantKind, tc.wantDist)
 			}
 		})
 	}

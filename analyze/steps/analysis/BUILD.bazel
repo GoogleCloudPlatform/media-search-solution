@@ -29,6 +29,7 @@ go_library(
         "shots.go",
         "transcript.go",
         "transcript_steps.go",
+        "transitions.go",
         "windowed_summary.go",
     ],
     importpath = "github.com/GoogleCloudPlatform/media-search-solution/analyze/steps/analysis",
@@ -61,6 +62,7 @@ go_test(
         "shots_test.go",
         "transcript_chunks_test.go",
         "transcript_test.go",
+        "transitions_test.go",
         "windowed_summary_test.go",
     ],
     data = [

@@ -20,20 +20,74 @@ package main
 import (
 	"math"
 	"sort"
+	"strings"
 )
 
-// Candidate kinds, best first. A boundary is snapped to the best kind within
-// reach, then the nearest of that kind.
+// Candidate kinds. A boundary snaps to the best tier within reach (transitions
+// first, then speech gaps, then silences), then nearest within that tier,
+// breaking equal-distance ties by tiePriority and then earlier time.
 const (
-	KindCutGap  = "cut+gap" // a shot cut inside a pause between utterances
-	KindCut     = "cut"     // a shot cut outside speech
-	KindGap     = "gap"     // midpoint of a pause between utterances
-	KindSilence = "silence" // midpoint of a detected silence
-	KindModel   = "model"   // no candidate in reach; model time kept
-	KindStart   = "start"   // first segment
+	KindCut      = "cut"      // a strong shot cut (> scene_threshold)
+	KindCutGap   = "cut+gap"  // a strong shot cut inside a pause between utterances
+	KindSoftCut  = "soft_cut" // a guarded soft cut (or step-classified gradual transition)
+	KindFade     = "fade"     // midpoint of a black/white fade or dip
+	KindDissolve = "dissolve" // alpha = 0.5 crossing of a gradual transition
+	KindGap      = "gap"      // midpoint of a pause between utterances
+	KindSilence  = "silence"  // midpoint of a detected silence
+	KindModel    = "model"    // no candidate in reach; model time kept
+	KindStart    = "start"    // first segment
+
+	suffixGap    = "+gap"
+	suffixSpeech = "+speech"
 )
 
-var kindPriority = map[string]int{KindCutGap: 0, KindCut: 0, KindGap: 1, KindSilence: 2, KindModel: 3}
+func baseKind(kind string) string {
+	return strings.TrimSuffix(strings.TrimSuffix(kind, suffixGap), suffixSpeech)
+}
+
+func kindInGap(kind string) string    { return baseKind(kind) + suffixGap }
+func kindInSpeech(kind string) string { return baseKind(kind) + suffixSpeech }
+
+// tierPriority groups candidate kinds into snapping tiers (smaller wins):
+// all visual transitions = 0, speech gap = 1, silence = 2, model = 3.
+func tierPriority(kind string) int {
+	switch baseKind(kind) {
+	case KindCut, KindSoftCut, KindFade, KindDissolve:
+		return 0
+	case KindGap:
+		return 1
+	case KindSilence:
+		return 2
+	default:
+		return 3
+	}
+}
+
+func isTransitionKind(kind string) bool { return tierPriority(kind) == 0 }
+
+// tiePriority ranks candidates within the same tier for 500 ms collapse and
+// equal-distance ties (smaller wins). The speech offset ensures +gap beats
+// plain of the same kind and any outside-speech transition beats an
+// inside-speech transition (+speech).
+func tiePriority(kind string) int {
+	offset := 1
+	switch {
+	case strings.HasSuffix(kind, suffixGap):
+		offset = 0
+	case strings.HasSuffix(kind, suffixSpeech):
+		offset = 5
+	}
+	switch baseKind(kind) {
+	case KindCut:
+		return offset
+	case KindSoftCut:
+		return 2 + offset
+	case KindFade, KindDissolve:
+		return 3 + offset
+	default:
+		return 10 + offset
+	}
+}
 
 // Candidate is a frame-aligned point where a segment may end without cutting speech.
 type Candidate struct {
@@ -57,15 +111,26 @@ func (f FrameRate) quantize(ms int64) int64 {
 	return int64(math.Round(frame * float64(f.Den) * 1000 / float64(f.Num)))
 }
 
-// buildCandidates merges cuts outside speech, pauses between utterances and
-// silences into one sorted list, quantized to frames. Points within 500 ms of
-// each other collapse to the best kind. Candidates within 1 s of either end are dropped.
-func buildCandidates(cuts []int64, silences []Interval, utts []Utterance, minGapMs, durationMs int64, fps FrameRate) []Candidate {
+// buildCandidates merges visual transitions, pauses between utterances and
+// silences into one sorted list, quantized to frames. Transitions inside an
+// utterance (100 ms guard) are dropped unless allowInSpeech is true, in which
+// case they are tagged "+speech". Inside each pause of at least minGapMs,
+// transitions are promoted to "<base>+gap" (all of them when promoteAllInPause
+// is true so a weaker transition cannot mask a stronger one; only the first
+// otherwise, matching the pre-transition-snapping behaviour); pauses with no
+// transition emit their midpoint as KindGap. Points within 500 ms of each other
+// collapse to the best kind. Candidates within 1 s of either end are dropped.
+func buildCandidates(transitions []Candidate, silences []Interval, utts []Utterance, minGapMs, durationMs int64, fps FrameRate, allowInSpeech, promoteAllInPause bool) []Candidate {
 	var raw []Candidate
-	for _, c := range cuts {
-		if !insideUtterance(c, utts, 100) {
-			raw = append(raw, Candidate{c, KindCut})
+	for _, t := range transitions {
+		base := baseKind(t.Kind)
+		if insideUtterance(t.Ms, utts, 100) {
+			if allowInSpeech {
+				raw = append(raw, Candidate{t.Ms, kindInSpeech(base)})
+			}
+			continue
 		}
+		raw = append(raw, Candidate{t.Ms, base})
 	}
 	for i := 1; i < len(utts); i++ {
 		a, b := utts[i-1], utts[i]
@@ -73,11 +138,13 @@ func buildCandidates(cuts []int64, silences []Interval, utts []Utterance, minGap
 			continue
 		}
 		found := false
-		for _, c := range cuts {
-			if c >= a.EndMs && c <= b.StartMs {
-				raw = append(raw, Candidate{c, KindCutGap})
+		for _, t := range transitions {
+			if t.Ms >= a.EndMs && t.Ms <= b.StartMs {
+				raw = append(raw, Candidate{t.Ms, kindInGap(t.Kind)})
 				found = true
-				break
+				if !promoteAllInPause {
+					break
+				}
 			}
 		}
 		if !found {
@@ -100,8 +167,7 @@ func buildCandidates(cuts []int64, silences []Interval, utts []Utterance, minGap
 			continue
 		}
 		if n := len(out); n > 0 && c.Ms-out[n-1].Ms < 500 {
-			// Keep the best kind; a cut inside a pause beats a plain cut at the same point.
-			if kindPriority[c.Kind] < kindPriority[out[n-1].Kind] || (c.Kind == KindCutGap && out[n-1].Kind != KindCutGap) {
+			if betterCandidate(c, out[n-1]) {
 				out[n-1] = c
 			}
 			continue
@@ -109,6 +175,13 @@ func buildCandidates(cuts []int64, silences []Interval, utts []Utterance, minGap
 		out = append(out, c)
 	}
 	return out
+}
+
+func betterCandidate(a, b Candidate) bool {
+	if pa, pb := tierPriority(a.Kind), tierPriority(b.Kind); pa != pb {
+		return pa < pb
+	}
+	return tiePriority(a.Kind) < tiePriority(b.Kind)
 }
 
 // Window is one summary-model call: [StartSec, EndSec) of the media, with
@@ -162,13 +235,24 @@ type Boundary struct {
 	SnapDist int64  // how far it moved
 }
 
-// snapBoundary moves ms to the best candidate within reachMs (best kind first,
-// then nearest); without one it keeps ms quantized to a frame.
-func snapBoundary(ms int64, cands []Candidate, reachMs int64, fps FrameRate) (int64, string, int64) {
-	lo := sort.Search(len(cands), func(i int) bool { return cands[i].Ms >= ms-reachMs })
+// snapBoundary moves ms to the best candidate in reach: transitions use
+// transitionReachMs and fallbacks (gap, silence) use fallbackReachMs. Best tier
+// wins first, then nearest within that tier, breaking equal-distance ties by
+// tiePriority and then earlier time. Without one it keeps ms quantized.
+func snapBoundary(ms int64, cands []Candidate, transitionReachMs, fallbackReachMs int64, fps FrameRate) (int64, string, int64) {
+	maxReach := max(transitionReachMs, fallbackReachMs)
+	lo := sort.Search(len(cands), func(i int) bool { return cands[i].Ms >= ms-maxReach })
 	best := -1
-	for i := lo; i < len(cands) && cands[i].Ms <= ms+reachMs; i++ {
-		if best < 0 || closerToBest(cands[i], cands[best], ms) {
+	for i := lo; i < len(cands) && cands[i].Ms <= ms+maxReach; i++ {
+		c := cands[i]
+		reach := fallbackReachMs
+		if isTransitionKind(c.Kind) {
+			reach = transitionReachMs
+		}
+		if abs64(c.Ms-ms) > reach {
+			continue
+		}
+		if best < 0 || closerToBest(c, cands[best], ms) {
 			best = i
 		}
 	}
@@ -180,21 +264,26 @@ func snapBoundary(ms int64, cands []Candidate, reachMs int64, fps FrameRate) (in
 }
 
 // closerToBest reports whether candidate a beats b as a snap target for ms:
-// a better kind first, then a smaller distance.
+// a better tier first, then a smaller distance, then a better tiePriority.
 func closerToBest(a, b Candidate, ms int64) bool {
-	pa, pb := kindPriority[a.Kind], kindPriority[b.Kind]
-	if pa != pb {
+	if pa, pb := tierPriority(a.Kind), tierPriority(b.Kind); pa != pb {
 		return pa < pb
 	}
-	return abs64(a.Ms-ms) < abs64(b.Ms-ms)
+	if da, db := abs64(a.Ms-ms), abs64(b.Ms-ms); da != db {
+		return da < db
+	}
+	return tiePriority(a.Kind) < tiePriority(b.Kind)
 }
 
 // better reports whether a is a better-placed boundary than b.
 func better(a, b Boundary) bool {
-	if kindPriority[a.Kind] != kindPriority[b.Kind] {
-		return kindPriority[a.Kind] < kindPriority[b.Kind]
+	if pa, pb := tierPriority(a.Kind), tierPriority(b.Kind); pa != pb {
+		return pa < pb
 	}
-	return a.SnapDist < b.SnapDist
+	if a.SnapDist != b.SnapDist {
+		return a.SnapDist < b.SnapDist
+	}
+	return tiePriority(a.Kind) < tiePriority(b.Kind)
 }
 
 // mergeBoundaries sorts snapped boundaries, collapses duplicates, merges
