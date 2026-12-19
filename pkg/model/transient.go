@@ -50,7 +50,23 @@ type MediaSummary struct {
 	SegmentTimeStamps []*TimeSpan   `json:"segment_time_stamps,omitempty"`
 }
 
+// ShotListMatch records a single search list in which a shot ranked.
+type ShotListMatch struct {
+	List string `json:"list"`
+	Rank int    `json:"rank"`
+}
+
+// MatchedShot identifies a shot within a matched segment and the search lists
+// that matched it.
+type MatchedShot struct {
+	ShotIndex int             `json:"shot_index"`
+	StartMs   int64           `json:"start_ms"`
+	EndMs     int64           `json:"end_ms"`
+	Matches   []ShotListMatch `json:"matches"`
+}
+
 type SegmentMatchResult struct {
-	MediaId        string `json:"media_id" bigquery:"media_id"`
-	SequenceNumber int    `json:"sequence_number" bigquery:"sequence_number"`
+	MediaId        string         `json:"media_id" bigquery:"media_id"`
+	SequenceNumber int            `json:"sequence_number" bigquery:"sequence_number"`
+	MatchedShots   []*MatchedShot `json:"matched_shots,omitempty" bigquery:"-"`
 }

@@ -46,9 +46,10 @@ var DefaultSafetySettings = []*genai.SafetySetting{
 
 // BigQueryDataSource represents the configuration for a BigQuery data source.
 type BigQueryDataSource struct {
-	DatasetName    string `toml:"dataset"`         // The name of the BigQuery dataset.
-	MediaTable     string `toml:"media_table"`     // The name of the BigQuery table containing media information.
-	EmbeddingTable string `toml:"embedding_table"` // The name of the BigQuery table containing embedding vectors.
+	DatasetName        string `toml:"dataset"`              // The name of the BigQuery dataset.
+	MediaTable         string `toml:"media_table"`          // The name of the BigQuery table containing media information.
+	EmbeddingTable     string `toml:"embedding_table"`      // The name of the BigQuery table containing embedding vectors.
+	ShotEmbeddingTable string `toml:"shot_embedding_table"` // The name of the BigQuery table containing shot embedding vectors.
 }
 
 // PromptTemplates holds the templates for different types of prompts.
@@ -228,6 +229,20 @@ type Shots struct {
 	MotionNeighbours int     `toml:"motion_neighbours"`
 	MotionWindowMs   int     `toml:"motion_window_ms"`
 	MotionScore      float64 `toml:"motion_score"`
+	// Embed generates text and visual embeddings for each shot during the
+	// embedding step and stores them in big_query_data_source.shot_embedding_table.
+	// Requires Enabled, windowed segmentation, and a configured shot embedding
+	// table; defaults to false when omitted.
+	Embed bool `toml:"embed"`
+	// VisualEmbedding controls how each shot is embedded visually: "frames"
+	// (first, middle, and last frame; default when empty), "video" (clipped
+	// video range via VideoMetadata), or "none".
+	VisualEmbedding string `toml:"visual_embedding"`
+	// MaxVideoEmbedSeconds caps the duration embedded per shot in "video" mode
+	// (default 120 when <= 0).
+	MaxVideoEmbedSeconds int `toml:"max_video_embed_seconds"`
+	// EmbedConcurrency limits parallel shot-embedding requests (default 8 when <= 0).
+	EmbedConcurrency int `toml:"embed_concurrency"`
 }
 
 // Config represents the overall configuration for the application.

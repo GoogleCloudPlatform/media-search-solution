@@ -17,6 +17,7 @@
 package model
 
 import (
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -101,6 +102,9 @@ type Segment struct {
 	Transcript string `json:"transcript,omitempty" bigquery:"transcript"`
 	// Shots holds the detected shots inside this segment when shot descriptions were stored.
 	Shots []*Shot `json:"shots,omitempty" bigquery:"shots"`
+	// MatchedShots lists the shots in this segment that matched a search query.
+	// It is populated by the API server and never persisted to BigQuery.
+	MatchedShots []*MatchedShot `json:"matched_shots,omitempty" bigquery:"-"`
 }
 
 // Shot is one shot inside a segment, combining detected timing and transitions
@@ -138,6 +142,61 @@ type CastDialog struct {
 type SegmentEmbedding struct {
 	Id             string    `json:"id" bigquery:"media_id"`
 	SequenceNumber int       `json:"sequence_number" bigquery:"sequence_number"`
+	ModelName      string    `json:"model_name" bigquery:"model_name"`
+	Embeddings     []float64 `json:"embeddings" bigquery:"embeddings"`
+}
+
+// FormatShotEmbedText combines a shot's trimmed description, people, and
+// on-screen text into the text embedded for shot-level search. It returns an
+// empty string when all three are blank.
+func FormatShotEmbedText(sh *Shot) string {
+	if sh == nil {
+		return ""
+	}
+	var parts []string
+	if d := strings.TrimSpace(sh.Description); d != "" {
+		parts = append(parts, d)
+	}
+	var people []string
+	for _, p := range sh.People {
+		if t := strings.TrimSpace(p); t != "" {
+			people = append(people, t)
+		}
+	}
+	if len(people) > 0 {
+		parts = append(parts, "People: "+strings.Join(people, ", "))
+	}
+	if ost := strings.TrimSpace(sh.OnScreenText); ost != "" {
+		parts = append(parts, "On-screen text: "+ost)
+	}
+	return strings.Join(parts, "\n")
+}
+
+// Shot embedding kind values stored in shot_embeddings.kind.
+const (
+	ShotEmbeddingKindText        = "text"
+	ShotEmbeddingKindFrameFirst  = "frame_first"
+	ShotEmbeddingKindFrameMiddle = "frame_middle"
+	ShotEmbeddingKindFrameLast   = "frame_last"
+	ShotEmbeddingKindVideo       = "video"
+)
+
+// VisualShotEmbeddingKinds returns the four visual shot embedding kinds.
+func VisualShotEmbeddingKinds() []string {
+	return []string{
+		ShotEmbeddingKindFrameFirst,
+		ShotEmbeddingKindFrameMiddle,
+		ShotEmbeddingKindFrameLast,
+		ShotEmbeddingKindVideo,
+	}
+}
+
+// ShotEmbedding captures a text or visual embedding for one shot inside a segment.
+type ShotEmbedding struct {
+	MediaId        string    `json:"media_id" bigquery:"media_id"`
+	SequenceNumber int       `json:"sequence_number" bigquery:"sequence_number"`
+	ShotIndex      int       `json:"shot_index" bigquery:"shot_index"`
+	Kind           string    `json:"kind" bigquery:"kind"`
 	ModelName      string    `json:"model_name" bigquery:"model_name"`
 	Embeddings     []float64 `json:"embeddings" bigquery:"embeddings"`
 }
