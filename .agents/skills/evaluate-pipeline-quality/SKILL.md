@@ -1,0 +1,93 @@
+---
+name: evaluate-pipeline-quality
+description: Runs a regression round of the media-search ingestion pipeline on the open reference corpus (test/corpus) and reports it against a baseline round. Use when a PR, release or configuration change needs validating at scale, or when someone asks whether transcript, segment or search quality regressed. Don't use to debug a single failed file or to deploy or upgrade the pipeline.
+---
+
+# Evaluate pipeline quality
+
+Test a change on a fixed reference corpus and report it against a baseline, so every PR and release is judged on the
+same files, the same pacing and the same checks.
+
+A **round** copies one corpus set into the deployment's high-res bucket under fresh object names
+(`<file stem><suffix>.<extension>`, for example `doa_1949_ia__pr51.mp4`; the copy keeps the source's extension, and the
+proxy and every stored result use `<file stem><suffix>.mp4`). The pipeline processes each file as usual. The
+scripts then score the round from what the pipeline stored, compare it with a baseline round, and the agent writes the
+report.
+
+## Before you start
+
+- **A deployed pipeline** (see the README's deployment guide). The scripts read `project_id`, `high_res_bucket` and
+  `low_res_bucket` from `terraform -chdir=build/terraform output`, or from the `PROJECT`, `HIRES` and `LOWRES`
+  environment variables.
+- **The corpus in your own bucket.** Fetch it once with `test/corpus/get_open_corpus.sh` into
+  `gs://<your-bucket>/open_corpus_v2/`. It downloads every file from its public source and checks its SHA-256, so every
+  test bed runs on identical bytes. Nothing is re-hosted.
+- **A baseline round** of the same corpus version that has this round's files (the same set, or a `release` round),
+  scored with `scripts/score_round.py`. If there is none, this round becomes the baseline; say so in the report.
+  Rounds of corpus v1 (`test/corpus/open_corpus_v1.csv`) aren't baselines for v2 rounds; to re-score one, pass the v1
+  manifest (`MANIFEST=` for `run_round.sh`, `--manifest` for `score_round.py`).
+- **Tools:** `gcloud`, `bq` and `python3`, authenticated to the project.
+
+## Procedure
+
+1. **Plan the round.** Pick the set (`smoke`: 1 file; `pr`: 15 short files, 44 min; `release`: all 30, 11.56 h) and a
+   suffix that has never been used, for example `__pr51`. Run:
+
+   ```bash
+   SOURCE=gs://<your-bucket>/open_corpus_v2 SET=pr SUFFIX=__pr51 bash scripts/run_round.sh plan
+   ```
+
+   It lists the files, the media minutes and an estimated cost and duration.
+2. **Ask for approval.** Show the plan and the estimated cost to the person who asked, and wait for an explicit yes.
+   A release round costs about USD 21 at list price; never start one unasked.
+3. **Check, then copy.** `run_round.sh preflight` checks that the buckets exist, the corpus files are in `SOURCE` with
+   the pinned sizes, and no object with the suffix exists yet. `run_round.sh copy` then copies the files, 45 s apart
+   for files under 20 minutes and 60 s apart for longer ones, and writes `round_<suffix>.tsv`.
+4. **Watch.** `run_round.sh status` lists the analysis job's executions for the round (running, succeeded, failed,
+   task retries). Check every 10–15 minutes until all files are done. Long films can take over an hour; a file still
+   running near the job's task timeout is itself a finding.
+5. **Score.** `python3 scripts/score_round.py --suffix __pr51 --since <first copy time>` reads the BigQuery rows, the
+   stored transcripts, the low-res object metadata, the job executions, the job logs and the Vertex AI token counts,
+   and writes `results_<suffix>.json`. A check that can't be evaluated is reported as `no data`, never as a pass.
+6. **Compare.** `python3 scripts/compare_rounds.py results_<baseline>.json results_<suffix>.json` lines the two rounds
+   up per file and per check, and flags regressions.
+7. **Report.** Fill in `references/report_template.md`: the at-a-glance table first, then the regressions, per-file
+   deltas, issues and cost. Quote numbers from the script output; don't estimate them.
+
+## What gets scored
+
+| Area | Measures | Pass rule |
+| --- | --- | --- |
+| Transcripts | status and coverage per file, unchecked spans and seconds, words | Every speech file `ok` at coverage 1.0, with no unchecked spans |
+| Segment integrity | millisecond times, first start at 0, no gaps or overlaps, last end at the probed duration | No integrity errors |
+| Segmentation quality | boundaries inside an utterance, snap sources, cut share on many-shot clips | Inside-speech share 10% or less, and no higher than the baseline |
+| Robustness | files without audio, very short files, unusual frame rates (frame rate stored as probed) | Job succeeds; at least one valid segment |
+| Content type | detected category against the manifest's `category` | Matches |
+| Reliability | job minutes, task retries, 429s, failed re-requests, missing chunks, exits | No lost files; no file near the task timeout |
+| Cost | input and output tokens per model from Cloud Monitoring, at list price, and cost per media minute | Within about 20% of the baseline |
+
+Search probes (`test/corpus/search_probes_open_v2.csv`) are scored by hand for now: the search API doesn't return a
+distance yet, so thresholds and negative controls can't be checked automatically.
+
+## Pitfalls
+
+- **Reusing object names skips work.** Each pipeline step stores its state on the object, so a re-uploaded name resumes
+  from finished steps. Always use a fresh suffix.
+- **Load causes 429s.** Copy at the pacing above; more parallel files means more rate limiting in transcription.
+  Report 429s and task retries rather than hiding them.
+- **Compare like with like.** Only compare rounds of the same corpus version, set and pacing. Mention any change to
+  the deployment between the two rounds (image digest, `.env.toml`).
+- **Prices change.** The cost script uses the list prices in its `PRICES` table; confirm them against the pricing page
+  or billing before quoting a cost.
+- **Clean up only when asked.** The round's objects and BigQuery rows stay in the deployment. Removing them uses the
+  README's cleanup script and needs the person's approval.
+
+## Output
+
+A short report for the PR or release, in the shape of `references/report_template.md`, plus the
+`results_<suffix>.json` and comparison JSON it was built from.
+
+## Done when
+
+The report's numbers come from the scripts, every check has a status (pass, fail or no data), regressions against the
+baseline are listed with the files involved, and the verdict follows from the table.

@@ -8,3 +8,4 @@ app.log
 .aspect/**
 configs/.env.local.toml
 web/apps/media-search/package-lock.json
+__pycache__/
