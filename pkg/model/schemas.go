@@ -76,3 +76,75 @@ func NewSegmentExtractorSchema() *genai.Schema {
 		Required: []string{"sequence", "start", "end", "script"},
 	}
 }
+
+// NewSegmentExtractorWithShotsSchema extends the segment extractor response
+// schema with per-shot descriptions and nullable MovieLabs Creative Vocabulary
+// shot-grammar enums (null when no allowed term fits).
+func NewSegmentExtractorWithShotsSchema() *genai.Schema {
+	return &genai.Schema{
+		Type: "object",
+		Properties: map[string]*genai.Schema{
+			"sequence": {Type: "integer"},
+			"start":    {Type: "string"},
+			"end":      {Type: "string"},
+			"script":   {Type: "string"},
+			"shots": {
+				Type: "array",
+				Items: &genai.Schema{
+					Type: "object",
+					Properties: map[string]*genai.Schema{
+						"index":       {Type: "integer"},
+						"description": {Type: "string"},
+						"shot_size": {
+							Type:     "string",
+							Nullable: genai.Ptr(true),
+							Enum:     ShotSizeValues(),
+						},
+						"camera_angle": {
+							Type:     "string",
+							Nullable: genai.Ptr(true),
+							Enum:     CameraAngleValues(),
+						},
+						"camera_movement": {
+							Type:     "string",
+							Nullable: genai.Ptr(true),
+							Enum:     CameraMovementValues(),
+						},
+						"on_screen_text":        {Type: "string"},
+						"people":                {Type: "array", Items: &genai.Schema{Type: "string"}},
+						"inferred_names":        {Type: "array", Items: &genai.Schema{Type: "string"}},
+						"same_shot_as_previous": {Type: "boolean"},
+						"missed_transitions": {
+							Type: "array",
+							Items: &genai.Schema{
+								Type: "object",
+								Properties: map[string]*genai.Schema{
+									"offset_s": {Type: "number"},
+									"type": {
+										Type: "string",
+										Enum: []string{"CUT", "DISSOLVE", "FADE", "WIPE", "OTHER"},
+									},
+									"note": {Type: "string", Nullable: genai.Ptr(true)},
+								},
+								Required: []string{"offset_s", "type"},
+							},
+						},
+					},
+					Required: []string{
+						"index",
+						"description",
+						"shot_size",
+						"camera_angle",
+						"camera_movement",
+						"on_screen_text",
+						"people",
+						"inferred_names",
+						"same_shot_as_previous",
+						"missed_transitions",
+					},
+				},
+			},
+		},
+		Required: []string{"sequence", "start", "end", "script", "shots"},
+	}
+}

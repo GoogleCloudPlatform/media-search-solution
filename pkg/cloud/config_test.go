@@ -143,3 +143,29 @@ func deref(b *bool) any {
 	}
 	return *b
 }
+
+func TestShotsDescribe(t *testing.T) {
+	tests := []struct {
+		name  string
+		files []string
+		want  bool
+	}{
+		{"omitted defaults to false", []string{"[shots]\nenabled = true\n"}, false},
+		{"explicit true", []string{"[shots]\nenabled = true\ndescribe = true\n"}, true},
+		{"overlay turns it off", []string{"[shots]\ndescribe = true\n", "[shots]\ndescribe = false\n"}, false},
+		{"overlay without key keeps base value", []string{"[shots]\ndescribe = true\n", "[shots]\nenabled = true\n"}, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := NewConfig()
+			for _, f := range tc.files {
+				if _, err := toml.Decode(f, cfg); err != nil {
+					t.Fatalf("toml.Decode(%q) error: %v", f, err)
+				}
+			}
+			if cfg.Shots.Describe != tc.want {
+				t.Errorf("Shots.Describe = %v, want %v", cfg.Shots.Describe, tc.want)
+			}
+		})
+	}
+}

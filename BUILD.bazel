@@ -21,6 +21,11 @@ load("//:build/copy_file_groups.bzl", "copy_file_groups")
 gazelle(name = "gazelle")
 # gazelle:prefix github.com/GoogleCloudPlatform/media-search-solution
 
+exports_files(
+    ["build/terraform/modules/bigquery/main.tf"],
+    visibility = ["//test/model:__pkg__"],
+)
+
 config_setting(
     name = "linux_x86_64",
     constraint_values = [

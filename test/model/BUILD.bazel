@@ -20,6 +20,7 @@ go_test(
     name = "model_test",
     srcs = ["persistent_test.go"],
     data = [
+        "//:build/terraform/modules/bigquery/main.tf",
         "//configs:.env.test.toml",
         "//configs:.env.toml",
     ],
@@ -28,5 +29,7 @@ go_test(
         "//pkg/model",
         "@com_github_google_uuid//:uuid",
         "@com_github_stretchr_testify//assert",
+        "@com_google_cloud_go_bigquery//:bigquery",
+        "@org_golang_google_api//option",
     ],
 )

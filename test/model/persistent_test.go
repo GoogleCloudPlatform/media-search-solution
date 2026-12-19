@@ -17,12 +17,22 @@
 package model_test
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/bigquery"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/api/option"
 )
 
 func TestNewMedia(t *testing.T) {
@@ -49,4 +59,331 @@ func TestNewSegmentEmbedding(t *testing.T) {
 	assert.Equal(t, sequenceNumber, embedding.SequenceNumber)
 	assert.Equal(t, modelName, embedding.ModelName)
 	assert.Equal(t, 0, len(embedding.Embeddings))
+}
+
+func loadTerraformMediaSchema(t *testing.T) bigquery.Schema {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tfPath string
+	for {
+		cand := filepath.Join(dir, "build", "terraform", "modules", "bigquery", "main.tf")
+		if _, err := os.Stat(cand); err == nil {
+			tfPath = cand
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatal("could not locate build/terraform/modules/bigquery/main.tf")
+		}
+		dir = parent
+	}
+	raw, err := os.ReadFile(tfPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	re := regexp.MustCompile(`(?s)resource\s+"google_bigquery_table"\s+"media_ds_media"\s*\{.*?schema\s*=\s*<<EOF\n(.*?)\nEOF`)
+	m := re.FindSubmatch(raw)
+	if m == nil {
+		t.Fatalf("could not extract media_ds_media schema heredoc from %s", tfPath)
+	}
+	schema, err := bigquery.SchemaFromJSON(m[1])
+	if err != nil {
+		t.Fatalf("SchemaFromJSON(media_ds_media) failed: %v", err)
+	}
+	return schema
+}
+
+func assertSchemaCovers(t *testing.T, prefix string, inferred, actual bigquery.Schema) {
+	t.Helper()
+	byName := make(map[string]*bigquery.FieldSchema, len(actual))
+	for _, f := range actual {
+		byName[f.Name] = f
+	}
+	for _, want := range inferred {
+		path := want.Name
+		if prefix != "" {
+			path = prefix + "." + want.Name
+		}
+		got, ok := byName[want.Name]
+		if !ok {
+			t.Errorf("Terraform media_ds_media schema missing field %s", path)
+			continue
+		}
+		if got.Type != want.Type {
+			t.Errorf("field %s type = %s, want %s", path, got.Type, want.Type)
+		}
+		if got.Repeated != want.Repeated {
+			t.Errorf("field %s repeated = %v, want %v", path, got.Repeated, want.Repeated)
+		}
+		if want.Type == bigquery.RecordFieldType {
+			assertSchemaCovers(t, path, want.Schema, got.Schema)
+		}
+	}
+}
+
+func TestMediaBigQuerySchemaMatchesModel(t *testing.T) {
+	tfSchema := loadTerraformMediaSchema(t)
+	inferred, err := bigquery.InferSchema(model.Media{})
+	if err != nil {
+		t.Fatalf("InferSchema(model.Media{}) failed: %v", err)
+	}
+	assertSchemaCovers(t, "", inferred, tfSchema)
+
+	top := make(map[string]*bigquery.FieldSchema, len(tfSchema))
+	for _, f := range tfSchema {
+		top[f.Name] = f
+	}
+	vocab, ok := top["shot_grammar_vocab"]
+	if !ok {
+		t.Fatal("missing top-level shot_grammar_vocab field")
+	}
+	assert.Equal(t, bigquery.StringFieldType, vocab.Type)
+	assert.False(t, vocab.Repeated)
+	assert.False(t, vocab.Required)
+
+	segs, ok := top["segments"]
+	if !ok {
+		t.Fatal("missing segments field")
+	}
+	var shotsField *bigquery.FieldSchema
+	for _, f := range segs.Schema {
+		if f.Name == "shots" {
+			shotsField = f
+			break
+		}
+	}
+	if shotsField == nil {
+		t.Fatal("missing segments.shots field")
+	}
+	assert.Equal(t, bigquery.RecordFieldType, shotsField.Type)
+	assert.True(t, shotsField.Repeated)
+
+	wantShots := map[string]struct {
+		typ      bigquery.FieldType
+		repeated bool
+	}{
+		"index":                 {bigquery.IntegerFieldType, false},
+		"start_ms":              {bigquery.IntegerFieldType, false},
+		"end_ms":                {bigquery.IntegerFieldType, false},
+		"transition_in":         {bigquery.StringFieldType, false},
+		"transition_out":        {bigquery.StringFieldType, false},
+		"transition_in_reason":  {bigquery.StringFieldType, false},
+		"transition_out_reason": {bigquery.StringFieldType, false},
+		"description":           {bigquery.StringFieldType, false},
+		"shot_size":             {bigquery.StringFieldType, false},
+		"camera_angle":          {bigquery.StringFieldType, false},
+		"camera_movement":       {bigquery.StringFieldType, false},
+		"on_screen_text":        {bigquery.StringFieldType, false},
+		"people":                {bigquery.StringFieldType, true},
+		"inferred_names":        {bigquery.StringFieldType, true},
+	}
+	assert.Len(t, shotsField.Schema, len(wantShots))
+	for _, f := range shotsField.Schema {
+		want, ok := wantShots[f.Name]
+		if !ok {
+			t.Errorf("unexpected segments.shots field %q", f.Name)
+			continue
+		}
+		assert.Equal(t, want.typ, f.Type, "segments.shots.%s type", f.Name)
+		assert.Equal(t, want.repeated, f.Repeated, "segments.shots.%s repeated", f.Name)
+		assert.False(t, f.Required, "segments.shots.%s must not be REQUIRED", f.Name)
+	}
+
+	// Verify StructSaver encodes both populated and legacy (no-shots) rows against the schema.
+	withShots := &model.Media{
+		Id:               "m1",
+		CreateDate:       time.Unix(1700000000, 0).UTC(),
+		Title:            "Sample",
+		Category:         "movie",
+		Summary:          "Summary",
+		MediaUrl:         "gs://bucket/sample.mp4",
+		ShotGrammarVocab: model.ShotGrammarVocabVersion,
+		Segments: []*model.Segment{{
+			SequenceNumber: 1,
+			Start:          "00:00:00",
+			End:            "00:00:05",
+			Script:         "A street at dawn.",
+			StartMs:        0,
+			EndMs:          5000,
+			Shots: []*model.Shot{{
+				Index:          1,
+				StartMs:        0,
+				EndMs:          5000,
+				TransitionIn:   "start",
+				TransitionOut:  "end",
+				Description:    "Empty street at sunrise.",
+				ShotSize:       "Wide Shot",
+				CameraAngle:    "Eye Level",
+				CameraMovement: "Static Shot",
+				People:         []string{"a pedestrian"},
+				InferredNames:  []string{},
+			}},
+		}},
+	}
+	if _, _, err := (&bigquery.StructSaver{Struct: withShots, Schema: tfSchema}).Save(); err != nil {
+		t.Fatalf("StructSaver.Save(withShots) failed: %v", err)
+	}
+
+	withoutShots := &model.Media{
+		Id:         "m0",
+		CreateDate: time.Unix(1700000000, 0).UTC(),
+		Title:      "Legacy",
+		Category:   "movie",
+		Summary:    "Summary",
+		MediaUrl:   "gs://bucket/legacy.mp4",
+		Segments: []*model.Segment{{
+			SequenceNumber: 1,
+			Start:          "00:00:00",
+			End:            "00:00:05",
+			Script:         "Old row.",
+		}},
+	}
+	if _, _, err := (&bigquery.StructSaver{Struct: withoutShots, Schema: tfSchema}).Save(); err != nil {
+		t.Fatalf("StructSaver.Save(withoutShots) failed: %v", err)
+	}
+}
+
+func TestMediaOldRowDecodesWithoutShots(t *testing.T) {
+	// JSON decode of an older row missing shot_grammar_vocab and segments.shots.
+	legacyJSON := `{"id":"m0","title":"Legacy","category":"movie","summary":"S","media_url":"gs://b/v.mp4","segments":[{"sequence":1,"start":"00:00:00","end":"00:00:05","script":"Old script"}]}`
+	var fromJSON model.Media
+	if err := json.Unmarshal([]byte(legacyJSON), &fromJSON); err != nil {
+		t.Fatalf("json.Unmarshal legacy row failed: %v", err)
+	}
+	assert.Empty(t, fromJSON.ShotGrammarVocab)
+	assert.Len(t, fromJSON.Segments, 1)
+	assert.Nil(t, fromJSON.Segments[0].Shots)
+
+	// BigQuery RowIterator decode of: (1) a legacy row with NULL shot_grammar_vocab
+	// and empty repeated shots (scanned via NullString shadow, as in MediaService.Get),
+	// and (2) a new row with shot_grammar_vocab populated and empty repeated shots.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/queries") {
+			_, _ = w.Write([]byte(`{
+				"jobComplete": true,
+				"jobReference": {"projectId": "p", "jobId": "j1"},
+				"totalRows": "2",
+				"schema": {"fields": [
+					{"name": "id", "type": "STRING", "mode": "REQUIRED"},
+					{"name": "title", "type": "STRING", "mode": "REQUIRED"},
+					{"name": "segments", "type": "RECORD", "mode": "REPEATED", "fields": [
+						{"name": "sequence", "type": "INTEGER", "mode": "REQUIRED"},
+						{"name": "script", "type": "STRING", "mode": "NULLABLE"},
+						{"name": "shots", "type": "RECORD", "mode": "REPEATED", "fields": [
+							{"name": "index", "type": "INTEGER", "mode": "NULLABLE"}
+						]}
+					]},
+					{"name": "shot_grammar_vocab", "type": "STRING", "mode": "NULLABLE"}
+				]},
+				"rows": [
+					{"f": [
+						{"v": "old-1"},
+						{"v": "Old Row"},
+						{"v": [{"v": {"f": [{"v": "1"}, {"v": "Hello"}, {"v": []}]}}]},
+						{"v": null}
+					]},
+					{"f": [
+						{"v": "new-1"},
+						{"v": "New Row"},
+						{"v": [{"v": {"f": [{"v": "1"}, {"v": "World"}, {"v": []}]}}]},
+						{"v": "` + model.ShotGrammarVocabVersion + `"}
+					]}
+				]
+			}`))
+			return
+		}
+		http.Error(w, "unexpected request: "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	client, err := bigquery.NewClient(ctx, "p",
+		option.WithEndpoint(srv.URL),
+		option.WithHTTPClient(srv.Client()),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatalf("bigquery.NewClient failed: %v", err)
+	}
+	defer client.Close()
+
+	it, err := client.Query("SELECT id, title, segments, shot_grammar_vocab FROM t").Read(ctx)
+	if err != nil {
+		t.Fatalf("Query.Read failed: %v", err)
+	}
+	wantRows := []struct {
+		id    string
+		vocab string
+	}{
+		{"old-1", ""},
+		{"new-1", model.ShotGrammarVocabVersion},
+	}
+	for _, tc := range wantRows {
+		var row struct {
+			model.Media
+			ShotGrammarVocab bigquery.NullString `bigquery:"shot_grammar_vocab"`
+		}
+		if err := it.Next(&row); err != nil {
+			t.Fatalf("it.Next(%s) failed: %v", tc.id, err)
+		}
+		got := row.Media
+		if row.ShotGrammarVocab.Valid {
+			got.ShotGrammarVocab = row.ShotGrammarVocab.StringVal
+		}
+		assert.Equal(t, tc.id, got.Id)
+		assert.Equal(t, tc.vocab, got.ShotGrammarVocab)
+		assert.Len(t, got.Segments, 1)
+		assert.Empty(t, got.Segments[0].Shots)
+	}
+
+	// Also verify decoding when a query response omits the new columns entirely.
+	oldSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"jobComplete": true,
+			"jobReference": {"projectId": "p", "jobId": "j2"},
+			"totalRows": "1",
+			"schema": {"fields": [
+				{"name": "id", "type": "STRING", "mode": "REQUIRED"},
+				{"name": "segments", "type": "RECORD", "mode": "REPEATED", "fields": [
+					{"name": "sequence", "type": "INTEGER", "mode": "REQUIRED"},
+					{"name": "script", "type": "STRING", "mode": "NULLABLE"}
+				]}
+			]},
+			"rows": [
+				{"f": [
+					{"v": "pre-pr3"},
+					{"v": [{"v": {"f": [{"v": "1"}, {"v": "No shots column"}]}}]}
+				]}
+			]
+		}`))
+	}))
+	defer oldSrv.Close()
+
+	oldClient, err := bigquery.NewClient(ctx, "p",
+		option.WithEndpoint(oldSrv.URL),
+		option.WithHTTPClient(oldSrv.Client()),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatalf("bigquery.NewClient(oldSrv) failed: %v", err)
+	}
+	defer oldClient.Close()
+
+	oldIt, err := oldClient.Query("SELECT id, segments FROM t").Read(ctx)
+	if err != nil {
+		t.Fatalf("Query.Read(oldSrv) failed: %v", err)
+	}
+	var pre model.Media
+	if err := oldIt.Next(&pre); err != nil {
+		t.Fatalf("oldIt.Next failed: %v", err)
+	}
+	assert.Equal(t, "pre-pr3", pre.Id)
+	assert.Empty(t, pre.ShotGrammarVocab)
+	assert.Len(t, pre.Segments, 1)
+	assert.Nil(t, pre.Segments[0].Shots)
 }

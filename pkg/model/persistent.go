@@ -60,6 +60,12 @@ type Media struct {
 	TranscriptStatus string `json:"transcript_status,omitempty" bigquery:"transcript_status"`
 	// TranscriptCoverage is the share of the media covered by the transcript (0-1).
 	TranscriptCoverage float64 `json:"transcript_coverage,omitempty" bigquery:"transcript_coverage"`
+	// ShotGrammarVocab records the controlled vocabulary version used for shot
+	// grammar fields (shot_size, camera_angle, camera_movement) on this row.
+	// Callers scanning BigQuery rows written before this column was added must
+	// shadow this field with bigquery.NullString, because BigQuery leaves newly
+	// added NULLABLE columns NULL on existing rows.
+	ShotGrammarVocab string `json:"shot_grammar_vocab,omitempty" bigquery:"shot_grammar_vocab"`
 }
 
 func NewMedia(fileName string) *Media {
@@ -93,6 +99,27 @@ type Segment struct {
 	BoundarySource string `json:"boundary_source,omitempty" bigquery:"boundary_source"`
 	// Transcript is the speech inside the segment, if a transcript was made.
 	Transcript string `json:"transcript,omitempty" bigquery:"transcript"`
+	// Shots holds the detected shots inside this segment when shot descriptions were stored.
+	Shots []*Shot `json:"shots,omitempty" bigquery:"shots"`
+}
+
+// Shot is one shot inside a segment, combining detected timing and transitions
+// with optional model-generated description and shot grammar metadata.
+type Shot struct {
+	Index               int      `json:"index" bigquery:"index"`
+	StartMs             int64    `json:"start_ms" bigquery:"start_ms"`
+	EndMs               int64    `json:"end_ms" bigquery:"end_ms"`
+	TransitionIn        string   `json:"transition_in,omitempty" bigquery:"transition_in"`
+	TransitionOut       string   `json:"transition_out,omitempty" bigquery:"transition_out"`
+	TransitionInReason  string   `json:"transition_in_reason,omitempty" bigquery:"transition_in_reason"`
+	TransitionOutReason string   `json:"transition_out_reason,omitempty" bigquery:"transition_out_reason"`
+	Description         string   `json:"description,omitempty" bigquery:"description"`
+	ShotSize            string   `json:"shot_size,omitempty" bigquery:"shot_size"`
+	CameraAngle         string   `json:"camera_angle,omitempty" bigquery:"camera_angle"`
+	CameraMovement      string   `json:"camera_movement,omitempty" bigquery:"camera_movement"`
+	OnScreenText        string   `json:"on_screen_text,omitempty" bigquery:"on_screen_text"`
+	People              []string `json:"people,omitempty" bigquery:"people"`
+	InferredNames       []string `json:"inferred_names,omitempty" bigquery:"inferred_names"`
 }
 
 // CastMember is a mapping object from a character to an actor

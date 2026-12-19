@@ -179,6 +179,10 @@ type Segmentation struct {
 // scene scores. Segment boundaries keep using segmentation.scene_threshold.
 type Shots struct {
 	Enabled bool `toml:"enabled"` // Build the shot list after segmentation (windowed mode only).
+	// Describe asks the per-segment model call to describe each detected shot
+	// and stores the results under _derived/shot_descriptions/ and in BigQuery.
+	// Requires Enabled and windowed segmentation; defaults to false when omitted.
+	Describe bool `toml:"describe"`
 	// DropRepeatedFrames has the cut pass also score the frames left after
 	// dropping single repeated frames (24 fps film in 29.97 fps video repeats
 	// one frame in five), and cuts shots on those scores. Unset means true.

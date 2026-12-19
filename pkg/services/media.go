@@ -46,10 +46,17 @@ func (s *MediaService) Get(ctx context.Context, id string) (media *model.Media, 
 	if err != nil {
 		return media, err
 	}
-	// Since this should only return a single result
-	media = &model.Media{}
-	err = itr.Next(media)
-	return media, err
+	// Shadow ShotGrammarVocab with NullString so rows written before the column
+	// was added (where BigQuery stores NULL) decode cleanly without backfill.
+	var row struct {
+		model.Media
+		ShotGrammarVocab bigquery.NullString `bigquery:"shot_grammar_vocab"`
+	}
+	err = itr.Next(&row)
+	if err == nil && row.ShotGrammarVocab.Valid {
+		row.Media.ShotGrammarVocab = row.ShotGrammarVocab.StringVal
+	}
+	return &row.Media, err
 }
 
 // GetSegment returns a segment in a specified media type by its sequence number
