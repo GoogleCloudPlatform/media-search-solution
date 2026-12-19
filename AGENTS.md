@@ -10,8 +10,9 @@ approval before anything that costs money or changes infrastructure.
 | Task | Skill |
 | --- | --- |
 | Test a PR, release or configuration change on the reference corpus and report it against a baseline | `evaluate-pipeline-quality` |
+| Inventory, check, switch or roll back the models behind each role (including embedding backfills) | `manage-models` |
 
-More skills (configuration, models, deployment, operations) will be added one PR at a time.
+More skills (configuration, deployment, operations) will be added one PR at a time.
 
 ## Conventions
 
