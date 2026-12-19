@@ -30,6 +30,7 @@ const (
 	PERSIST_STEP                = "ims_persist"
 	EMBEDDING_STEP              = "ims_generate_embeddings"
 	SHOT_EMBEDDING_STEP         = "ims_shot_embedding"
+	GROUND_SEGMENTS_STEP        = "ims_ground_segments"
 	MEDIA_PROBE_STEP            = "ims_media_probe"
 	TRANSCRIPT_STEP             = "ims_transcript"
 	BOUNDARY_CANDIDATES_STEP    = "ims_boundary_candidates"

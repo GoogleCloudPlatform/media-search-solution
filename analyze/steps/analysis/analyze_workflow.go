@@ -55,4 +55,7 @@ func main() {
 	if clipSegments(genaiRunConfig.CloudConfig.Segmentation) {
 		delete_clips(&genaiRunConfig.BasicRunConfig)
 	}
+	if genaiRunConfig.CloudConfig.Ontology.Enabled {
+		ground_segments(genaiRunConfig)
+	}
 }
