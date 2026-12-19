@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Proxies:** force a video keyframe at least every second (`-force_key_frames expr:gte(t,n_forced*1)`, configurable via `KEYFRAME_INTERVAL_SEC`, `0` to disable) so stream-copy segment clips can start close to segment boundaries without re-encoding, and downmix audio to stereo at 128 kb/s (`-ac 2 -b:a 128k`) with an explicit stereo channel layout (video-only inputs are unaffected). Only new uploads are affected.
+
 ## [1.2.0] - 2026-12-17
 
 Upgrading from 1.1.0: run `terraform apply` first (new BigQuery columns, analysis job retries and timeout, workflow rule), then deploy the images, then re-embed existing media for the new embedding model with `tools/reembed`. See README section 7.

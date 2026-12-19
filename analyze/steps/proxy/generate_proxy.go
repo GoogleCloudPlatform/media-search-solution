@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -34,31 +35,67 @@ const (
 	// DefaultArgsStringTemplate encodes the proxy. The width is capped at the
 	// target width but never upscaled (Gemini tokenizes video per frame, so a
 	// larger proxy adds no detail, only bytes), and kept even for H.264; the
-	// height follows the aspect ratio (-2: even). +faststart writes the MP4
-	// index (moov) at the front, so readers of the proxy (Gemini requests with
-	// time offsets, ffmpeg/ffprobe over the GCS mount) don't have to fetch it
-	// from the end of the file.
-	DefaultArgsStringTemplate = "-analyzeduration 0 -probesize 5000000 -y -hide_banner -i %s -filter:v scale=w=trunc(min(iw\\,%s)/2)*2:h=-2 -movflags +faststart -f mp4 %s"
-	TempFilePrefix            = "ffmpeg-output-"
+	// height follows the aspect ratio (-2: even). Audio is downmixed to stereo
+	// at 128 kb/s with an explicit stereo channel layout so multi-channel
+	// sources (such as 5.1) don't bloat the proxy or rely on guessed layouts;
+	// ffmpeg ignores these audio flags on video-only inputs. +faststart writes
+	// the MP4 index (moov) at the front, so readers of the proxy (Gemini
+	// requests with time offsets, ffmpeg/ffprobe over the GCS mount) don't have
+	// to fetch it from the end of the file. When KEYFRAME_INTERVAL_SEC is > 0,
+	// buildProxyArgs also inserts -force_key_frames expr:gte(t,n_forced*<N>) so
+	// stream-copy segment clips can start close to any boundary without
+	// re-encoding, while keeping libx264's automatic scenecut keyframes.
+	DefaultArgsStringTemplate  = "-analyzeduration 0 -probesize 5000000 -y -hide_banner -i %s -filter:v scale=w=trunc(min(iw\\,%s)/2)*2:h=-2 -ac 2 -b:a 128k -movflags +faststart -f mp4 %s"
+	DefaultKeyframeIntervalSec = "1"
+	TempFilePrefix             = "ffmpeg-output-"
 )
 
 type ProxyCommandConfig struct {
 	common.CommandStepConfig
-	OutputFolder string
-	TargetWidth  string
-	OutputFormat string
+	OutputFolder        string
+	TargetWidth         string
+	OutputFormat        string
+	KeyframeIntervalSec string
 }
 
-func NewProxyCommandConfig(basicRunConfig *common.BasicRunConfig, stepKey, commandPath, argsStringTemplate, outputFolder, targetWidth, outputFormat string) *ProxyCommandConfig {
+func NewProxyCommandConfig(basicRunConfig *common.BasicRunConfig, stepKey, commandPath, argsStringTemplate, outputFolder, targetWidth, outputFormat, keyframeIntervalSec string) *ProxyCommandConfig {
 	commandStepConfig := common.NewCommandStepConfig(basicRunConfig, stepKey, commandPath, argsStringTemplate, nil)
 	config := &ProxyCommandConfig{
-		CommandStepConfig: *commandStepConfig,
-		OutputFolder:      outputFolder,
-		TargetWidth:       targetWidth,
-		OutputFormat:      outputFormat,
+		CommandStepConfig:   *commandStepConfig,
+		OutputFolder:        outputFolder,
+		TargetWidth:         targetWidth,
+		OutputFormat:        outputFormat,
+		KeyframeIntervalSec: keyframeIntervalSec,
 	}
 	commandStepConfig.CommandLogic = config.proxyStepLogic
 	return config
+}
+
+// buildProxyArgs validates numeric proxy flags and expands the ffmpeg template
+// via common.BuildCommandArgs. A positive keyframeIntervalSec inserts
+// -force_key_frames expr:gte(t,n_forced*<N>) (no spaces or outer quotes, since
+// exec.Command invokes ffmpeg directly without a shell); 0 disables forced
+// keyframes.
+func buildProxyArgs(template, inputPath, targetWidth, keyframeIntervalSec, outputPath string) ([]string, error) {
+	if _, err := strconv.Atoi(targetWidth); err != nil {
+		return nil, fmt.Errorf("OUTPUT_WIDTH must be an integer, got %q", targetWidth)
+	}
+	interval, err := strconv.Atoi(keyframeIntervalSec)
+	if err != nil || interval < 0 {
+		return nil, fmt.Errorf("KEYFRAME_INTERVAL_SEC must be a non-negative integer, got %q", keyframeIntervalSec)
+	}
+	args, err := common.BuildCommandArgs(template, inputPath, targetWidth, outputPath)
+	if err != nil {
+		return nil, err
+	}
+	if interval > 0 {
+		idx := slices.Index(args, "-ac")
+		if idx < 0 {
+			idx = max(len(args)-1, 0)
+		}
+		args = slices.Insert(args, idx, "-force_key_frames", fmt.Sprintf("expr:gte(t,n_forced*%d)", interval))
+	}
+	return args, nil
 }
 
 func (config *ProxyCommandConfig) proxyStepLogic(inputFileFullPath string) (string, error) {
@@ -76,10 +113,7 @@ func (config *ProxyCommandConfig) proxyStepLogic(inputFileFullPath string) (stri
 	}
 	tempFile.Close()
 
-	if _, err := strconv.Atoi(config.TargetWidth); err != nil {
-		log.Fatalf("OUTPUT_WIDTH must be an integer, got %q", config.TargetWidth)
-	}
-	args, err := common.BuildCommandArgs(config.ArgsStringTemplate, file.Name(), config.TargetWidth, tempFile.Name())
+	args, err := buildProxyArgs(config.ArgsStringTemplate, file.Name(), config.TargetWidth, config.KeyframeIntervalSec, tempFile.Name())
 	if err != nil {
 		log.Fatalf("error building ffmpeg arguments: %v", err)
 	}
@@ -109,6 +143,7 @@ func main() {
 	commandPath := common.Getenv("COMMAND_PATH", "bin/ffmpeg")
 	outputFormat := common.Getenv("OUTPUT_FORMAT", ".mp4")
 	targetWidth := common.Getenv("OUTPUT_WIDTH", "740")
+	keyframeIntervalSec := common.Getenv("KEYFRAME_INTERVAL_SEC", DefaultKeyframeIntervalSec)
 	outputFolder := os.Getenv("OUTPUT_FOLDER")
 	if len(outputFolder) == 0 {
 		log.Fatal("OUTPUT_FOLDER not specified")
@@ -117,7 +152,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	config := NewProxyCommandConfig(basicRunConfig, common.GENERATE_PROXY_STEP, commandPath, DefaultArgsStringTemplate, outputFolder, targetWidth, outputFormat)
+	config := NewProxyCommandConfig(basicRunConfig, common.GENERATE_PROXY_STEP, commandPath, DefaultArgsStringTemplate, outputFolder, targetWidth, outputFormat, keyframeIntervalSec)
 
 	config.RunStep()
 }

@@ -35,5 +35,4 @@ go_test(
     name = "proxy_test",
     srcs = ["generate_proxy_test.go"],
     embed = [":proxy_lib"],
-    deps = ["//analyze/common"],
 )
