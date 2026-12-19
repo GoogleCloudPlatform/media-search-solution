@@ -125,6 +125,14 @@ type Shot struct {
 	OnScreenText        string   `json:"on_screen_text,omitempty" bigquery:"on_screen_text"`
 	People              []string `json:"people,omitempty" bigquery:"people"`
 	InferredNames       []string `json:"inferred_names,omitempty" bigquery:"inferred_names"`
+	// Transcript holds the transcribed words whose midpoints fall inside this
+	// shot. Callers scanning BigQuery rows written before these columns were
+	// added must shadow these three fields with bigquery.NullString and
+	// bigquery.NullBool, because BigQuery leaves newly added NULLABLE fields
+	// NULL on existing rows.
+	Transcript              string `json:"transcript,omitempty" bigquery:"transcript"`
+	TranscriptContinuesPrev bool   `json:"transcript_continues_prev,omitempty" bigquery:"transcript_continues_prev"`
+	TranscriptContinuesNext bool   `json:"transcript_continues_next,omitempty" bigquery:"transcript_continues_next"`
 }
 
 // CastMember is a mapping object from a character to an actor
@@ -147,9 +155,9 @@ type SegmentEmbedding struct {
 	Embeddings     []float64 `json:"embeddings" bigquery:"embeddings"`
 }
 
-// FormatShotEmbedText combines a shot's trimmed description, people, and
-// on-screen text into the text embedded for shot-level search. It returns an
-// empty string when all three are blank.
+// FormatShotEmbedText combines a shot's trimmed description, people,
+// on-screen text, and spoken transcript into the text embedded for shot-level
+// search. It returns an empty string when all four are blank.
 func FormatShotEmbedText(sh *Shot) string {
 	if sh == nil {
 		return ""
@@ -169,6 +177,9 @@ func FormatShotEmbedText(sh *Shot) string {
 	}
 	if ost := strings.TrimSpace(sh.OnScreenText); ost != "" {
 		parts = append(parts, "On-screen text: "+ost)
+	}
+	if tr := strings.TrimSpace(sh.Transcript); tr != "" {
+		parts = append(parts, "Spoken: "+tr)
 	}
 	return strings.Join(parts, "\n")
 }

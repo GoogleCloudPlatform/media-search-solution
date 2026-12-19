@@ -58,24 +58,81 @@ func (s *MediaService) Get(ctx context.Context, id string) (media *model.Media, 
 	if err != nil {
 		return media, err
 	}
-	// Shadow ShotGrammarVocab with NullString so rows written before the column
-	// was added (where BigQuery stores NULL) decode cleanly without backfill.
-	var row struct {
-		model.Media
-		ShotGrammarVocab bigquery.NullString `bigquery:"shot_grammar_vocab"`
-	}
-	err = itr.Next(&row)
+	// Shadow newly added NULLABLE columns (shot_grammar_vocab and per-shot
+	// transcript fields) so rows written before those columns existed (where
+	// BigQuery returns NULL) decode cleanly without backfill.
+	media, err = scanMediaRow(itr)
 	if err == nil {
-		if row.ShotGrammarVocab.Valid {
-			row.Media.ShotGrammarVocab = row.ShotGrammarVocab.StringVal
-		}
-		for _, seg := range row.Media.Segments {
+		for _, seg := range media.Segments {
 			if seg != nil {
 				s.sanitizeShots(seg.Shots)
 			}
 		}
 	}
-	return &row.Media, err
+	return media, err
+}
+
+type shotRow struct {
+	model.Shot
+	Transcript              bigquery.NullString `bigquery:"transcript"`
+	TranscriptContinuesPrev bigquery.NullBool   `bigquery:"transcript_continues_prev"`
+	TranscriptContinuesNext bigquery.NullBool   `bigquery:"transcript_continues_next"`
+}
+
+type segmentRow struct {
+	model.Segment
+	Shots []*shotRow `bigquery:"shots"`
+}
+
+type mediaRow struct {
+	model.Media
+	ShotGrammarVocab bigquery.NullString `bigquery:"shot_grammar_vocab"`
+	Segments         []*segmentRow       `bigquery:"segments"`
+}
+
+// scanMediaRow reads one Media row while tolerating NULL values in additive
+// nullable columns. Kept in sync with analyze/steps/analysis/generate_embeddings.go.
+func scanMediaRow(itr *bigquery.RowIterator) (*model.Media, error) {
+	var row mediaRow
+	err := itr.Next(&row)
+	if err != nil {
+		return &row.Media, err
+	}
+	if row.ShotGrammarVocab.Valid {
+		row.Media.ShotGrammarVocab = row.ShotGrammarVocab.StringVal
+	}
+	if row.Segments != nil {
+		segs := make([]*model.Segment, len(row.Segments))
+		for i, sr := range row.Segments {
+			if sr == nil {
+				continue
+			}
+			seg := sr.Segment
+			if sr.Shots != nil {
+				shots := make([]*model.Shot, len(sr.Shots))
+				for j, shr := range sr.Shots {
+					if shr == nil {
+						continue
+					}
+					sh := shr.Shot
+					if shr.Transcript.Valid {
+						sh.Transcript = shr.Transcript.StringVal
+					}
+					if shr.TranscriptContinuesPrev.Valid {
+						sh.TranscriptContinuesPrev = shr.TranscriptContinuesPrev.Bool
+					}
+					if shr.TranscriptContinuesNext.Valid {
+						sh.TranscriptContinuesNext = shr.TranscriptContinuesNext.Bool
+					}
+					shots[j] = &sh
+				}
+				seg.Shots = shots
+			}
+			segs[i] = &seg
+		}
+		row.Media.Segments = segs
+	}
+	return &row.Media, nil
 }
 
 // GetSegment returns a segment in a specified media type by its sequence number

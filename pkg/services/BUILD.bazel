@@ -44,11 +44,13 @@ go_test(
     srcs = [
         "media_test.go",
         "search_test.go",
+        "shot_transcript_test.go",
     ],
     embed = [":services"],
     deps = [
         "//pkg/model",
         "@com_google_cloud_go_bigquery//:bigquery",
+        "@org_golang_google_api//iterator",
         "@org_golang_google_api//option",
     ],
 )
