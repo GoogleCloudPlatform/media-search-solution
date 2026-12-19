@@ -9,9 +9,10 @@ approval before anything that costs money or changes infrastructure.
 
 | Task | Skill |
 | --- | --- |
+| Stand up, upgrade or smoke-test a deployment on Google Cloud (Terraform, builds, Cloud Run, config) | `deploy-media-search` |
 | Test a PR, release or configuration change on the reference corpus and report it against a baseline | `evaluate-pipeline-quality` |
 
-More skills (configuration, models, deployment, operations) will be added one PR at a time.
+More skills (configuration, models, operations) will be added one PR at a time.
 
 ## Conventions
 
