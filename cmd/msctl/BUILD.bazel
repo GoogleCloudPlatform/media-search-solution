@@ -19,12 +19,14 @@ go_library(
     srcs = [
         "main.go",
         "ontology.go",
+        "profile.go",
     ],
     importpath = "github.com/GoogleCloudPlatform/media-search-solution/cmd/msctl",
     visibility = ["//visibility:private"],
     deps = [
         "//pkg/cloud",
         "//pkg/ontology",
+        "//pkg/profiles",
         "@com_google_cloud_go_bigquery//:bigquery",
         "@com_google_cloud_go_storage//:storage",
         "@org_golang_google_api//iterator",
@@ -41,7 +43,10 @@ go_binary(
 
 go_test(
     name = "msctl_test",
-    srcs = ["ontology_test.go"],
+    srcs = [
+        "ontology_test.go",
+        "profile_test.go",
+    ],
     data = [
         "//:scripts/fetch_taxonomies.sh",
         "//configs/ontologies:all_files",

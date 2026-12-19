@@ -82,7 +82,7 @@ main() {
     --parameter="suffix:STRING:/${media_file_name}" \
     "DELETE FROM \`${project_id}.${bq_dataset}.${table}\` WHERE media_id IN (SELECT id FROM \`${project_id}.${bq_dataset}.media\` WHERE ENDS_WITH(media_url, @suffix))"
   local optional_table
-  for optional_table in shot_embeddings; do
+  for optional_table in shot_embeddings asset_profile segment_concepts grounding_rejects; do
     if bq show "${project_id}:${bq_dataset}.${optional_table}" >/dev/null 2>&1; then
       info "Deleting records from table: ${optional_table}"
       bq query --project_id="${project_id}" --use_legacy_sql=false \

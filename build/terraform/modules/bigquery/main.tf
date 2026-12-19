@@ -554,3 +554,28 @@ resource "google_bigquery_table" "media_ds_grounding_rejects" {
 ]
 EOF
 }
+
+# trunk-ignore(checkov/CKV_GCP_80)
+resource "google_bigquery_table" "media_ds_asset_concepts" {
+  dataset_id          = google_bigquery_dataset.media_ds.dataset_id
+  table_id            = "asset_concepts"
+  deletion_protection = false
+  depends_on          = [google_bigquery_table.media_ds_segment_concepts]
+  view {
+    use_legacy_sql = false
+    query          = <<EOF
+SELECT
+  media_id,
+  axis,
+  scheme,
+  scheme_version,
+  concept_id,
+  COUNT(DISTINCT sequence_number) AS segment_count,
+  AVG(confidence) AS avg_confidence,
+  MAX(confidence) AS max_confidence,
+  MAX(created_at) AS last_grounded_at
+FROM `${google_bigquery_table.media_ds_segment_concepts.project}.${google_bigquery_table.media_ds_segment_concepts.dataset_id}.${google_bigquery_table.media_ds_segment_concepts.table_id}`
+GROUP BY media_id, axis, scheme, scheme_version, concept_id
+EOF
+  }
+}

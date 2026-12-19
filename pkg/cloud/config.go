@@ -243,15 +243,23 @@ type Shots struct {
 }
 
 // Ontology configures the opt-in controlled-vocabulary registry and grounding
-// BigQuery tables. Defaults to Enabled = false until grounding steps are enabled.
+// pipeline step. Defaults to Enabled = false and IncludeRestricted = false.
+//
+// CatalogPath and ProfilesPath accept a local filesystem path, a gs:// URI, or
+// a path relative to GCP_CONFIG_PREFIX (the mounted config bucket in Cloud Run).
 type Ontology struct {
 	Enabled               bool   `toml:"enabled"`
+	IncludeRestricted     bool   `toml:"include_restricted"`
 	Dataset               string `toml:"dataset"`
 	RestrictedDataset     string `toml:"restricted_dataset"`
 	AssetProfileTable     string `toml:"asset_profile_table"`
 	SegmentConceptsTable  string `toml:"segment_concepts_table"`
 	GroundingRejectsTable string `toml:"grounding_rejects_table"`
 	CatalogPath           string `toml:"catalog_path"`
+	ProfilesPath          string `toml:"profiles_path"`
+	VerifyModel           string `toml:"verify_model"`
+	Concurrency           int    `toml:"concurrency"`
+	RunID                 string `toml:"run_id"`
 }
 
 // Config represents the overall configuration for the application.

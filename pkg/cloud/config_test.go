@@ -15,8 +15,10 @@
 package cloud
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/BurntSushi/toml"
@@ -310,10 +312,16 @@ embed_concurrency = 4
 }
 
 func TestOntologyConfig(t *testing.T) {
-	t.Run("omitted defaults to disabled", func(t *testing.T) {
+	t.Run("omitted defaults to disabled and restricted off", func(t *testing.T) {
 		cfg := NewConfig()
 		if cfg.Ontology.Enabled {
 			t.Error("Ontology.Enabled = true, want false")
+		}
+		if cfg.Ontology.IncludeRestricted {
+			t.Error("Ontology.IncludeRestricted = true, want false")
+		}
+		if cfg.Ontology.Concurrency != 0 {
+			t.Errorf("Ontology.Concurrency = %d, want 0 when omitted", cfg.Ontology.Concurrency)
 		}
 	})
 
@@ -322,12 +330,17 @@ func TestOntologyConfig(t *testing.T) {
 		raw := `
 [ontology]
 enabled = true
+include_restricted = true
 dataset = "ontology"
 restricted_dataset = "ontology_restricted"
 asset_profile_table = "asset_profile"
 segment_concepts_table = "segment_concepts"
 grounding_rejects_table = "grounding_rejects"
 catalog_path = "configs/ontologies/catalog.toml"
+profiles_path = "configs/ontologies/profiles.toml"
+verify_model = "critical-flash"
+concurrency = 6
+run_id = "run-123"
 `
 		if _, err := toml.Decode(raw, src); err != nil {
 			t.Fatal(err)
@@ -335,13 +348,65 @@ catalog_path = "configs/ontologies/catalog.toml"
 		dst := NewConfig()
 		dst.Replace(src)
 		if !dst.Ontology.Enabled ||
+			!dst.Ontology.IncludeRestricted ||
 			dst.Ontology.Dataset != "ontology" ||
 			dst.Ontology.RestrictedDataset != "ontology_restricted" ||
 			dst.Ontology.AssetProfileTable != "asset_profile" ||
 			dst.Ontology.SegmentConceptsTable != "segment_concepts" ||
 			dst.Ontology.GroundingRejectsTable != "grounding_rejects" ||
-			dst.Ontology.CatalogPath != "configs/ontologies/catalog.toml" {
+			dst.Ontology.CatalogPath != "configs/ontologies/catalog.toml" ||
+			dst.Ontology.ProfilesPath != "configs/ontologies/profiles.toml" ||
+			dst.Ontology.VerifyModel != "critical-flash" ||
+			dst.Ontology.Concurrency != 6 ||
+			dst.Ontology.RunID != "run-123" {
 			t.Errorf("Ontology mismatch after Replace: %+v", dst.Ontology)
+		}
+	})
+
+	t.Run("ReadConfigBytes resolves absolute, GCP_CONFIG_PREFIX, and CWD paths", func(t *testing.T) {
+		ctx := context.Background()
+		prefixDir := t.TempDir()
+		workDir := t.TempDir()
+		absFile := filepath.Join(t.TempDir(), "abs.toml")
+		if err := os.WriteFile(absFile, []byte("from-abs"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(prefixDir, "shared.toml"), []byte("from-prefix"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "shared.toml"), []byte("from-cwd"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "local-only.toml"), []byte("from-local"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv(EnvConfigFilePrefix, prefixDir)
+		t.Chdir(workDir)
+
+		got, err := ReadConfigBytes(ctx, nil, absFile)
+		if err != nil || string(got) != "from-abs" {
+			t.Errorf("abs read = (%q, %v), want from-abs", string(got), err)
+		}
+		got, err = ReadConfigBytes(ctx, nil, "shared.toml")
+		if err != nil || string(got) != "from-prefix" {
+			t.Errorf("prefix-precedence read = (%q, %v), want from-prefix", string(got), err)
+		}
+		got, err = ReadConfigBytes(ctx, nil, "local-only.toml")
+		if err != nil || string(got) != "from-local" {
+			t.Errorf("cwd fallback read = (%q, %v), want from-local", string(got), err)
+		}
+		if _, err := ReadConfigBytes(ctx, nil, "missing.toml"); err == nil || !strings.Contains(err.Error(), "not found") {
+			t.Errorf("missing read = %v, want not found", err)
+		}
+		if _, err := ReadConfigBytes(ctx, nil, "gs://bucket-only"); err == nil || !strings.Contains(err.Error(), "invalid GCS URI") {
+			t.Errorf("bad gs URI = %v, want invalid GCS URI", err)
+		}
+		if _, err := ReadConfigBytes(ctx, nil, "gs://bucket/obj.toml"); err == nil || !strings.Contains(err.Error(), "storage client is required") {
+			t.Errorf("nil storage client = %v, want storage client required", err)
+		}
+		if _, err := ReadConfigBytes(ctx, nil, "   "); err == nil {
+			t.Errorf("empty path = nil, want error")
 		}
 	})
 }
