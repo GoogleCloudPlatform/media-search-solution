@@ -13,7 +13,10 @@
 # limitations under the License.
 
 exports_files(
-    ["catalog.toml"],
+    [
+        "catalog.toml",
+        "profiles.toml",
+    ],
     visibility = ["//visibility:public"],
 )
 
@@ -21,6 +24,7 @@ filegroup(
     name = "all_files",
     srcs = [
         "catalog.toml",
+        "profiles.toml",
         "//third_party/movielabs_creative_vocabulary:all_files",
     ] + glob(["data/*.jsonl"]),
     visibility = ["//visibility:public"],
