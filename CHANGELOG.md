@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Transcript repetition guard:** drop runaway repetition loops (15 or more consecutive identical normalized words, a 2–5-word phrase repeated 8 or more times, or more than 20 zero-duration words within any 1 s window) and record the dropped count in `guards.repetitions`. Single zero-duration words remain allowed. Inside a chunk step, dropped loop spans of at least 2 s are re-requested once alongside the existing completeness check; a span whose re-request fails or still loops is dropped and marked `unchecked` instead of failing the job.
+
 ## [1.2.0] - 2026-12-17
 
 Upgrading from 1.1.0: run `terraform apply` first (new BigQuery columns, analysis job retries and timeout, workflow rule), then deploy the images, then re-embed existing media for the new embedding model with `tools/reembed`. See README section 7.

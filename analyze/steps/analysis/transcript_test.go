@@ -15,6 +15,7 @@
 package main
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -169,6 +170,151 @@ func TestApplyGuards(t *testing.T) {
 		t.Errorf("applyGuards(words of %d and %d ms) = %+v, BrokenTimes=%d; want only the %d ms word kept, BrokenTimes=1",
 			maxWordMs, maxWordMs+1, got, r3.BrokenTimes, maxWordMs)
 	}
+}
+
+func repeatPhrase(phrase []string, count int, startMs, stepMs int64) []Word {
+	out := make([]Word, 0, len(phrase)*count)
+	t := startMs
+	for range count {
+		for _, tok := range phrase {
+			out = append(out, Word{Text: tok, StartMs: t, EndMs: t + 100})
+			t += stepMs
+		}
+	}
+	return out
+}
+
+func TestApplyGuardsRepetitions(t *testing.T) {
+	t.Run("14 identical words kept; 15 dropped", func(t *testing.T) {
+		var r14 GuardReport
+		in14 := repeatPhrase([]string{"ah"}, 14, 1_000, 200)
+		if got := applyGuards(in14, 60_000, &r14); len(got) != 14 || r14.Repetitions != 0 {
+			t.Errorf("14 identical words: kept %d, Repetitions=%d; want 14, 0", len(got), r14.Repetitions)
+		}
+
+		// Mixed case and surrounding punctuation fold to the same normalized token.
+		in15 := repeatPhrase([]string{"Ah,", "AH!", "ah."}, 5, 1_000, 200)
+		in15[0].Speaker = "spk:loop"
+		var r15 GuardReport
+		got := applyGuards(in15, 60_000, &r15)
+		if len(got) != 0 || r15.Repetitions != 15 || !r15.TooLittleText || r15.Speakers != 0 {
+			t.Errorf("15 identical words: kept %d, report=%+v; want 0 kept, Repetitions=15, TooLittleText=true, Speakers=0", len(got), r15)
+		}
+	})
+
+	t.Run("Unicode normalization and empty punctuation tokens", func(t *testing.T) {
+		var rUni GuardReport
+		inUni := repeatPhrase([]string{"Café", "CAFÉ,", "«café»"}, 5, 0, 200)
+		if got := applyGuards(inUni, 60_000, &rUni); len(got) != 0 || rUni.Repetitions != 15 {
+			t.Errorf("15 Unicode folded words: kept %d, Repetitions=%d; want 0, 15", len(got), rUni.Repetitions)
+		}
+
+		var rPunct GuardReport
+		inPunct := repeatPhrase([]string{"..."}, 20, 0, 200)
+		if got := applyGuards(inPunct, 60_000, &rPunct); len(got) != 20 || rPunct.Repetitions != 0 {
+			t.Errorf("20 punctuation-only tokens: kept %d, Repetitions=%d; want 20, 0", len(got), rPunct.Repetitions)
+		}
+	})
+
+	t.Run("synthetic 4926 ah burst alongside two Hm words", func(t *testing.T) {
+		in := make([]Word, 0, 4928)
+		in = append(in, Word{Text: "Hm.", StartMs: 50_400, EndMs: 50_600})
+		in = append(in, Word{Text: "Hm.", StartMs: 75_000, EndMs: 75_200})
+		const (
+			totalAh   = 4926
+			zeroDurAh = 4830
+			loopStart = int64(85_100)
+			loopSpan  = int64(9_900)
+		)
+		for i := range totalAh {
+			s := loopStart + int64(i)*loopSpan/totalAh
+			e := s
+			if i >= zeroDurAh {
+				e = s + 100
+			}
+			in = append(in, Word{Text: "ah", StartMs: s, EndMs: e})
+		}
+
+		var r GuardReport
+		got := applyGuards(in, 600_000, &r)
+		if len(got) != 2 || got[0].Text != "Hm." || got[1].Text != "Hm." {
+			t.Fatalf("kept %d words (%+v), want only the two Hm. words", len(got), got)
+		}
+		hasSpeech := !r.TooLittleText
+		if r.Repetitions != totalAh || r.BrokenTimes != 0 || !r.TooLittleText || hasSpeech {
+			t.Errorf("report=%+v, hasSpeech=%v; want Repetitions=%d, BrokenTimes=0, TooLittleText=true, hasSpeech=false",
+				r, hasSpeech, totalAh)
+		}
+
+		// Verify the same result through assembleTranscript.
+		a := assembleTranscript([]chunkOutcome{{Interval: Interval{0, 600_000}, Words: in}}, 600_000)
+		if len(a.Words) != 2 || a.Report.Repetitions != totalAh || !a.Report.TooLittleText {
+			t.Errorf("assembleTranscript() kept %d words, report=%+v; want 2, Repetitions=%d, TooLittleText=true",
+				len(a.Words), a.Report, totalAh)
+		}
+	})
+
+	t.Run("n-gram thresholds and no double-counting", func(t *testing.T) {
+		var r2x7 GuardReport
+		if got := applyGuards(repeatPhrase([]string{"go", "now"}, 7, 0, 200), 60_000, &r2x7); len(got) != 14 || r2x7.Repetitions != 0 {
+			t.Errorf("2-gram x7: kept %d, Repetitions=%d; want 14, 0", len(got), r2x7.Repetitions)
+		}
+
+		var r2x8 GuardReport
+		in2x8 := slices.Concat(
+			[]Word{{Text: "before", StartMs: 0, EndMs: 100}},
+			repeatPhrase([]string{"go", "now"}, 8, 1_000, 200),
+			[]Word{{Text: "after", StartMs: 10_000, EndMs: 10_100}},
+		)
+		if got := applyGuards(in2x8, 60_000, &r2x8); len(got) != 2 || got[0].Text != "before" || got[1].Text != "after" || r2x8.Repetitions != 16 {
+			t.Errorf("2-gram x8: kept %+v, Repetitions=%d; want [before after], 16", got, r2x8.Repetitions)
+		}
+
+		var r3x8 GuardReport
+		if got := applyGuards(repeatPhrase([]string{"one", "two", "three"}, 8, 0, 200), 60_000, &r3x8); len(got) != 0 || r3x8.Repetitions != 24 {
+			t.Errorf("3-gram x8: kept %d, Repetitions=%d; want 0, 24", len(got), r3x8.Repetitions)
+		}
+
+		// 2-gram x16 is also a 4-gram x8; each word must be counted once (32, not 64)
+		// and merged into a single flagged span.
+		in2x16 := repeatPhrase([]string{"foo", "bar"}, 16, 1_000, 200)
+		kept, dropped, spans := dropRepetitions(in2x16)
+		if len(kept) != 0 || dropped != 32 || len(spans) != 1 {
+			t.Errorf("2-gram x16: kept %d, dropped=%d, spans=%v; want 0, 32, 1 span", len(kept), dropped, spans)
+		}
+	})
+
+	t.Run("zero-duration density burst vs scattered", func(t *testing.T) {
+		var burst21 []Word
+		for i := range 21 {
+			s := int64(5_000 + i*25) // 500 ms span
+			burst21 = append(burst21, Word{Text: fmt.Sprintf("word%d", i), StartMs: s, EndMs: s})
+		}
+		var r21 GuardReport
+		if got := applyGuards(burst21, 60_000, &r21); len(got) != 0 || r21.Repetitions != 21 || r21.BrokenTimes != 0 {
+			t.Errorf("21 zero-dur in 500ms: kept %d, report=%+v; want 0, Repetitions=21, BrokenTimes=0", len(got), r21)
+		}
+
+		var burst20 []Word
+		for i := range 20 {
+			s := int64(5_000 + i*25)
+			burst20 = append(burst20, Word{Text: fmt.Sprintf("word%d", i), StartMs: s, EndMs: s})
+		}
+		var r20 GuardReport
+		if got := applyGuards(burst20, 60_000, &r20); len(got) != 20 || r20.Repetitions != 0 || r20.BrokenTimes != 0 {
+			t.Errorf("20 zero-dur in 500ms: kept %d, report=%+v; want 20, Repetitions=0, BrokenTimes=0", len(got), r20)
+		}
+
+		var scattered []Word
+		for i := range 10 {
+			s := int64(i * 3_000) // across 30 s
+			scattered = append(scattered, Word{Text: fmt.Sprintf("tok%d", i), StartMs: s, EndMs: s})
+		}
+		var rScat GuardReport
+		if got := applyGuards(scattered, 60_000, &rScat); len(got) != 10 || rScat.Repetitions != 0 || rScat.BrokenTimes != 0 {
+			t.Errorf("10 scattered zero-dur: kept %d, report=%+v; want 10, Repetitions=0, BrokenTimes=0", len(got), rScat)
+		}
+	})
 }
 
 func TestBuildUtterances(t *testing.T) {

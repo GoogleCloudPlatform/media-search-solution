@@ -34,7 +34,7 @@ import (
 func words(starts ...int64) []Word {
 	var out []Word
 	for _, s := range starts {
-		out = append(out, Word{Text: "w", StartMs: s, EndMs: s + 400})
+		out = append(out, Word{Text: fmt.Sprintf("w%d", s), StartMs: s, EndMs: s + 400})
 	}
 	return out
 }
@@ -230,6 +230,101 @@ func TestTranscribeCompleteCancelledDuringRerequest(t *testing.T) {
 	}
 }
 
+func TestTranscribeCompleteRepetitionLoop(t *testing.T) {
+	c := Interval{0, 60_000}
+	before := words(dense(1_000, 20_000)...)
+	after := words(dense(35_000, 55_000)...)
+	// 15 "ah" words spanning 22_000..29_100 ms (7.1 s >= minRerequestMs).
+	loop := repeatPhrase([]string{"ah"}, 15, 22_000, 500)
+	loopSpan := Interval{22_000, 29_100}
+	mainWords := slices.Concat(before, loop, after)
+
+	t.Run("re-request also loops: dropped and marked unchecked", func(t *testing.T) {
+		tr := &scriptedTranscriber{
+			results: []ChunkResult{
+				{Words: mainWords, FinishReason: "STOP"},
+				{Words: repeatPhrase([]string{"oh"}, 15, 22_500, 400), FinishReason: "STOP"},
+			},
+			errs: []error{nil, nil},
+		}
+		res, err := transcribeComplete(context.Background(), tr, c, nil)
+		if err != nil {
+			t.Fatalf("transcribeComplete() error = %v, want nil", err)
+		}
+		if want := []Interval{c, loopSpan}; !slices.Equal(tr.spans, want) {
+			t.Errorf("requested spans = %v, want %v", tr.spans, want)
+		}
+		if want := []Interval{loopSpan}; !slices.Equal(res.Unchecked, want) {
+			t.Errorf("unchecked = %v, want %v", res.Unchecked, want)
+		}
+		if res.Repetitions != 30 {
+			t.Errorf("Repetitions = %d, want 30", res.Repetitions)
+		}
+		wantKept := len(before) + len(after)
+		if len(res.Words) != wantKept {
+			t.Errorf("kept %d words, want %d (surrounding speech preserved)", len(res.Words), wantKept)
+		}
+		// Assembling carries chunk-level Repetitions without double-counting and marks partial.
+		a := assembleTranscript([]chunkOutcome{{Interval: c, Words: res.Words, Repetitions: res.Repetitions, Unchecked: res.Unchecked}}, 60_000)
+		if a.Report.Repetitions != 30 || a.Status != TranscriptPartial {
+			t.Errorf("assembleTranscript() Repetitions=%d, Status=%q; want 30, %q", a.Report.Repetitions, a.Status, TranscriptPartial)
+		}
+	})
+
+	t.Run("re-request returns clean speech: merged in", func(t *testing.T) {
+		tr := &scriptedTranscriber{
+			results: []ChunkResult{
+				{Words: mainWords, FinishReason: "STOP"},
+				{Words: words(24_000, 26_000), FinishReason: "STOP"},
+			},
+			errs: []error{nil, nil},
+		}
+		res, err := transcribeComplete(context.Background(), tr, c, nil)
+		if err != nil {
+			t.Fatalf("transcribeComplete() error = %v, want nil", err)
+		}
+		if len(res.Unchecked) != 0 || res.Repetitions != 15 || len(res.Words) != len(before)+2+len(after) {
+			t.Errorf("got unchecked=%v, Repetitions=%d, words=%d; want nil, 15, %d",
+				res.Unchecked, res.Repetitions, len(res.Words), len(before)+2+len(after))
+		}
+	})
+
+	t.Run("re-request fails: dropped and marked unchecked", func(t *testing.T) {
+		tr := &scriptedTranscriber{
+			results: []ChunkResult{{Words: mainWords, FinishReason: "STOP"}, {}},
+			errs:    []error{nil, errors.New("503")},
+		}
+		res, err := transcribeComplete(context.Background(), tr, c, nil)
+		if err != nil {
+			t.Fatalf("transcribeComplete() error = %v, want nil", err)
+		}
+		if want := []Interval{loopSpan}; !slices.Equal(res.Unchecked, want) || res.Repetitions != 15 || len(res.Words) != len(before)+len(after) {
+			t.Errorf("got unchecked=%v, Repetitions=%d, words=%d; want %v, 15, %d",
+				res.Unchecked, res.Repetitions, len(res.Words), want, len(before)+len(after))
+		}
+	})
+
+	t.Run("loop inside a long tail gap merges into one re-request", func(t *testing.T) {
+		longChunk := Interval{0, 200_000}
+		sparse := slices.Concat(words(10_000), repeatPhrase([]string{"ah"}, 15, 22_000, 500))
+		tr := &scriptedTranscriber{
+			results: []ChunkResult{{Words: sparse, FinishReason: "STOP"}, {FinishReason: "STOP"}},
+			errs:    []error{nil, nil},
+		}
+		res, err := transcribeComplete(context.Background(), tr, longChunk, nil)
+		if err != nil {
+			t.Fatalf("transcribeComplete() error = %v, want nil", err)
+		}
+		wantSpan := Interval{10_400, 200_000}
+		if want := []Interval{longChunk, wantSpan}; !slices.Equal(tr.spans, want) {
+			t.Errorf("requested spans = %v, want %v", tr.spans, want)
+		}
+		if want := []Interval{wantSpan}; !slices.Equal(res.NonSpeech, want) || len(res.Words) != 1 || res.Repetitions != 15 {
+			t.Errorf("got non-speech=%v, words=%d, Repetitions=%d; want %v, 1, 15", res.NonSpeech, len(res.Words), res.Repetitions, want)
+		}
+	})
+}
+
 // TestTranscribeRetryWorstCase keeps the worst case for one transcription
 // request (every call times out and every wait is the longest allowed) inside
 // the analysis job's 3-hour task timeout, so the last task attempt can still
@@ -323,6 +418,7 @@ func TestRunRecheck(t *testing.T) {
 		{name: "permanent error: unchecked at once", tr: &fixedTranscriber{err: genai.APIError{Code: http.StatusBadRequest}}, wantStatus: recheckUnchecked, wantCalls: 1},
 		{name: "no words: non-speech", tr: &fixedTranscriber{res: ChunkResult{FinishReason: "STOP"}}, wantStatus: recheckNonSpeech, wantCalls: 1},
 		{name: "words only outside the span: non-speech", tr: &fixedTranscriber{res: ChunkResult{Words: words(50_000, 250_000)}}, wantStatus: recheckNonSpeech, wantCalls: 1},
+		{name: "repetition loop: left unchecked", tr: &fixedTranscriber{res: ChunkResult{Words: repeatPhrase([]string{"ah"}, 15, 110_000, 500)}}, wantStatus: recheckUnchecked, wantCalls: 1},
 		{name: "late in the last attempt: skipped without a request", tr: &fixedTranscriber{err: err429}, last: true, started: 3 * time.Hour, wantStatus: recheckUnchecked},
 	}
 	saved := jobStart
