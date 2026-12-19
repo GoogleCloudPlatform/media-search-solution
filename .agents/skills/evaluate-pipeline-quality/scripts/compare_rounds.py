@@ -23,7 +23,10 @@ compared strictly on the files present in both rounds; cost per media minute is 
 the exact same files.
 A regression is: a check that passed on the shared files in the baseline and doesn't now; a file whose transcript was
 complete and isn't (including missing/failed); new segment integrity errors or a lost BigQuery row; a higher rate of
-boundaries inside speech above 10%; a failed or slower-than-1.5x job; or cost per media minute more than 20% higher.
+fallback boundaries inside speech above 10% (falling back to inside_own_utterance when comparing against an older
+results.json without inside_speech_fallback); a failed or slower-than-1.5x job; or cost per media minute more than 20%
+higher. Transition boundaries inside speech (inside_speech_transition) are reported as informational and never flagged
+as a regression.
 """
 import argparse
 import json
@@ -46,9 +49,13 @@ def transcript_status(v):
   return g(v, "transcript", "status") or g(v, "bq_transcript", "status")
 
 
-def inside_count(v):
-  val = g(v, "segments", "inside_own_utterance", default=None)
+def inside_count(v, field="inside_own_utterance"):
+  val = g(v, "segments", field, default=None)
   return len(val) if isinstance(val, list) else None
+
+
+def has_segment_field(files, field):
+  return any(isinstance(g(v, "segments"), dict) and field in v["segments"] for v in files.values())
 
 
 def integrity_issues(v):
@@ -65,11 +72,11 @@ def integrity_issues(v):
   return issues
 
 
-def inside_speech_share(files):
-  """Round-wide share of boundaries inside an utterance, counting only files with speech utterances."""
+def inside_speech_share(files, field="inside_own_utterance"):
+  """Round-wide share of matching boundaries inside an utterance, counting only files with speech utterances."""
   n = d = 0
   for v in files.values():
-    c = inside_count(v)
+    c = inside_count(v, field)
     if c is None:
       continue
     n += c
@@ -105,10 +112,19 @@ def compare_rounds(A, B):
     if was == "pass" and now != "pass":
       regressions.append(f"check '{c['check']}': pass -> {now}")
 
+  a_common = {f: v for f, v in A["files"].items() if v["id"] in common}
+  b_common = {f: v for f, v in B["files"].items() if v["id"] in common}
+  a_has_fb = has_segment_field(a_common, "inside_speech_fallback")
+  b_has_fb = has_segment_field(b_common, "inside_speech_fallback")
+  use_fallback = a_has_fb and b_has_fb
+  gate_field = "inside_speech_fallback" if use_fallback else "inside_own_utterance"
+  gate_label = "fallback boundaries inside speech" if use_fallback else "boundaries inside speech"
+
+  fmt = lambda v, b, field: f"{inside_count(v, field)}/{b}" if inside_count(v, field) is not None else None
+
   for cid in sorted(fb, key=lambda k: -(fb[k][1].get("duration_s") or 0)):
     f_new, y = fb[cid]
     x = fa.get(cid, (None, {}))[1]
-    ix, iy = inside_count(x), inside_count(y)
     bx, by = g(x, "segments", "boundaries"), g(y, "segments", "boundaries")
     tx, ty = transcript_status(x), transcript_status(y)
     row = {
@@ -120,8 +136,11 @@ def compare_rounds(A, B):
         "unchecked_s": (g(x, "transcript", "unchecked_s"), g(y, "transcript", "unchecked_s")),
         "segments": (g(x, "segments", "count"), g(y, "segments", "count")),
         "gaps_or_overlaps": (g(x, "segments", "gaps_or_overlaps"), g(y, "segments", "gaps_or_overlaps")),
-        "inside_speech": (f"{ix}/{bx}" if ix is not None else None, f"{iy}/{by}" if iy is not None else None),
+        "inside_speech": (fmt(x, bx, "inside_own_utterance"), fmt(y, by, "inside_own_utterance")),
+        "inside_speech_fallback": (fmt(x, bx, "inside_speech_fallback"), fmt(y, by, "inside_speech_fallback")),
+        "inside_speech_transition": (fmt(x, bx, "inside_speech_transition"), fmt(y, by, "inside_speech_transition")),
         "cut_share": (g(x, "segments", "cut_share"), g(y, "segments", "cut_share")),
+        "transition_share": (g(x, "segments", "transition_share"), g(y, "segments", "transition_share")),
         "category": (g(x, "category_detected"), g(y, "category_detected")),
     }
     rows.append(row)
@@ -134,10 +153,11 @@ def compare_rounds(A, B):
       regressions.append(f"{cid}: segments present -> missing (no BigQuery row)")
     elif err_x is not None and err_y is not None and err_y > err_x:
       regressions.append(f"{cid}: segment integrity issues {err_x} -> {err_y} (gaps/overlaps {row['gaps_or_overlaps']})")
-    if ix is not None and iy is not None and bx and by:
-      rx, ry = ix / bx, iy / by
+    gx, gy = inside_count(x, gate_field), inside_count(y, gate_field)
+    if gx is not None and gy is not None and bx and by:
+      rx, ry = gx / bx, gy / by
       if ry > rx and ry > 0.10:
-        regressions.append(f"{cid}: boundaries inside speech {ix}/{bx} ({rx:.1%}) -> {iy}/{by} ({ry:.1%}) (over 10%)")
+        regressions.append(f"{cid}: {gate_label} {gx}/{bx} ({rx:.1%}) -> {gy}/{by} ({ry:.1%}) (over 10%)")
     if g(x, "run", "succeeded") == 1 and g(y, "run", "succeeded") != 1:
       regressions.append(f"{cid}: job succeeded -> {g(y, 'run', 'succeeded')}")
     mx, my = row["minutes"]
@@ -154,10 +174,12 @@ def compare_rounds(A, B):
   if same_files and not cost_a.get("error") and not cost_b.get("error") and cx and cy and cy > 1.2 * cx:
     regressions.append(f"cost per media minute {cx} -> {cy}")
 
-  sx = inside_speech_share({f: v for f, v in A["files"].items() if v["id"] in common})
-  sy = inside_speech_share({f: v for f, v in B["files"].items() if v["id"] in common})
-  if sx is not None and sy is not None and sy > sx + 0.02:
-    regressions.append(f"round-wide share of boundaries inside speech {sx} -> {sy}")
+  sx = inside_speech_share(a_common, gate_field)
+  sy = inside_speech_share(b_common, gate_field)
+  tx = inside_speech_share(a_common, "inside_speech_transition") if has_segment_field(a_common, "inside_speech_transition") else None
+  ty = inside_speech_share(b_common, "inside_speech_transition") if has_segment_field(b_common, "inside_speech_transition") else None
+  if sx is not None and sy is not None and round(sy - sx, 6) > 0.02:
+    regressions.append(f"round-wide share of {gate_label} {sx} -> {sy}")
 
   out = {
       "baseline": A.get("suffix"), "new": B.get("suffix"), "same_files": same_files,
@@ -165,7 +187,8 @@ def compare_rounds(A, B):
       "files_only_in_new": only_new,
       "warnings": warnings,
       "checks": checks, "files": rows,
-      "inside_speech_share": {"baseline": sx, "new": sy},
+      "inside_speech_share": {"baseline": sx, "new": sy, "metric": gate_field},
+      "inside_speech_transition_share": {"baseline": tx, "new": ty},
       "cost": {"baseline": A.get("cost"), "new": B.get("cost")},
       "regressions": regressions,
   }
@@ -203,7 +226,15 @@ def main():
   if g(out, "cost", "baseline", "partial_estimate") or g(out, "cost", "new", "partial_estimate"):
     cost_note += " (partial estimate: unpriced models excluded)"
   print(f"cost per media minute: {cx} -> {cy}{cost_note}")
-  print(f"share of boundaries inside speech: {out['inside_speech_share']['baseline']} -> {out['inside_speech_share']['new']}")
+  sx = out["inside_speech_share"]["baseline"]
+  sy = out["inside_speech_share"]["new"]
+  if out["inside_speech_share"].get("metric") == "inside_speech_fallback":
+    print(f"share of fallback boundaries inside speech: {sx} -> {sy}")
+  else:
+    print(f"share of boundaries inside speech (using inside_own_utterance; fallback split missing in one or both rounds): {sx} -> {sy}")
+  tx = out["inside_speech_transition_share"]["baseline"]
+  ty = out["inside_speech_transition_share"]["new"]
+  print(f"share of transition boundaries inside speech (informational): {tx} -> {ty}")
   print(f"{len(out['regressions'])} regressions" + (":" if out["regressions"] else ""))
   for r in out["regressions"]:
     print("  -", r)
