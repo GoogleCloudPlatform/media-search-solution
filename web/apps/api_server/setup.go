@@ -84,15 +84,17 @@ func InitState(ctx context.Context) {
 	datasetName := config.BigQueryDataSource.DatasetName
 	mediaTableName := config.BigQueryDataSource.MediaTable
 	embeddingTableName := config.BigQueryDataSource.EmbeddingTable
+	shotEmbeddingTableName := config.BigQueryDataSource.ShotEmbeddingTable
 
 	state.searchService = &services.SearchService{
-		BigqueryClient: cloudClients.BiqQueryClient,
-		EmbeddingModel: cloudClients.EmbeddingModels["multi-lingual"],
-		DatasetName:    datasetName,
-		MediaTable:     mediaTableName,
-		EmbeddingTable: embeddingTableName,
-		ModelName:      config.EmbeddingModels["multi-lingual"].Model,
-		EmbedConfig:    config.EmbeddingModels["multi-lingual"].EmbedContentConfig(),
+		BigqueryClient:     cloudClients.BiqQueryClient,
+		EmbeddingModel:     cloudClients.EmbeddingModels["multi-lingual"],
+		DatasetName:        datasetName,
+		MediaTable:         mediaTableName,
+		EmbeddingTable:     embeddingTableName,
+		ShotEmbeddingTable: shotEmbeddingTableName,
+		ModelName:          config.EmbeddingModels["multi-lingual"].Model,
+		EmbedConfig:        config.EmbeddingModels["multi-lingual"].EmbedContentConfig(),
 	}
 
 	state.mediaService = &services.MediaService{

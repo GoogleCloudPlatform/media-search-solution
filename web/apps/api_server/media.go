@@ -17,6 +17,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"strconv"
 
@@ -54,37 +55,11 @@ func MediaRouter(r *gin.RouterGroup) {
 				return
 			}
 
-			out := make(map[string]*model.Media, 0)
-
-			// Convert the results into a map driven by the media id
-			for _, r := range segmentResults {
-				var med *model.Media
-				if m, ok := out[r.MediaId]; !ok {
-					m, err := state.mediaService.Get(c, r.MediaId)
-					if err != nil {
-						log.Print(err)
-						c.Status(400)
-						return
-					}
-					// Clear the segments
-					m.Segments = make([]*model.Segment, 0)
-					out[r.MediaId] = m
-					med = m
-				} else {
-					med = m
-				}
-
-				s, err := state.mediaService.GetSegment(c, r.MediaId, r.SequenceNumber)
-				if err != nil {
-					c.Status(400)
-					return
-				}
-				med.Segments = append(med.Segments, s)
-			}
-			// Reduce
-			results := make([]*model.Media, 0)
-			for _, v := range out {
-				results = append(results, v)
+			results, err := assembleSearchMedia(c, segmentResults, state.mediaService.Get, state.mediaService.GetSegment)
+			if err != nil {
+				log.Print(err)
+				c.Status(400)
+				return
 			}
 			c.JSON(200, results)
 		})
@@ -122,4 +97,88 @@ func MediaRouter(r *gin.RouterGroup) {
 			c.JSON(200, out)
 		})
 	}
+}
+
+// assembleSearchMedia groups ranked segment matches by media ID in first-seen
+// rank order, reusing segments already loaded by getMedia (so Shots, StartMs,
+// EndMs, and BoundarySource are preserved without an extra BigQuery round-trip)
+// and falling back to getSegment only when a segment is absent.
+func assembleSearchMedia(
+	ctx context.Context,
+	segmentResults []*model.SegmentMatchResult,
+	getMedia func(context.Context, string) (*model.Media, error),
+	getSegment func(context.Context, string, int) (*model.Segment, error),
+) ([]*model.Media, error) {
+	out := make(map[string]*model.Media, len(segmentResults))
+	segIndex := make(map[string]map[int]*model.Segment, len(segmentResults))
+	order := make([]string, 0, len(segmentResults))
+
+	for _, r := range segmentResults {
+		med, ok := out[r.MediaId]
+		if !ok {
+			m, err := getMedia(ctx, r.MediaId)
+			if err != nil {
+				return nil, err
+			}
+			bySeq := make(map[int]*model.Segment, len(m.Segments))
+			for _, seg := range m.Segments {
+				if seg != nil {
+					bySeq[seg.SequenceNumber] = seg
+				}
+			}
+			segIndex[r.MediaId] = bySeq
+			m.Segments = make([]*model.Segment, 0)
+			out[r.MediaId] = m
+			order = append(order, r.MediaId)
+			med = m
+		}
+
+		s, ok := segIndex[r.MediaId][r.SequenceNumber]
+		if !ok {
+			var err error
+			s, err = getSegment(ctx, r.MediaId, r.SequenceNumber)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			copied := *s
+			s = &copied
+		}
+
+		if len(r.MatchedShots) > 0 {
+			s.MatchedShots = enrichMatchedShots(r.MatchedShots, s.Shots)
+		}
+		med.Segments = append(med.Segments, s)
+	}
+
+	results := make([]*model.Media, 0, len(order))
+	for _, id := range order {
+		results = append(results, out[id])
+	}
+	return results, nil
+}
+
+func enrichMatchedShots(matched []*model.MatchedShot, shots []*model.Shot) []*model.MatchedShot {
+	byIdx := make(map[int]*model.Shot, len(shots))
+	for _, sh := range shots {
+		if sh != nil {
+			byIdx[sh.Index] = sh
+		}
+	}
+	enriched := make([]*model.MatchedShot, 0, len(matched))
+	for _, ms := range matched {
+		if ms == nil {
+			continue
+		}
+		cp := *ms
+		if len(ms.Matches) > 0 {
+			cp.Matches = append([]model.ShotListMatch(nil), ms.Matches...)
+		}
+		if sh, ok := byIdx[ms.ShotIndex]; ok {
+			cp.StartMs = sh.StartMs
+			cp.EndMs = sh.EndMs
+		}
+		enriched = append(enriched, &cp)
+	}
+	return enriched
 }
