@@ -10,8 +10,9 @@ approval before anything that costs money or changes infrastructure.
 | Task | Skill |
 | --- | --- |
 | Test a PR, release or configuration change on the reference corpus and report it against a baseline | `evaluate-pipeline-quality` |
+| Ingest, monitor, diagnose, clean up or re-run media files through the pipeline | `operate-media-pipeline` |
 
-More skills (configuration, models, deployment, operations) will be added one PR at a time.
+More skills (configuration, models, deployment) will be added one PR at a time.
 
 ## Conventions
 
