@@ -271,6 +271,84 @@ func transcriptText(utts []Utterance, startMs, endMs int64) string {
 	return strings.Join(parts, " ")
 }
 
+func wordMidMs(w Word) int64 {
+	return w.StartMs + (w.EndMs-w.StartMs)/2
+}
+
+func wordInUtterance(w Word, u Utterance) bool {
+	if u.Speaker != "" && w.Speaker != u.Speaker {
+		return false
+	}
+	return w.StartMs >= u.StartMs && w.EndMs <= u.EndMs
+}
+
+// sliceShotTranscript assigns every non-blank word whose midpoint falls inside
+// [startMs, endMs) (or [startMs, endMs] when includeEnd is true, for the final
+// shot so a trailing word whose midpoint lands on endMs is not dropped) and
+// joins them with single spaces.
+//
+// continuesPrev is true when at least one non-empty utterance contains both a
+// non-blank word assigned strictly before startMs and one assigned to this shot.
+// continuesNext is true symmetrically when at least one non-empty utterance
+// contains both a non-blank word assigned to this shot and one assigned after it.
+// Returns ("", false, false) when endMs <= startMs or no words fall in the shot.
+func sliceShotTranscript(words []Word, utts []Utterance, startMs, endMs int64, includeEnd bool) (text string, continuesPrev, continuesNext bool) {
+	if endMs <= startMs || len(words) == 0 {
+		return "", false, false
+	}
+	var candUtts []Utterance
+	for _, u := range utts {
+		if strings.TrimSpace(u.Text) == "" {
+			continue
+		}
+		if u.EndMs < startMs || u.StartMs > endMs {
+			continue
+		}
+		candUtts = append(candUtts, u)
+	}
+	type uttSpan struct{ before, in, after bool }
+	spans := make([]uttSpan, len(candUtts))
+
+	var parts []string
+	for _, w := range words {
+		trimmed := strings.TrimSpace(w.Text)
+		if trimmed == "" {
+			continue
+		}
+		mid := wordMidMs(w)
+		before := mid < startMs
+		in := !before && (mid < endMs || (includeEnd && mid == endMs))
+		if in {
+			parts = append(parts, trimmed)
+		}
+		for i, u := range candUtts {
+			if !wordInUtterance(w, u) {
+				continue
+			}
+			switch {
+			case before:
+				spans[i].before = true
+			case in:
+				spans[i].in = true
+			default:
+				spans[i].after = true
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return "", false, false
+	}
+	for _, sp := range spans {
+		if sp.in && sp.before {
+			continuesPrev = true
+		}
+		if sp.in && sp.after {
+			continuesNext = true
+		}
+	}
+	return strings.Join(parts, " "), continuesPrev, continuesNext
+}
+
 func abs64(x int64) int64 {
 	if x < 0 {
 		return -x

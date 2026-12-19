@@ -955,9 +955,9 @@ func wordsFromResponse(resp *genai.GenerateContentResponse, offsetMs int64) []Wo
 	return out
 }
 
-// loadTranscript returns the stored utterances and summary, or nil utterances
-// when there is no usable transcript (partial transcripts are usable).
-func loadTranscript(cfg *common.BasicRunConfig) ([]Utterance, TranscriptSummary) {
+// loadTranscriptDoc returns the stored transcript document and summary, or a
+// nil document when there is no usable transcript (partial transcripts are usable).
+func loadTranscriptDoc(cfg *common.BasicRunConfig) (*Transcript, TranscriptSummary) {
 	var s TranscriptSummary
 	out := cfg.GetStepsOutput([]string{common.TRANSCRIPT_STEP})[common.TRANSCRIPT_STEP]
 	if out == "" || json.Unmarshal([]byte(out), &s) != nil {
@@ -969,6 +969,16 @@ func loadTranscript(cfg *common.BasicRunConfig) ([]Utterance, TranscriptSummary)
 	var t Transcript
 	if err := readDerived(cfg, derivedObject("transcripts", cfg), &t); err != nil {
 		log.Printf("Warning: could not read transcript %s: %v", s.URI, err)
+		return nil, s
+	}
+	return &t, s
+}
+
+// loadTranscript returns the stored utterances and summary, or nil utterances
+// when there is no usable transcript (partial transcripts are usable).
+func loadTranscript(cfg *common.BasicRunConfig) ([]Utterance, TranscriptSummary) {
+	t, s := loadTranscriptDoc(cfg)
+	if t == nil {
 		return nil, s
 	}
 	return t.Utterances, s

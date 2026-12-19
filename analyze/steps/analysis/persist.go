@@ -136,7 +136,13 @@ func getInputObjects(config *common.GenaiRunConfig) (*InputObjects, error) {
 	if probe, err := loadProbe(&config.BasicRunConfig); err == nil { // if NO error: optional field
 		inpubObjects.FrameRate = probe.FrameRate
 	}
-	utts, transcript := loadTranscript(&config.BasicRunConfig)
+	transcriptDoc, transcript := loadTranscriptDoc(&config.BasicRunConfig)
+	var utts []Utterance
+	var words []Word
+	if transcriptDoc != nil {
+		utts = transcriptDoc.Utterances
+		words = transcriptDoc.Words
+	}
 	inpubObjects.TranscriptURI = transcript.URI
 	inpubObjects.TranscriptStatus = transcript.Status
 	inpubObjects.TranscriptCoverage = transcript.Coverage
@@ -188,10 +194,50 @@ func getInputObjects(config *common.GenaiRunConfig) (*InputObjects, error) {
 			}
 			return &desc, nil
 		})
+		applyShotTranscripts(segments, words, utts)
 	}
 	inpubObjects.Segments = segments
 
 	return inpubObjects, nil
+}
+
+// applyShotTranscripts populates Transcript, TranscriptContinuesPrev, and
+// TranscriptContinuesNext on every persisted shot using word-midpoint slicing.
+// When words is empty it leaves all shots untouched. The chronologically last
+// shot uses an inclusive end bound so a trailing word whose midpoint lands on
+// end_ms is not dropped; all earlier shots use [start_ms, end_ms) so contiguous
+// shots across segments never duplicate a boundary word.
+func applyShotTranscripts(segments []*model.Segment, words []Word, utts []Utterance) {
+	if len(words) == 0 {
+		return
+	}
+	var lastShot *model.Shot
+	for _, seg := range segments {
+		if seg == nil {
+			continue
+		}
+		for _, sh := range seg.Shots {
+			if sh == nil || sh.EndMs <= sh.StartMs {
+				continue
+			}
+			if lastShot == nil || sh.EndMs > lastShot.EndMs || (sh.EndMs == lastShot.EndMs && sh.StartMs > lastShot.StartMs) {
+				lastShot = sh
+			}
+		}
+	}
+	for _, seg := range segments {
+		if seg == nil {
+			continue
+		}
+		for _, sh := range seg.Shots {
+			if sh == nil {
+				continue
+			}
+			sh.Transcript, sh.TranscriptContinuesPrev, sh.TranscriptContinuesNext = sliceShotTranscript(
+				words, utts, sh.StartMs, sh.EndMs, sh == lastShot,
+			)
+		}
+	}
 }
 
 func formatSeconds(totalSeconds int) string {
