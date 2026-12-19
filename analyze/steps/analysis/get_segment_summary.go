@@ -32,19 +32,21 @@ const (
 	SEGMENT_SUMMARY_STEP_MODEL = "creative-flash"
 )
 
-func get_segment_summary(genaiRunConfig *common.GenaiRunConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats) (string, error) {
+func get_segment_summary(genaiRunConfig *common.GenaiRunConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats, segShots *SegmentShots, shotStats *shotDescStats) (string, error) {
 	stepConfig, err := common.NewGenaiStepConfig(getSegmentSummaryStepKey(segmentSequenceNumber), genaiRunConfig, nil)
 	if err != nil {
 		return "", err
 	}
 
-	stepConfig.StepLogic = getSegmentSummaryLogicFunc(stepConfig, mediaSummary, contentType, segmentSequenceNumber, utts, clipUse)
+	stepConfig.StepLogic = getSegmentSummaryLogicFunc(stepConfig, mediaSummary, contentType, segmentSequenceNumber, utts, clipUse, segShots, shotStats)
 	return stepConfig.StepLogic()
 }
 
 // getSegmentSummaryLogicFunc describes one segment. clipUse counts how the
-// segment's request was sent.
-func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats) func() (string, error) {
+// segment's request was sent. When segShots is non-empty, the model also
+// describes each shot; shot descriptions are written under
+// _derived/shot_descriptions/ before returning the compact segment JSON.
+func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats, segShots *SegmentShots, shotStats *shotDescStats) func() (string, error) {
 
 	return func() (string, error) {
 		prompt, err := generateSegmentSummaryPrompt(config, mediaSummary, contentType, segmentSequenceNumber)
@@ -88,6 +90,27 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 		clipUse.add(outcome)
 		if utts != nil {
 			generateContentConfig.Prompt += transcriptPromptBlock(utts, generateContentConfig.TimeOriginMs, startMs, endMs, true)
+		}
+
+		if segShots != nil && len(segShots.Shots) > 0 {
+			seq := segmentSequenceNumber + 1
+			generateContentConfig.Schema = model.NewSegmentExtractorWithShotsSchema()
+			generateContentConfig.Prompt += formatShotListPromptBlock(segShots.Shots, generateContentConfig.TimeOriginMs)
+			compact, desc, err := generateSegmentWithShots(seq, generateContentConfig.Prompt, segShots, generateContentConfig.TimeOriginMs, shotStats, func(p string) (string, error) {
+				req := *generateContentConfig
+				req.Prompt = p
+				return config.GenerateContentWithClippingInterval(&req)
+			})
+			if err != nil {
+				return "", err
+			}
+			// Persist the derived shot descriptions before returning compact JSON
+			// so StepCompleted is only written once the derived file is durable.
+			saveSegmentShotDescriptions(seq, desc, shotStats, func(d *SegmentShotDescriptions) error {
+				_, werr := writeDerived(config.BasicRunConfig, shotDescriptionsObject(config.BasicRunConfig, seq), d)
+				return werr
+			})
+			return compact, nil
 		}
 
 		return config.GenerateContentWithClippingInterval(generateContentConfig)

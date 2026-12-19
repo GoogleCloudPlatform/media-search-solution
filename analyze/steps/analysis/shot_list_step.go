@@ -15,8 +15,8 @@
 package main
 
 // ims_shot_list: the shots inside each segment, from the cut pass's scene
-// scores and the final segment boundaries. Written to _derived/shots/<object>.json;
-// nothing reads it yet (shot descriptions and storage come in later changes).
+// scores and the final segment boundaries. Written to _derived/shots/<object>.json
+// and read by get_segment_summaries and persist when [shots] describe is enabled.
 
 import (
 	"encoding/json"
@@ -66,7 +66,7 @@ func get_shot_list(genaiRunConfig *common.GenaiRunConfig) {
 	shots := shotsDefaults(genaiRunConfig.CloudConfig.Shots, seg)
 	out, err := buildAndWriteShotList(cfg, seg, shots)
 	if err != nil {
-		// Nothing depends on the shot list yet: log and continue without marking
+		// Shot descriptions are optional, so log and continue without marking
 		// the step completed so a task retry can try again.
 		log.Printf("Warning: shot list for %s: %v", cfg.InputFile, err)
 		return
