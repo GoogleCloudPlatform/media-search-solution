@@ -116,6 +116,24 @@ func generateEmbeddingsLogicFunc(config *common.GenaiStepConfig) func() (string,
 			}
 		}
 
+		// 4. Generate and insert optional shot embeddings (text + visual).
+		if shotEmbedEnabled(config.GenaiRunConfig.CloudConfig) {
+			shotRows, stats, err := generateShotEmbeddings(config, &media, embeddingCfg)
+			if err != nil {
+				return "", err
+			}
+			log.Printf("Shot embeddings: text=%d visual=%d clamped=%d skipped=%d failed=%d mode=%s",
+				stats.text, stats.visual, stats.clamped, stats.skipped, stats.failed, stats.mode)
+			bqShotEmbeddingTable := config.GenaiRunConfig.CloudConfig.BigQueryDataSource.ShotEmbeddingTable
+			shotInserter := bqClient.Dataset(bqDataset).Table(bqShotEmbeddingTable).Inserter()
+			for i, b := range batch.Bounds(len(shotRows), insertBatchSize) {
+				if err := shotInserter.Put(config.BasicRunConfig.Ctx, shotRows[b[0]:b[1]]); err != nil {
+					return "", fmt.Errorf("inserting batch %d of shot embeddings into BigQuery: %w", i+1, err)
+				}
+			}
+			return fmt.Sprintf("generated and persisted embeddings for %d segments and %d shot embeddings", len(toInsert), len(shotRows)), nil
+		}
+
 		return fmt.Sprintf("generated and persisted embeddings for %d segments", len(toInsert)), nil
 	}
 }

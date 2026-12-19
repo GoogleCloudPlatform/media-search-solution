@@ -38,5 +38,9 @@ go_test(
     name = "reembed_test",
     srcs = ["main_test.go"],
     embed = [":reembed_lib"],
-    deps = ["@org_golang_google_genai//:genai"],
+    deps = [
+        "//pkg/model",
+        "@org_golang_google_genai//:genai",
+        "@org_golang_x_time//rate",
+    ],
 )

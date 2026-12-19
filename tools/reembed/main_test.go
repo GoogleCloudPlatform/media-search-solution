@@ -18,9 +18,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 
+	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
+	"golang.org/x/time/rate"
 	"google.golang.org/genai"
 )
 
@@ -61,6 +64,8 @@ func TestRunValidatesFlags(t *testing.T) {
 	}{
 		{name: "missing_project", opts: options{rpm: 100}},
 		{name: "non_positive_rpm", opts: options{project: "p", rpm: 0}},
+		{name: "invalid_target", opts: options{project: "p", rpm: 100, target: "videos"}},
+		{name: "missing_shot_table", opts: options{project: "p", rpm: 100, target: "shots"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -68,5 +73,92 @@ func TestRunValidatesFlags(t *testing.T) {
 				t.Errorf("run(%+v) = nil, want error", tc.opts)
 			}
 		})
+	}
+}
+
+func TestParseTarget(t *testing.T) {
+	tests := []struct {
+		in              string
+		wantSeg, wantSh bool
+		wantErr         bool
+	}{
+		{"", true, false, false},
+		{"segments", true, false, false},
+		{"shots", false, true, false},
+		{"both", true, true, false},
+		{"unknown", false, false, true},
+	}
+	for _, tc := range tests {
+		seg, sh, err := parseTarget(tc.in)
+		if (err != nil) != tc.wantErr || seg != tc.wantSeg || sh != tc.wantSh {
+			t.Errorf("parseTarget(%q) = (%v, %v, %v), want (%v, %v, err=%v)", tc.in, seg, sh, err, tc.wantSeg, tc.wantSh, tc.wantErr)
+		}
+	}
+}
+
+func TestEmbedShotsBatchingAndFlush(t *testing.T) {
+	limiter := rate.NewLimiter(rate.Inf, 1)
+	todo := []missingShot{
+		{MediaID: "m1", SequenceNumber: 1, ShotIndex: 1, Description: "First shot.", People: []string{"speaker"}},
+		{MediaID: "m1", SequenceNumber: 1, ShotIndex: 2, Description: "  ", People: []string{" "}}, // skipped
+		{MediaID: "m1", SequenceNumber: 1, ShotIndex: 3, OnScreenText: "TITLE"},
+		{MediaID: "m1", SequenceNumber: 2, ShotIndex: 1, Description: "Fourth shot."},
+	}
+	var (
+		embeddedTexts []string
+		batchSizes    []int
+		allRows       []*model.ShotEmbedding
+	)
+	embed := func(_ context.Context, text string) ([]float64, error) {
+		embeddedTexts = append(embeddedTexts, text)
+		return []float64{float64(len(text))}, nil
+	}
+	insert := func(_ context.Context, rows []*model.ShotEmbedding) error {
+		batchSizes = append(batchSizes, len(rows))
+		allRows = append(allRows, rows...)
+		return nil
+	}
+
+	inserted, skipped, err := embedShots(context.Background(), todo, "gemini-embedding-2", limiter, 2, embed, insert)
+	if err != nil {
+		t.Fatalf("embedShots error = %v", err)
+	}
+	if inserted != 3 || skipped != 1 {
+		t.Errorf("got inserted=%d skipped=%d, want 3, 1", inserted, skipped)
+	}
+	if !reflect.DeepEqual(batchSizes, []int{2, 1}) {
+		t.Errorf("batchSizes = %v, want [2 1]", batchSizes)
+	}
+	wantTexts := []string{
+		"First shot.\nPeople: speaker",
+		"On-screen text: TITLE",
+		"Fourth shot.",
+	}
+	if !reflect.DeepEqual(embeddedTexts, wantTexts) {
+		t.Errorf("embeddedTexts = %v, want %v", embeddedTexts, wantTexts)
+	}
+	for _, r := range allRows {
+		if r.Kind != model.ShotEmbeddingKindText || r.ModelName != "gemini-embedding-2" {
+			t.Errorf("unexpected row metadata: %+v", r)
+		}
+	}
+
+	// Partial batch is flushed when a later embedding fails.
+	var flushed int
+	boom := errors.New("boom")
+	_, _, err = embedShots(context.Background(), todo, "gemini-embedding-2", limiter, 10, func(_ context.Context, text string) ([]float64, error) {
+		if text == "Fourth shot." {
+			return nil, boom
+		}
+		return []float64{1}, nil
+	}, func(_ context.Context, rows []*model.ShotEmbedding) error {
+		flushed += len(rows)
+		return nil
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want boom", err)
+	}
+	if flushed != 2 {
+		t.Errorf("flushed = %d, want 2 before error", flushed)
 	}
 }
