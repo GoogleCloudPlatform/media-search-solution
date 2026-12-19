@@ -242,6 +242,18 @@ type Shots struct {
 	EmbedConcurrency int `toml:"embed_concurrency"`
 }
 
+// Ontology configures the opt-in controlled-vocabulary registry and grounding
+// BigQuery tables. Defaults to Enabled = false until grounding steps are enabled.
+type Ontology struct {
+	Enabled               bool   `toml:"enabled"`
+	Dataset               string `toml:"dataset"`
+	RestrictedDataset     string `toml:"restricted_dataset"`
+	AssetProfileTable     string `toml:"asset_profile_table"`
+	SegmentConceptsTable  string `toml:"segment_concepts_table"`
+	GroundingRejectsTable string `toml:"grounding_rejects_table"`
+	CatalogPath           string `toml:"catalog_path"`
+}
+
 // Config represents the overall configuration for the application.
 type Config struct {
 	Application struct {
@@ -261,6 +273,7 @@ type Config struct {
 	Transcription      Transcription                     `toml:"transcription"`         // Optional transcript step.
 	Segmentation       Segmentation                      `toml:"segmentation"`          // Segmentation strategy.
 	Shots              Shots                             `toml:"shots"`                 // Shot list inside each segment.
+	Ontology           Ontology                          `toml:"ontology"`              // Opt-in ontology registry and grounding tables.
 }
 
 func (c *Config) Replace(newConfig *Config) {
@@ -276,6 +289,7 @@ func (c *Config) Replace(newConfig *Config) {
 	c.Transcription = newConfig.Transcription
 	c.Segmentation = newConfig.Segmentation
 	c.Shots = newConfig.Shots
+	c.Ontology = newConfig.Ontology
 }
 
 // NewConfig creates a new Config instance with initialized maps and defaults.

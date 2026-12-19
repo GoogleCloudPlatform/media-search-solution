@@ -30,6 +30,7 @@ import (
 
 	"cloud.google.com/go/bigquery"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
+	"github.com/GoogleCloudPlatform/media-search-solution/pkg/ontology"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/api/option"
@@ -475,4 +476,186 @@ func TestFormatShotEmbedText(t *testing.T) {
 		People:       []string{"a presenter"},
 		OnScreenText: "LIVE",
 	}))
+}
+
+func loadTerraformLocalSchema(t *testing.T, relPath []string, localName string) (bigquery.Schema, string) {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tfPath string
+	for {
+		cand := filepath.Join(append([]string{dir}, relPath...)...)
+		if _, err := os.Stat(cand); err == nil {
+			tfPath = cand
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatalf("could not locate %s", filepath.Join(relPath...))
+		}
+		dir = parent
+	}
+	raw, err := os.ReadFile(tfPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	re := regexp.MustCompile(`(?s)\b` + regexp.QuoteMeta(localName) + `\s*=\s*<<EOF\n(.*?)\nEOF`)
+	m := re.FindSubmatch(raw)
+	if m == nil {
+		t.Fatalf("could not extract local %s schema heredoc from %s", localName, tfPath)
+	}
+	schema, err := bigquery.SchemaFromJSON(m[1])
+	if err != nil {
+		t.Fatalf("SchemaFromJSON(%s) failed: %v", localName, err)
+	}
+	return schema, string(raw)
+}
+
+func TestOntologyAndGroundingBigQuerySchemas(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	ontologyPath := []string{"build", "terraform", "modules", "ontology", "main.tf"}
+
+	ontologyCases := []struct {
+		localName string
+		tables    []string
+		sample    any
+	}{
+		{
+			localName: "concepts_schema",
+			tables:    []string{"ontology_concepts", "ontology_restricted_concepts"},
+			sample: ontology.Concept{
+				Scheme:         "km_trailer",
+				SchemeVersion:  "1.0",
+				ConceptID:      "title_card",
+				PrefLabel:      "Title Card",
+				AltLabels:      []string{"title slate"},
+				Definition:     "Title display.",
+				Broader:        []string{},
+				Path:           []string{"Title Card"},
+				Tier:           1,
+				Status:         ontology.StatusActive,
+				Flags:          []string{},
+				Attributes:     bigquery.NullJSON{JSONVal: `{"profile":"trailer_promo"}`, Valid: true},
+				Embedding:      []float64{0.1, 0.2},
+				EmbeddingModel: "gemini-embedding-2",
+				LoadedAt:       now,
+			},
+		},
+		{
+			localName: "mappings_schema",
+			tables:    []string{"ontology_mappings", "ontology_restricted_mappings"},
+			sample: ontology.Mapping{
+				FromScheme:  "a",
+				FromVersion: "1.0",
+				FromID:      "1",
+				Relation:    ontology.RelationExactMatch,
+				ToScheme:    "b",
+				ToVersion:   "1.0",
+				ToID:        "2",
+				Provenance:  "official",
+			},
+		},
+		{
+			localName: "manifests_schema",
+			tables:    []string{"ontology_manifests", "ontology_restricted_manifests"},
+			sample: ontology.ManifestRecord{
+				Scheme:          "km_trailer",
+				SchemeVersion:   "1.0",
+				Tier:            1,
+				Loader:          ontology.LoaderJSONL,
+				Redistributable: true,
+				SHA256:          strings.Repeat("0", 64),
+				ConceptCount:    5,
+				ActiveCount:     5,
+				LoadedAt:        now,
+			},
+		},
+	}
+
+	for _, tc := range ontologyCases {
+		tfSchema, raw := loadTerraformLocalSchema(t, ontologyPath, tc.localName)
+		inferred, err := bigquery.InferSchema(tc.sample)
+		if err != nil {
+			t.Fatalf("InferSchema(%s) failed: %v", tc.localName, err)
+		}
+		assertSchemaCovers(t, tc.localName, "", inferred, tfSchema)
+		assert.Len(t, tfSchema, len(inferred), "%s column count mismatch", tc.localName)
+		if _, _, err := (&bigquery.StructSaver{Struct: tc.sample, Schema: tfSchema}).Save(); err != nil {
+			t.Fatalf("StructSaver.Save(%s) failed: %v", tc.localName, err)
+		}
+		for _, resName := range tc.tables {
+			re := regexp.MustCompile(`(?s)resource\s+"google_bigquery_table"\s+"` + regexp.QuoteMeta(resName) + `"\s*\{[^}]*schema\s*=\s*local\.` + regexp.QuoteMeta(tc.localName))
+			assert.True(t, re.MatchString(raw), "table %s must reference local.%s", resName, tc.localName)
+		}
+	}
+
+	// Verify null Attributes round-trips cleanly via StructSaver.
+	conceptsSchema, _ := loadTerraformLocalSchema(t, ontologyPath, "concepts_schema")
+	if _, _, err := (&bigquery.StructSaver{Struct: ontology.Concept{Scheme: "s", SchemeVersion: "1", ConceptID: "id"}, Schema: conceptsSchema}).Save(); err != nil {
+		t.Fatalf("StructSaver.Save(zero Concept) failed: %v", err)
+	}
+
+	groundingCases := []struct {
+		resource string
+		sample   any
+	}{
+		{
+			resource: "media_ds_asset_profile",
+			sample: ontology.AssetProfile{
+				MediaID:        "m1",
+				ProfileID:      "film",
+				ProfileVersion: "1.0",
+				Method:         "hint",
+				Confidence:     0.95,
+				Evidence:       bigquery.NullJSON{JSONVal: `{"source":"sidecar"}`, Valid: true},
+				Candidates:     bigquery.NullJSON{JSONVal: `["film"]`, Valid: true},
+				CreatedAt:      now,
+			},
+		},
+		{
+			resource: "media_ds_segment_concepts",
+			sample: ontology.SegmentConcept{
+				MediaID:        "m1",
+				SequenceNumber: 1,
+				ProfileID:      "film",
+				Axis:           "topic",
+				Scheme:         "km_trailer",
+				SchemeVersion:  "1.0",
+				ConceptID:      "title_card",
+				StartTC:        "00:00:01",
+				EndTC:          "00:00:04",
+				Confidence:     0.9,
+				Evidence:       bigquery.NullJSON{JSONVal: `{"descriptor":1}`, Valid: true},
+				Method:         "enum",
+				CreatedAt:      now,
+			},
+		},
+		{
+			resource: "media_ds_grounding_rejects",
+			sample: ontology.GroundingReject{
+				MediaID:        "m1",
+				SequenceNumber: 1,
+				Axis:           "topic",
+				Reason:         "unknown_concept_id",
+				Payload:        bigquery.NullJSON{JSONVal: `{"raw":"invalid"}`, Valid: true},
+				RunID:          "run-1",
+				CreatedAt:      now,
+			},
+		},
+	}
+
+	for _, tc := range groundingCases {
+		tfSchema := loadTerraformTableSchema(t, tc.resource)
+		inferred, err := bigquery.InferSchema(tc.sample)
+		if err != nil {
+			t.Fatalf("InferSchema(%s) failed: %v", tc.resource, err)
+		}
+		assertSchemaCovers(t, tc.resource, "", inferred, tfSchema)
+		assert.Len(t, tfSchema, len(inferred), "%s column count mismatch", tc.resource)
+		if _, _, err := (&bigquery.StructSaver{Struct: tc.sample, Schema: tfSchema}).Save(); err != nil {
+			t.Fatalf("StructSaver.Save(%s) failed: %v", tc.resource, err)
+		}
+	}
 }
