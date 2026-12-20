@@ -139,8 +139,12 @@ func getSegmentSummariesLogicFunc(config *common.GenaiStepConfig) func() (string
 		var shotStats shotDescStats
 		describeShots := shotDescribeEnabled(config.GenaiRunConfig.CloudConfig)
 		var shotsBySeq map[int]*SegmentShots
+		var frameCache *shotFrameCache
 		if describeShots && len(segmentsToProcess) > 0 {
 			shotsBySeq = loadSegmentShots(config.BasicRunConfig)
+			if config.GenaiRunConfig.CloudConfig.Shots.DescribeMode != describeModeVideo {
+				frameCache = newShotFrameCache(defaultShotFrameCacheBytes)
+			}
 		}
 
 		for _, segmentIndex := range segmentsToProcess {
@@ -154,7 +158,7 @@ func getSegmentSummariesLogicFunc(config *common.GenaiStepConfig) func() (string
 				}()
 				stepKey := getSegmentSummaryStepKey(segmentIndex)
 				log.Printf("Generating summary for segment %d", segmentIndex+1)
-				output, err := get_segment_summary(config.GenaiRunConfig, contentSummaryObj, inputValues[common.CONTENT_TYPE_STEP], segmentIndex, utts, &clipUse, shotsBySeq[segmentIndex+1], &shotStats)
+				output, err := get_segment_summary(config.GenaiRunConfig, contentSummaryObj, inputValues[common.CONTENT_TYPE_STEP], segmentIndex, utts, &clipUse, shotsBySeq[segmentIndex+1], &shotStats, frameCache)
 				resultsChan <- result{stepKey: stepKey, output: output, err: err}
 			}(segmentIndex)
 		}

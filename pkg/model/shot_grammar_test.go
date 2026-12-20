@@ -168,4 +168,41 @@ func TestNewSegmentExtractorWithShotsSchema(t *testing.T) {
 	if !slices.Equal(mt.Items.Required, []string{"offset_s", "type"}) {
 		t.Errorf("missed_transitions.Items.Required = %v, want [offset_s type]", mt.Items.Required)
 	}
+	if ncl, ok := props["needs_closer_look"]; !ok || ncl.Type != "boolean" {
+		t.Errorf("needs_closer_look = %#v, want optional boolean property", ncl)
+	}
+	if slices.Contains(shots.Items.Required, "needs_closer_look") {
+		t.Errorf("needs_closer_look should be optional, not in Required: %v", shots.Items.Required)
+	}
+	if _, hasNearBlack := props["near_black"]; hasNearBlack {
+		t.Errorf("near_black should be set deterministically by Go, not present in model schema")
+	}
+}
+
+func TestNewShotDescriptionsChunkSchema(t *testing.T) {
+	s := NewShotDescriptionsChunkSchema()
+	if s.Type != "object" {
+		t.Fatalf("Type = %q, want object", s.Type)
+	}
+	if !slices.Equal(s.Required, []string{"shots"}) {
+		t.Errorf("Required = %v, want [shots]", s.Required)
+	}
+	for _, forbidden := range []string{"sequence", "start", "end", "script"} {
+		if _, ok := s.Properties[forbidden]; ok {
+			t.Errorf("chunk schema unexpectedly contains segment field %q", forbidden)
+		}
+	}
+	shots := s.Properties["shots"]
+	if shots == nil || shots.Type != "array" || shots.Items == nil {
+		t.Fatalf("shots = %#v, want array of shot items", shots)
+	}
+	if ncl := shots.Items.Properties["needs_closer_look"]; ncl == nil || ncl.Type != "boolean" {
+		t.Errorf("needs_closer_look = %#v, want boolean", ncl)
+	}
+	if slices.Contains(shots.Items.Required, "needs_closer_look") {
+		t.Errorf("needs_closer_look should be optional")
+	}
+	if _, hasNearBlack := shots.Items.Properties["near_black"]; hasNearBlack {
+		t.Errorf("near_black should not be in chunk schema")
+	}
 }

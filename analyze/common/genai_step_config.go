@@ -238,6 +238,29 @@ func (config *GenaiStepConfig) GenerateContentWithClippingInterval(generateConte
 		generateContentConfig.Schema)
 }
 
+// GenerateContentWithParts calls the model with caller-supplied user parts
+// (such as interleaved text labels, inline image frames, or video references)
+// without creating a context cache.
+func (config *GenaiStepConfig) GenerateContentWithParts(cfg *GenerateContentConfig, parts []*genai.Part) (string, error) {
+	return cloud.GenerateMultiModalResponse(
+		config.BasicRunConfig.Ctx,
+		config.Counters.InputCounter,
+		config.Counters.OutputCounter,
+		config.Counters.RetryCounter,
+		config.GenaiRunConfig.AgentModels[cfg.ModelName],
+		cfg.SystemInstruction,
+		"", // no context cache
+		userPartsContents(parts),
+		cfg.Schema)
+}
+
+func userPartsContents(parts []*genai.Part) []*genai.Content {
+	return []*genai.Content{{
+		Role:  genai.RoleUser,
+		Parts: parts,
+	}}
+}
+
 // clippedContents is the request for a prompt about [start, end] of the video at fileURI.
 func clippedContents(prompt, fileURI string, start, end time.Duration) []*genai.Content {
 	return []*genai.Content{{

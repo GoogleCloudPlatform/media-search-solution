@@ -169,3 +169,52 @@ func TestShotsDescribe(t *testing.T) {
 		})
 	}
 }
+
+func TestShotsDescribeOptions(t *testing.T) {
+	t.Run("omitted leaves zero values", func(t *testing.T) {
+		cfg := NewConfig()
+		if _, err := toml.Decode("[shots]\nenabled = true\ndescribe = true\n", cfg); err != nil {
+			t.Fatal(err)
+		}
+		s := cfg.Shots
+		if s.DescribeMode != "" || s.DescribeFrames != "" || s.DescribeChunkSize != 0 || s.DescribeMaxFrames != 0 || s.DescribeEscalation != "" {
+			t.Errorf("unexpected non-zero defaults: %+v", s)
+		}
+	})
+
+	t.Run("explicit values and overlay", func(t *testing.T) {
+		cfg := NewConfig()
+		base := `
+[shots]
+describe_mode = "frames"
+describe_frames = "adaptive"
+describe_chunk_size = 10
+describe_max_frames = 6
+describe_escalation = "off"
+`
+		overlay := `
+[shots]
+describe_mode = "video"
+describe_frames = "tri"
+describe_chunk_size = 8
+describe_max_frames = 4
+describe_escalation = "flagged"
+`
+		if _, err := toml.Decode(base, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Shots.DescribeMode != "frames" || cfg.Shots.DescribeFrames != "adaptive" ||
+			cfg.Shots.DescribeChunkSize != 10 || cfg.Shots.DescribeMaxFrames != 6 ||
+			cfg.Shots.DescribeEscalation != "off" {
+			t.Fatalf("base mismatch: %+v", cfg.Shots)
+		}
+		if _, err := toml.Decode(overlay, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Shots.DescribeMode != "video" || cfg.Shots.DescribeFrames != "tri" ||
+			cfg.Shots.DescribeChunkSize != 8 || cfg.Shots.DescribeMaxFrames != 4 ||
+			cfg.Shots.DescribeEscalation != "flagged" {
+			t.Errorf("overlay mismatch: %+v", cfg.Shots)
+		}
+	})
+}

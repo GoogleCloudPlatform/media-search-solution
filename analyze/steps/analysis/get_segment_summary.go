@@ -19,6 +19,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -26,19 +27,20 @@ import (
 
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
+	"google.golang.org/genai"
 )
 
 const (
 	SEGMENT_SUMMARY_STEP_MODEL = "creative-flash"
 )
 
-func get_segment_summary(genaiRunConfig *common.GenaiRunConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats, segShots *SegmentShots, shotStats *shotDescStats) (string, error) {
+func get_segment_summary(genaiRunConfig *common.GenaiRunConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats, segShots *SegmentShots, shotStats *shotDescStats, frameCache *shotFrameCache) (string, error) {
 	stepConfig, err := common.NewGenaiStepConfig(getSegmentSummaryStepKey(segmentSequenceNumber), genaiRunConfig, nil)
 	if err != nil {
 		return "", err
 	}
 
-	stepConfig.StepLogic = getSegmentSummaryLogicFunc(stepConfig, mediaSummary, contentType, segmentSequenceNumber, utts, clipUse, segShots, shotStats)
+	stepConfig.StepLogic = getSegmentSummaryLogicFunc(stepConfig, mediaSummary, contentType, segmentSequenceNumber, utts, clipUse, segShots, shotStats, frameCache)
 	return stepConfig.StepLogic()
 }
 
@@ -46,7 +48,7 @@ func get_segment_summary(genaiRunConfig *common.GenaiRunConfig, mediaSummary *mo
 // segment's request was sent. When segShots is non-empty, the model also
 // describes each shot; shot descriptions are written under
 // _derived/shot_descriptions/ before returning the compact segment JSON.
-func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats, segShots *SegmentShots, shotStats *shotDescStats) func() (string, error) {
+func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats, segShots *SegmentShots, shotStats *shotDescStats, frameCache *shotFrameCache) func() (string, error) {
 
 	return func() (string, error) {
 		prompt, err := generateSegmentSummaryPrompt(config, mediaSummary, contentType, segmentSequenceNumber)
@@ -97,12 +99,44 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 
 		if segShots != nil && len(segShots.Shots) > 0 {
 			seq := segmentSequenceNumber + 1
-			generateContentConfig.Schema = model.NewSegmentExtractorWithShotsSchema()
-			generateContentConfig.Prompt += formatShotListPromptBlock(segShots.Shots, generateContentConfig.TimeOriginMs)
-			compact, desc, err := generateSegmentWithShots(seq, generateContentConfig.Prompt, segShots, generateContentConfig.TimeOriginMs, shotStats, func(p string) (string, error) {
-				req := *generateContentConfig
-				req.Prompt = p
-				return config.GenerateContentWithClippingInterval(&req)
+			shotsCfg := config.GenaiRunConfig.CloudConfig.Shots
+			extract := extractFrameJPEG
+			if frameCache != nil {
+				extract = func(ctx context.Context, mediaPath string, tsMs int64) ([]byte, error) {
+					return frameCache.GetOrExtract(ctx, mediaPath, tsMs, extractFrameJPEG)
+				}
+			}
+			compact, desc, err := runSegmentShotDescription(config.BasicRunConfig.Ctx, segmentShotModeConfig{
+				seq:        seq,
+				startMs:    startMs,
+				startLabel: segmentTimeSpan.Start,
+				endLabel:   segmentTimeSpan.End,
+				originMs:   generateContentConfig.TimeOriginMs,
+				basePrompt: generateContentConfig.Prompt,
+				segShots:   segShots,
+				utts:       utts,
+				shotsCfg:   shotsCfg,
+				stats:      shotStats,
+				generateVideo: func(p string, withShotsSchema bool) (string, error) {
+					req := *generateContentConfig
+					req.Prompt = p
+					if withShotsSchema {
+						req.Schema = model.NewSegmentExtractorWithShotsSchema()
+					}
+					return config.GenerateContentWithClippingInterval(&req)
+				},
+				resolveMediaPath: func() (string, error) {
+					return inputPath(config.BasicRunConfig)
+				},
+				extractFrame: extract,
+				generateChunk: func(parts []*genai.Part) (string, error) {
+					chunkCfg := &common.GenerateContentConfig{
+						ModelName:         SEGMENT_SUMMARY_STEP_MODEL,
+						SystemInstruction: generateContentConfig.SystemInstruction,
+						Schema:            model.NewShotDescriptionsChunkSchema(),
+					}
+					return config.GenerateContentWithParts(chunkCfg, parts)
+				},
 			})
 			if err != nil {
 				return "", err

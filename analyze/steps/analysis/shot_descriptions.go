@@ -22,6 +22,7 @@ package main
 // metadata size limits.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -31,10 +32,24 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/cloud"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
+	"google.golang.org/genai"
+)
+
+const (
+	describeModeFrames = "frames"
+	describeModeVideo  = "video"
+
+	describeEscalationOff     = "off"
+	describeEscalationFlagged = "flagged"
+
+	defaultDescribeChunkSize = 10
+	maxChunkScriptRunes      = 6000
+	maxShotSpokenRunes       = 240
 )
 
 // MissedTransition is a transition inside a shot that the detector missed.
@@ -60,6 +75,8 @@ type ShotDescription struct {
 	InferredNames      []string           `json:"inferred_names,omitempty"`
 	SameShotAsPrevious bool               `json:"same_shot_as_previous"`
 	MissedTransitions  []MissedTransition `json:"missed_transitions,omitempty"`
+	NeedsCloserLook    bool               `json:"needs_closer_look,omitempty"`
+	NearBlack          bool               `json:"near_black,omitempty"`
 }
 
 // SegmentShotDescriptions is stored at
@@ -86,11 +103,48 @@ type rawSegmentWithShots struct {
 	Shots    []ShotDescription `json:"shots"`
 }
 
+type rawShotChunk struct {
+	Shots []ShotDescription `json:"shots"`
+}
+
 // shotDescribeEnabled reports whether the analysis asks the per-segment model
 // call to describe each detected shot: [shots] enabled and describe, with
 // windowed segmentation.
 func shotDescribeEnabled(c *cloud.Config) bool {
 	return shotListEnabled(c) && c.Shots.Describe
+}
+
+func normalizeDescribeMode(mode string) (string, error) {
+	if mode == "" {
+		return describeModeFrames, nil
+	}
+	switch mode {
+	case describeModeFrames, describeModeVideo:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("invalid shots.describe_mode %q: must be %q or %q",
+			mode, describeModeFrames, describeModeVideo)
+	}
+}
+
+func normalizeDescribeEscalation(mode string) (string, error) {
+	if mode == "" {
+		return describeEscalationOff, nil
+	}
+	switch mode {
+	case describeEscalationOff, describeEscalationFlagged:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("invalid shots.describe_escalation %q: must be %q or %q",
+			mode, describeEscalationOff, describeEscalationFlagged)
+	}
+}
+
+func describeChunkSize(n int) int {
+	if n <= 0 {
+		return defaultDescribeChunkSize
+	}
+	return n
 }
 
 // shotDescriptionsPrefix is the object prefix for a media file's per-segment
@@ -241,26 +295,7 @@ func parseAndValidateSegmentWithShots(raw string, seq, expectedCount int, origin
 	}
 	sort.Slice(parsed.Shots, func(i, j int) bool { return parsed.Shots[i].Index < parsed.Shots[j].Index })
 
-	rejected := 0
-	for i := range parsed.Shots {
-		sh := &parsed.Shots[i]
-		if sh.ShotSize != "" && !model.IsValidShotSize(sh.ShotSize) {
-			sh.ShotSize = ""
-			rejected++
-		}
-		if sh.CameraAngle != "" && !model.IsValidCameraAngle(sh.CameraAngle) {
-			sh.CameraAngle = ""
-			rejected++
-		}
-		if sh.CameraMovement != "" && !model.IsValidCameraMovement(sh.CameraMovement) {
-			sh.CameraMovement = ""
-			rejected++
-		}
-		for j := range sh.MissedTransitions {
-			offsetMs := int64(math.Round(sh.MissedTransitions[j].OffsetS * 1000))
-			sh.MissedTransitions[j].MediaMs = mediaTimeMs(originMs, offsetMs)
-		}
-	}
+	rejected := sanitizeShotDescriptions(parsed.Shots, originMs)
 
 	return &SegmentShotDescriptions{
 		Sequence:     seq,
@@ -268,6 +303,37 @@ func parseAndValidateSegmentWithShots(raw string, seq, expectedCount int, origin
 		TimeOriginMs: originMs,
 		Shots:        parsed.Shots,
 	}, rejected, nil
+}
+
+// sanitizeShotDescriptions clears out-of-vocabulary MovieLabs grammar values
+// across shots and populates MediaMs on missed transitions relative to originMs.
+func sanitizeShotDescriptions(shots []ShotDescription, originMs int64) int {
+	rejected := 0
+	for i := range shots {
+		rejected += sanitizeShotDescription(&shots[i], originMs)
+	}
+	return rejected
+}
+
+func sanitizeShotDescription(sh *ShotDescription, originMs int64) int {
+	rejected := 0
+	if sh.ShotSize != "" && !model.IsValidShotSize(sh.ShotSize) {
+		sh.ShotSize = ""
+		rejected++
+	}
+	if sh.CameraAngle != "" && !model.IsValidCameraAngle(sh.CameraAngle) {
+		sh.CameraAngle = ""
+		rejected++
+	}
+	if sh.CameraMovement != "" && !model.IsValidCameraMovement(sh.CameraMovement) {
+		sh.CameraMovement = ""
+		rejected++
+	}
+	for j := range sh.MissedTransitions {
+		offsetMs := int64(math.Round(sh.MissedTransitions[j].OffsetS * 1000))
+		sh.MissedTransitions[j].MediaMs = mediaTimeMs(originMs, offsetMs)
+	}
+	return rejected
 }
 
 // generateSegmentWithShots calls generate to produce a segment summary plus
@@ -340,6 +406,423 @@ func generateSegmentWithShots(
 	return compact2, desc2, nil
 }
 
+type shotDescribeOptions struct {
+	seq           int
+	startLabel    string
+	endLabel      string
+	originMs      int64
+	segmentScript string
+	utts          []Utterance
+	mediaPath     string
+	framesMode    string
+	chunkSize     int
+	maxFrames     int
+	extractFrame  frameExtractor
+	stats         *shotDescStats
+	generate      func([]*genai.Part) (string, error)
+}
+
+type segmentShotModeConfig struct {
+	seq              int
+	startMs          int64
+	startLabel       string
+	endLabel         string
+	originMs         int64
+	basePrompt       string
+	segShots         *SegmentShots
+	utts             []Utterance
+	shotsCfg         cloud.Shots
+	stats            *shotDescStats
+	generateVideo    func(prompt string, withShotsSchema bool) (string, error)
+	resolveMediaPath func() (string, error)
+	extractFrame     frameExtractor
+	generateChunk    func(parts []*genai.Part) (string, error)
+}
+
+// runSegmentShotDescription dispatches shot description generation according to
+// shots.describe_mode ("frames" by default, or "video" for the legacy
+// single-call prompt).
+func runSegmentShotDescription(ctx context.Context, cfg segmentShotModeConfig) (string, *SegmentShotDescriptions, error) {
+	mode, err := normalizeDescribeMode(cfg.shotsCfg.DescribeMode)
+	if err != nil {
+		return "", nil, err
+	}
+	framesMode, err := normalizeDescribeFrames(cfg.shotsCfg.DescribeFrames)
+	if err != nil {
+		return "", nil, err
+	}
+	if _, err := normalizeDescribeEscalation(cfg.shotsCfg.DescribeEscalation); err != nil {
+		return "", nil, err
+	}
+	if mode == describeModeVideo {
+		promptWithShots := cfg.basePrompt + formatShotListPromptBlock(cfg.segShots.Shots, cfg.originMs)
+		return generateSegmentWithShots(cfg.seq, promptWithShots, cfg.segShots, cfg.originMs, cfg.stats, func(p string) (string, error) {
+			return cfg.generateVideo(p, true)
+		})
+	}
+
+	// Pass 1: compact segment summary without the shot list.
+	compact, err := cfg.generateVideo(cfg.basePrompt, false)
+	if err != nil {
+		return "", nil, err
+	}
+	localPath, err := cfg.resolveMediaPath()
+	if err != nil {
+		log.Printf("Warning: segment %d: could not resolve local media path for frame-anchored shot descriptions: %v; keeping segment without shots", cfg.seq, err)
+		return compact, nil, nil
+	}
+
+	// Pass 2: frame-anchored chunked shot descriptions.
+	desc := describeSegmentShots(ctx, cfg.segShots.Shots, shotDescribeOptions{
+		seq:           cfg.seq,
+		startLabel:    cfg.startLabel,
+		endLabel:      cfg.endLabel,
+		originMs:      cfg.startMs,
+		segmentScript: extractSegmentScript(compact),
+		utts:          cfg.utts,
+		mediaPath:     localPath,
+		framesMode:    framesMode,
+		chunkSize:     cfg.shotsCfg.DescribeChunkSize,
+		maxFrames:     cfg.shotsCfg.DescribeMaxFrames,
+		extractFrame:  cfg.extractFrame,
+		stats:         cfg.stats,
+		generate:      cfg.generateChunk,
+	})
+	return compact, desc, nil
+}
+
+func extractSegmentScript(raw string) string {
+	var seg compactSegment
+	if err := json.Unmarshal([]byte(raw), &seg); err != nil {
+		return ""
+	}
+	return seg.Script
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if n == maxRunes {
+			return s[:i] + "..."
+		}
+		n++
+	}
+	return s
+}
+
+func formatIndexList(indices []int) string {
+	if len(indices) == 0 {
+		return ""
+	}
+	if len(indices) == 1 {
+		return strconv.Itoa(indices[0])
+	}
+	contiguous := true
+	for i := 1; i < len(indices); i++ {
+		if indices[i] != indices[i-1]+1 {
+			contiguous = false
+			break
+		}
+	}
+	if contiguous {
+		return fmt.Sprintf("%d..%d", indices[0], indices[len(indices)-1])
+	}
+	parts := make([]string, len(indices))
+	for i, idx := range indices {
+		parts[i] = strconv.Itoa(idx)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func frameLabels(n int) []string {
+	switch n {
+	case 0:
+		return nil
+	case 1:
+		return []string{"[MID]"}
+	case 2:
+		return []string{"[IN]", "[OUT]"}
+	case 3:
+		return []string{"[IN]", "[MID]", "[OUT]"}
+	default:
+		labels := make([]string, n)
+		for i := range n {
+			labels[i] = fmt.Sprintf("[%d/%d]", i+1, n)
+		}
+		return labels
+	}
+}
+
+func shotSpokenExcerpt(utts []Utterance, startMs, endMs int64) string {
+	if len(utts) == 0 || endMs <= startMs {
+		return ""
+	}
+	var parts []string
+	for _, u := range utts {
+		text := strings.TrimSpace(u.Text)
+		if text == "" {
+			continue
+		}
+		mid := (u.StartMs + u.EndMs) / 2
+		if mid >= startMs && mid < endMs {
+			parts = append(parts, text)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return truncateRunes(strings.Join(parts, " "), maxShotSpokenRunes)
+}
+
+func formatShotChunkPreamble(chunk []Shot, opts shotDescribeOptions) string {
+	expected := make([]int, len(chunk))
+	for i, sh := range chunk {
+		expected[i] = sh.Index
+	}
+	idxList := formatIndexList(expected)
+	var b strings.Builder
+	fmt.Fprintf(&b, "Describe the %d shots below from segment %d", len(chunk), opts.seq)
+	if opts.startLabel != "" || opts.endLabel != "" {
+		fmt.Fprintf(&b, " (%s-%s)", opts.startLabel, opts.endLabel)
+	}
+	b.WriteString(". Shot timestamps are absolute media times in seconds.\n")
+	if script := strings.TrimSpace(opts.segmentScript); script != "" {
+		b.WriteString("\nSegment script (context for narrative continuity and off-screen audio/SFX only; do not invent visuals not shown in each shot's frames):\n")
+		b.WriteString(truncateRunes(script, maxChunkScriptRunes))
+		b.WriteString("\n")
+	}
+	fmt.Fprintf(&b, "\nReturn JSON with `shots` containing EXACTLY %d entries in order matching the exact `index` values %s (no gaps, duplicates, or extra entries):\n", len(chunk), idxList)
+	b.WriteString("- Each shot is anchored by the labeled still frame(s) immediately following its `Shot <index>` header. Describe only what is shown in that shot's frames (plus any matching spoken excerpt); never shift or borrow visuals from neighboring shots.\n")
+	b.WriteString("- index: the exact integer shot index from the header.\n")
+	b.WriteString("- description: one or two concise, concrete visual sentences (objects, actions, setting, visible people) plus relevant off-screen audio/SFX from context if applicable.\n")
+	b.WriteString("- people: visible people in that shot. Strict names rule: use a name ONLY if shown on screen or spoken in that shot; otherwise describe by role and appearance. Never put inferred names in `description` or `people`.\n")
+	b.WriteString("- shot_size, camera_angle, camera_movement: choose from the schema's allowed MovieLabs Creative Vocabulary values, or null if none fits (infer camera movement conservatively from frame progression).\n")
+	b.WriteString("- on_screen_text: verbatim text visible in the shot's frames, or an empty string.\n")
+	b.WriteString("- inferred_names: names known from background knowledge or the segment script that are NOT shown on screen or spoken in this shot. Never put them in `description` or `people`.\n")
+	b.WriteString("- same_shot_as_previous: true if this shot continues the previous shot without a real cut (detector over-split); always false for shot 1.\n")
+	b.WriteString("- missed_transitions: any cut, dissolve, fade, or wipe evident INSIDE the shot, with `offset_s` in seconds (media time matching the shot headers), `type` (CUT, DISSOLVE, FADE, WIPE, or OTHER), and optional `note`; empty array if none.\n")
+	b.WriteString("- needs_closer_look: set to true ONLY when all extracted frames are too blurry, dark, or ambiguous, no frame could be extracted, or tiny on-screen text is unreadable; otherwise false.\n")
+	return b.String()
+}
+
+// buildShotChunkParts constructs the interleaved multimodal parts for one chunk
+// of shots, returning the parts slice, the set of shot indices whose extracted
+// frames are all near-black, and the expected shot indices in chunk order.
+func buildShotChunkParts(ctx context.Context, chunk []Shot, opts shotDescribeOptions) ([]*genai.Part, map[int]bool, []int) {
+	extract := opts.extractFrame
+	if extract == nil {
+		extract = extractFrameJPEG
+	}
+	framesMode := opts.framesMode
+	if framesMode == "" {
+		framesMode = describeFramesAdaptive
+	}
+	maxFrames := opts.maxFrames
+	if maxFrames <= 0 {
+		maxFrames = defaultDescribeMaxFrames
+	}
+
+	parts := make([]*genai.Part, 0, 1+len(chunk)*7)
+	parts = append(parts, genai.NewPartFromText(formatShotChunkPreamble(chunk, opts)))
+	nearBlack := make(map[int]bool)
+	expected := make([]int, len(chunk))
+
+	type labeledFrame struct {
+		label string
+		data  []byte
+	}
+	for i, sh := range chunk {
+		expected[i] = sh.Index
+		tsList := adaptiveFrameTimestampsMs(sh.StartMs, sh.EndMs, framesMode, maxFrames)
+		labels := frameLabels(len(tsList))
+		extracted := make([]labeledFrame, 0, len(tsList))
+		for j, ts := range tsList {
+			data, err := extract(ctx, opts.mediaPath, ts)
+			if err != nil {
+				log.Printf("Warning: segment %d shot %d: extract frame at %d ms failed: %v; skipping frame", opts.seq, sh.Index, ts, err)
+				continue
+			}
+			if len(data) == 0 {
+				log.Printf("Warning: segment %d shot %d: extract frame at %d ms returned empty JPEG; skipping frame", opts.seq, sh.Index, ts)
+				continue
+			}
+			extracted = append(extracted, labeledFrame{label: labels[j], data: data})
+		}
+
+		allNearBlack := len(extracted) > 0
+		for _, f := range extracted {
+			if !isNearBlackJPEG(f.data) {
+				allNearBlack = false
+				break
+			}
+		}
+		if allNearBlack {
+			nearBlack[sh.Index] = true
+		}
+
+		startS := float64(sh.StartMs) / 1000.0
+		endS := float64(sh.EndMs) / 1000.0
+		durS := float64(max(0, sh.EndMs-sh.StartMs)) / 1000.0
+		var hdr strings.Builder
+		fmt.Fprintf(&hdr, "Shot %d (%.2f-%.2f s, %.2f s)", sh.Index, startS, endS, durS)
+		if allNearBlack {
+			hdr.WriteString(" [NEAR-BLACK]")
+		}
+		if len(extracted) == 0 {
+			hdr.WriteString(" (no frame extracted; set needs_closer_look=true)")
+		}
+		if spoken := shotSpokenExcerpt(opts.utts, sh.StartMs, sh.EndMs); spoken != "" {
+			fmt.Fprintf(&hdr, " | spoken: %q", spoken)
+		}
+		parts = append(parts, genai.NewPartFromText(hdr.String()))
+		for _, f := range extracted {
+			parts = append(parts,
+				genai.NewPartFromText(f.label),
+				genai.NewPartFromBytes(f.data, "image/jpeg"),
+			)
+		}
+	}
+	return parts, nearBlack, expected
+}
+
+func validateShotChunk(shots []ShotDescription, expectedIndices []int, originMs int64) ([]ShotDescription, int, error) {
+	if len(expectedIndices) == 0 {
+		return nil, 0, fmt.Errorf("expected non-empty shot index list")
+	}
+	want := make(map[int]struct{}, len(expectedIndices))
+	for _, idx := range expectedIndices {
+		if _, dup := want[idx]; dup {
+			return nil, 0, fmt.Errorf("duplicate expected shot index %d", idx)
+		}
+		want[idx] = struct{}{}
+	}
+	if len(shots) != len(expectedIndices) {
+		return nil, 0, fmt.Errorf("got %d shots, want %d", len(shots), len(expectedIndices))
+	}
+	seen := make(map[int]struct{}, len(expectedIndices))
+	for _, sh := range shots {
+		if _, ok := want[sh.Index]; !ok {
+			return nil, 0, fmt.Errorf("unexpected shot index %d (want %s)", sh.Index, formatIndexList(expectedIndices))
+		}
+		if _, dup := seen[sh.Index]; dup {
+			return nil, 0, fmt.Errorf("duplicate shot index %d", sh.Index)
+		}
+		seen[sh.Index] = struct{}{}
+	}
+	out := slices.Clone(shots)
+	sort.Slice(out, func(i, j int) bool { return out[i].Index < out[j].Index })
+	rejected := sanitizeShotDescriptions(out, originMs)
+	return out, rejected, nil
+}
+
+// parseAndValidateShotChunk parses a chunked shot-description JSON object,
+// checks that `shots` matches expectedIndices with no gaps or duplicates, sorts
+// by Index, clears invalid MovieLabs grammar values, and computes MediaMs on
+// missed transitions relative to originMs.
+func parseAndValidateShotChunk(raw string, expectedIndices []int, originMs int64) ([]ShotDescription, int, error) {
+	var parsed rawShotChunk
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return nil, 0, err
+	}
+	return validateShotChunk(parsed.Shots, expectedIndices, originMs)
+}
+
+func shotChunkMismatchRetryNote(expected []int, reason error) string {
+	return fmt.Sprintf("\nNote: your previous response did not match the requested shot list (%v). Return a `shots` array with exactly %d entries covering exact indices %s with no gaps or duplicates.\n",
+		reason, len(expected), formatIndexList(expected))
+}
+
+// describeSegmentShots describes a segment's shots in frame-anchored chunks.
+// Each chunk is retried at most once (on malformed JSON with the original parts,
+// or on index/count mismatch with an appended retry note). If a chunk still
+// fails, only that chunk is dropped and stats.mismatch is incremented.
+func describeSegmentShots(ctx context.Context, shots []Shot, opts shotDescribeOptions) *SegmentShotDescriptions {
+	if len(shots) == 0 {
+		return nil
+	}
+	chunkSize := describeChunkSize(opts.chunkSize)
+	var allShots []ShotDescription
+
+	for start := 0; start < len(shots); start += chunkSize {
+		end := min(start+chunkSize, len(shots))
+		chunk := shots[start:end]
+		parts, nearBlack, expected := buildShotChunkParts(ctx, chunk, opts)
+		label := formatIndexList(expected)
+
+		raw, err := opts.generate(parts)
+		if err != nil {
+			log.Printf("Warning: segment %d shot chunk [%s] failed (%v); dropping chunk", opts.seq, label, err)
+			opts.stats.incMismatch()
+			continue
+		}
+
+		retried := false
+		var parsed rawShotChunk
+		if jerr := json.Unmarshal([]byte(raw), &parsed); jerr != nil {
+			log.Printf("Warning: segment %d shot chunk [%s] returned invalid JSON (%v); retrying once", opts.seq, label, jerr)
+			opts.stats.incRetried()
+			retried = true
+			raw, err = opts.generate(parts)
+			if err != nil {
+				log.Printf("Warning: segment %d shot chunk [%s] retry failed (%v); dropping chunk", opts.seq, label, err)
+				opts.stats.incMismatch()
+				continue
+			}
+			parsed = rawShotChunk{}
+			if jerr2 := json.Unmarshal([]byte(raw), &parsed); jerr2 != nil {
+				log.Printf("Warning: segment %d shot chunk [%s] retry returned invalid JSON (%v); dropping chunk", opts.seq, label, jerr2)
+				opts.stats.incMismatch()
+				continue
+			}
+		}
+
+		// Shot headers state absolute media times, so missed_transitions.offset_s
+		// is already anchored at media time 0 (while TimeOriginMs records startMs).
+		validated, rejected, valErr := validateShotChunk(parsed.Shots, expected, 0)
+		if valErr != nil {
+			if retried {
+				log.Printf("Warning: segment %d shot chunk [%s] mismatch after retry (%v); dropping chunk", opts.seq, label, valErr)
+				opts.stats.incMismatch()
+				continue
+			}
+			opts.stats.incRetried()
+			retryParts := append(slices.Clone(parts), genai.NewPartFromText(shotChunkMismatchRetryNote(expected, valErr)))
+			raw2, err2 := opts.generate(retryParts)
+			if err2 != nil {
+				log.Printf("Warning: segment %d shot chunk [%s] mismatch retry failed (%v); dropping chunk", opts.seq, label, err2)
+				opts.stats.incMismatch()
+				continue
+			}
+			validated, rejected, valErr = parseAndValidateShotChunk(raw2, expected, 0)
+			if valErr != nil {
+				log.Printf("Warning: segment %d shot chunk [%s] mismatch after retry (%v); dropping chunk", opts.seq, label, valErr)
+				opts.stats.incMismatch()
+				continue
+			}
+		}
+
+		opts.stats.addRejectedGrammar(rejected)
+		for i := range validated {
+			validated[i].NearBlack = nearBlack[validated[i].Index]
+		}
+		allShots = append(allShots, validated...)
+	}
+
+	if len(allShots) == 0 {
+		return nil
+	}
+	sort.Slice(allShots, func(i, j int) bool { return allShots[i].Index < allShots[j].Index })
+	return &SegmentShotDescriptions{
+		Sequence:     opts.seq,
+		VocabVersion: model.ShotGrammarVocabVersion,
+		TimeOriginMs: opts.originMs,
+		Shots:        allShots,
+	}
+}
+
 // saveSegmentShotDescriptions invokes write when desc is non-nil and records
 // the outcome in stats. Write failures are logged without failing the segment.
 func saveSegmentShotDescriptions(seq int, desc *SegmentShotDescriptions, stats *shotDescStats, write func(*SegmentShotDescriptions) error) {
@@ -356,11 +839,14 @@ func saveSegmentShotDescriptions(seq int, desc *SegmentShotDescriptions, stats *
 
 // mergeSegmentShots combines authoritative timing and transitions from
 // structShots with narrative and shot-grammar fields from desc, matched by
-// 1-based Index. Returns nil unless both cover 1..n exactly with n > 0 and no
-// gaps or duplicates.
+// 1-based Index. structShots must cover 1..n exactly with n > 0 and no gaps or
+// duplicates. desc must contain at least one entry, and every desc.Index must
+// be unique and within 1..n; shots without a matching description (for example,
+// when one chunk failed in frame-anchored mode) keep their authoritative timing
+// and transitions with empty description fields.
 func mergeSegmentShots(structShots []Shot, desc *SegmentShotDescriptions) []*model.Shot {
 	n := len(structShots)
-	if n == 0 || desc == nil || len(desc.Shots) != n {
+	if n == 0 || desc == nil || len(desc.Shots) == 0 {
 		return nil
 	}
 	structByIdx := make(map[int]Shot, n)
@@ -373,7 +859,7 @@ func mergeSegmentShots(structShots []Shot, desc *SegmentShotDescriptions) []*mod
 		}
 		structByIdx[s.Index] = s
 	}
-	descByIdx := make(map[int]ShotDescription, n)
+	descByIdx := make(map[int]ShotDescription, len(desc.Shots))
 	for _, d := range desc.Shots {
 		if d.Index < 1 || d.Index > n {
 			return nil
@@ -386,8 +872,7 @@ func mergeSegmentShots(structShots []Shot, desc *SegmentShotDescriptions) []*mod
 	out := make([]*model.Shot, n)
 	for i := 1; i <= n; i++ {
 		s := structByIdx[i]
-		d := descByIdx[i]
-		out[i-1] = &model.Shot{
+		merged := &model.Shot{
 			Index:               s.Index,
 			StartMs:             s.StartMs,
 			EndMs:               s.EndMs,
@@ -395,14 +880,17 @@ func mergeSegmentShots(structShots []Shot, desc *SegmentShotDescriptions) []*mod
 			TransitionOut:       s.TransitionOut,
 			TransitionInReason:  s.TransitionInReason,
 			TransitionOutReason: s.TransitionOutReason,
-			Description:         d.Description,
-			ShotSize:            d.ShotSize,
-			CameraAngle:         d.CameraAngle,
-			CameraMovement:      d.CameraMovement,
-			OnScreenText:        d.OnScreenText,
-			People:              slices.Clone(d.People),
-			InferredNames:       slices.Clone(d.InferredNames),
 		}
+		if d, ok := descByIdx[i]; ok {
+			merged.Description = d.Description
+			merged.ShotSize = d.ShotSize
+			merged.CameraAngle = d.CameraAngle
+			merged.CameraMovement = d.CameraMovement
+			merged.OnScreenText = d.OnScreenText
+			merged.People = slices.Clone(d.People)
+			merged.InferredNames = slices.Clone(d.InferredNames)
+		}
+		out[i-1] = merged
 	}
 	return out
 }

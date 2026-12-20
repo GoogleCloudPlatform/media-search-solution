@@ -58,3 +58,20 @@ func TestClippedContents(t *testing.T) {
 		t.Errorf("clippedContents(...) video metadata = %+v, want offsets 1.3s-5.7s", m)
 	}
 }
+
+func TestUserPartsContents(t *testing.T) {
+	parts := []*genai.Part{
+		genai.NewPartFromText("Shot 1"),
+		genai.NewPartFromBytes([]byte{0xff, 0xd8}, "image/jpeg"),
+	}
+	got := userPartsContents(parts)
+	if len(got) != 1 || got[0].Role != genai.RoleUser || len(got[0].Parts) != 2 {
+		t.Fatalf("userPartsContents(...) = %+v, want one user content with 2 parts", got)
+	}
+	if got[0].Parts[0].Text != "Shot 1" {
+		t.Errorf("part 0 text = %q, want %q", got[0].Parts[0].Text, "Shot 1")
+	}
+	if got[0].Parts[1].InlineData == nil || got[0].Parts[1].InlineData.MIMEType != "image/jpeg" {
+		t.Errorf("part 1 inline data = %+v, want image/jpeg", got[0].Parts[1].InlineData)
+	}
+}

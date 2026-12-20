@@ -183,6 +183,23 @@ type Shots struct {
 	// and stores the results under _derived/shot_descriptions/ and in BigQuery.
 	// Requires Enabled and windowed segmentation; defaults to false when omitted.
 	Describe bool `toml:"describe"`
+	// DescribeMode selects how shots are described when Describe is true:
+	// "frames" (default when empty; decoupled segment summary followed by
+	// frame-anchored shot chunks) or "video" (legacy single-call video prompt).
+	DescribeMode string `toml:"describe_mode"`
+	// DescribeFrames selects how many frames are sampled per shot in "frames"
+	// mode: "adaptive" (default when empty), "tri" (first, middle, last), or
+	// "middle" (single midpoint frame).
+	DescribeFrames string `toml:"describe_frames"`
+	// DescribeChunkSize is the maximum number of shots sent per frame-anchored
+	// description request. Defaults to 10 when <= 0.
+	DescribeChunkSize int `toml:"describe_chunk_size"`
+	// DescribeMaxFrames caps the frames sampled for a single shot in "adaptive"
+	// mode. Defaults to 6 when <= 0.
+	DescribeMaxFrames int `toml:"describe_max_frames"`
+	// DescribeEscalation controls optional follow-up escalation of flagged
+	// shots: "off" (default when empty) or "flagged".
+	DescribeEscalation string `toml:"describe_escalation"`
 	// DropRepeatedFrames has the cut pass also score the frames left after
 	// dropping single repeated frames (24 fps film in 29.97 fps video repeats
 	// one frame in five), and cuts shots on those scores. Unset means true.
