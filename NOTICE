@@ -24,7 +24,7 @@ available at: https://github.com/jaycherian/gcp-go-media-search.
 Third-Party Vocabularies:
 Shot grammar terms (shot size, camera angle, and camera movement in
 pkg/model/shot_grammar.go and
-configs/ontologies/data/movielabs_creative_vocabulary_1_0.jsonl) are derived
+third_party/movielabs_creative_vocabulary/movielabs_creative_vocabulary_1_0.jsonl) are derived
 from the MovieLabs Creative Vocabulary (v1.0), created by Motion Picture
 Laboratories, Inc. (MovieLabs), available at:
 https://mc.movielabs.com/

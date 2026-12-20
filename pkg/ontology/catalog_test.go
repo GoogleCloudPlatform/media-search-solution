@@ -93,12 +93,48 @@ func TestBundledCatalogAndStarterVocabularies(t *testing.T) {
 		t.Errorf("found %d bundled schemes, want %d", bundled, len(wantCounts))
 	}
 
-	// Ambiguous multi-version scheme requires @version selector.
-	if _, err := cat.Find("iab_content"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
-		t.Errorf("Find(iab_content) = %v, want ambiguous error", err)
+	// Draft specifications are omitted from the default catalog; only stable
+	// iab_content@3.1 is registered, and every IAB Tier 2 entry notes upstream
+	// license verification.
+	if _, err := cat.Find("iab_content@3.2-draft"); err == nil {
+		t.Error("Find(iab_content@3.2-draft) succeeded, want draft omitted from default catalog")
+	}
+	if m, err := cat.Find("iab_content"); err != nil || m.Key() != "iab_content@3.1" || m.Tier != 2 {
+		t.Errorf("Find(iab_content) = (%+v, %v), want iab_content@3.1 tier 2", m, err)
 	}
 	if m, err := cat.Find("iab_content@3.1"); err != nil || m.Tier != 2 {
 		t.Errorf("Find(iab_content@3.1) = (%+v, %v)", m, err)
+	}
+	const wantIABLicense = "Verify upstream (no LICENSE file in repo; README references CC-BY-3.0 for OpenRTB)"
+	for _, m := range cat.Schemes {
+		if m.Tier == 2 && strings.HasPrefix(m.Scheme, "iab_") && m.License != wantIABLicense {
+			t.Errorf("scheme %s license = %q, want %q", m.Key(), m.License, wantIABLicense)
+		}
+	}
+}
+
+func TestCatalogFindAmbiguous(t *testing.T) {
+	cat, err := LoadCatalogReader(strings.NewReader(`
+[[schemes]]
+scheme = "example_scheme"
+version = "1.0"
+tier = 1
+loader = "jsonl"
+
+[[schemes]]
+scheme = "example_scheme"
+version = "2.0"
+tier = 1
+loader = "jsonl"
+`))
+	if err != nil {
+		t.Fatalf("LoadCatalogReader failed: %v", err)
+	}
+	if _, err := cat.Find("example_scheme"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Errorf("Find(example_scheme) = %v, want ambiguous error", err)
+	}
+	if m, err := cat.Find("example_scheme@2.0"); err != nil || m.Version != "2.0" {
+		t.Errorf("Find(example_scheme@2.0) = (%+v, %v)", m, err)
 	}
 }
 

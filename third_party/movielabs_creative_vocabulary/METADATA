@@ -1,0 +1,18 @@
+name: "movielabs_creative_vocabulary"
+description:
+    "Shot grammar terms (shot size, camera angle, and camera movement) derived "
+    "from the MovieLabs Creative Vocabulary (v1.0) in JSONL format."
+
+third_party {
+  url {
+    type: HOMEPAGE
+    value: "https://mc.movielabs.com/"
+  }
+  version: "1.0"
+  license_type: NOTICE
+  last_upgrade_date {
+    year: 2026
+    month: 12
+    day: 19
+  }
+}

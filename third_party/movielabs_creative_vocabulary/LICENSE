@@ -1,0 +1,29 @@
+MovieLabs Creative Vocabulary (v1.0)
+Copyright Motion Picture Laboratories, Inc. (MovieLabs)
+Source: https://mc.movielabs.com/
+
+The vocabulary terms in movielabs_creative_vocabulary_1_0.jsonl (shot size,
+camera angle, and camera movement) are derived from the MovieLabs Creative
+Vocabulary (v1.0) and are licensed under the Creative Commons Attribution 4.0
+International License (CC BY 4.0).
+
+License summary: https://creativecommons.org/licenses/by/4.0/
+Full legal code: https://creativecommons.org/licenses/by/4.0/legalcode
+
+Summary of changes:
+  Selected shot-size, camera-angle, and camera-movement terms were extracted
+  and formatted as JSON Lines (JSONL) with concept identifiers, definitions,
+  hierarchy paths, and axis attributes for offline validation and grounding.
+
+Attribution and no-endorsement notice:
+  Motion Picture Laboratories, Inc. (MovieLabs) is credited as the original
+  creator of the MovieLabs Creative Vocabulary (v1.0). Inclusion here does not
+  imply MovieLabs endorses this repository or any use of the material. No
+  additional legal terms or technological measures are applied that restrict
+  others from doing anything the CC BY 4.0 license permits.
+
+Disclaimer of warranties and limitation of liability:
+  As stated in CC BY 4.0, the licensed material is offered as-is and
+  as-available, and the licensor makes no representations or warranties of any
+  kind concerning the licensed material, whether express, implied, statutory,
+  or other.

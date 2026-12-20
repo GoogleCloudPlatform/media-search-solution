@@ -15,54 +15,88 @@
 
 set -euo pipefail
 
+# Pinned upstream GitHub commit SHAs (verified 2026-12-19).
+# Always fetch GitHub repositories by immutable commit SHA; never scrape
+# iabtechlab.com or fetch mutable draft branches.
+# Per-file SHA-256 checksums are computed and written to <output-dir>/MANIFEST.txt
+# on every run; pass --verify-sha256 <checksums-file> to verify downloaded files
+# against pinned checksums from a previously verified download.
+MOVIELABS_OMC_COMMIT="dd047298c7aaebf42b71f78f5208a8d872c182ca"
+# InteractiveAdvertisingBureau/Taxonomies main (Content 3.1, Ad Product 2.0,
+# Audience 1.1, CTV Genre Mapping 3.1). Draft specifications (e.g., develop /
+# Content Taxonomy 3.2-draft, public comment open through Jan 8, 2027) are
+# intentionally omitted because IAB Tech Lab IPR patent commitments attach only
+# to Final Specifications.
+IAB_TAXONOMIES_COMMIT="0fa1a8b3d7b6a94d245ee858d936dcfe021ca2c5"
+
 usage() {
   cat <<'EOF'
 Usage: scripts/fetch_taxonomies.sh [OPTIONS] <output-dir>
 
 Downloads external controlled vocabularies into <output-dir> (which MUST lie
-outside this git repository) and writes a MANIFEST.txt with timestamps and
-SHA-256 digests.
+outside this git repository) and writes a MANIFEST.txt with timestamps, pinned
+git commit SHAs, and per-file SHA-256 digests.
 
 Default downloads (Tier 1):
   - IPTC Media Topics JSON-LD (CC BY 4.0)
   - IPTC Genre JSON-LD (CC BY 4.0)
-  - EBU RoleCodeCS & IntendedAudienceCodeCS XML (CC BY-SA 3.0 XML header)
 
 Options:
-  --include-ebu-nc         Also fetch EBU ContentGenreCS XML (CC BY-NC-SA 3.0
-                           embedded XML header; review before commercial use).
-  --include-movielabs-omc  Shallow-clone movielabs/omc (Apache-2.0). Note that
-                           the 11 OMC vocabulary CSV exports are fetched
-                           separately from https://mc.movielabs.com/.
-  --include-tier2          Also fetch Tier 2 IAB Tech Lab taxonomies (requires
-                           --accept-tier2-license). Load only into the
+  --include-ebu-sa         Also fetch EBU RoleCodeCS & IntendedAudienceCodeCS
+                           XML (CC BY-SA 3.0 embedded XML headers; share-alike).
+                           Requires --ebu-cs-sha <40-hex-commit-sha>.
+                           Note: ebu_ContentGenreCS.xml (CC BY-NC-SA 3.0) is
+                           intentionally omitted due to its non-commercial
+                           license restriction.
+  --ebu-cs-sha <sha>       Immutable 40-hex commit SHA of ebu/ebu_cs to fetch
+                           with --include-ebu-sa (never fetches unpinned main).
+  --include-movielabs-omc  Fetch MovieLabs/OMC (Apache-2.0) at its pinned commit
+                           SHA. Note that the 11 OMC vocabulary CSV exports are
+                           downloaded separately from https://mc.movielabs.com/.
+  --include-tier2          Also fetch Tier 2 IAB Tech Lab taxonomies from the
+                           pinned main commit on GitHub (never develop or
+                           3.2-draft, and never scraping iabtechlab.com).
+                           Requires --accept-tier2-license. Load only into the
                            ontology_restricted dataset; never commit to git.
+  --include-iab            Alias for --include-tier2.
   --accept-tier2-license   Confirm you have reviewed and accepted the upstream
-                           Tier 2 license and IPR policy terms.
-  --include-iab-develop    With --include-tier2, also shallow-clone the develop
-                           branch (for draft Content Taxonomy 3.2).
+                           Tier 2 license, terms of use, and IPR policy.
+  --verify-sha256 <file>   Verify downloaded files (and any recorded git commit
+                           SHAs) against a sha256sum-style checksums file such
+                           as a previously verified MANIFEST.txt. Fails closed
+                           on any missing file or digest mismatch.
   -h, --help               Show this help message.
 EOF
 }
 
-INCLUDE_EBU_NC=false
+INCLUDE_EBU_SA=false
+EBU_CS_COMMIT=""
 INCLUDE_OMC=false
 INCLUDE_TIER2=false
 ACCEPT_TIER2=false
-INCLUDE_IAB_DEVELOP=false
+CHECKSUMS_FILE=""
 OUT_DIR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --include-ebu-nc)
-      INCLUDE_EBU_NC=true
+    --include-ebu-sa)
+      INCLUDE_EBU_SA=true
       shift
+      ;;
+    --ebu-cs-sha)
+      if [[ $# -lt 2 ]]; then
+        echo "error: --ebu-cs-sha requires a 40-hex commit SHA" >&2
+        usage >&2
+        exit 2
+      fi
+      EBU_CS_COMMIT="$2"
+      shift 2
       ;;
     --include-movielabs-omc)
       INCLUDE_OMC=true
       shift
       ;;
-    --include-tier2)
+    --include-tier2|--include-iab)
       INCLUDE_TIER2=true
       shift
       ;;
@@ -70,9 +104,14 @@ while [[ $# -gt 0 ]]; do
       ACCEPT_TIER2=true
       shift
       ;;
-    --include-iab-develop)
-      INCLUDE_IAB_DEVELOP=true
-      shift
+    --verify-sha256)
+      if [[ $# -lt 2 ]]; then
+        echo "error: --verify-sha256 requires a checksums file path" >&2
+        usage >&2
+        exit 2
+      fi
+      CHECKSUMS_FILE="$2"
+      shift 2
       ;;
     -h|--help)
       usage
@@ -101,13 +140,20 @@ if [[ -z "$OUT_DIR" ]]; then
   exit 2
 fi
 
+if [[ "$INCLUDE_EBU_SA" == true ]]; then
+  if [[ ! "$EBU_CS_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    echo "error: --include-ebu-sa requires --ebu-cs-sha with a full 40-hex commit SHA for ebu/ebu_cs." >&2
+    exit 2
+  fi
+fi
+
 if [[ "$INCLUDE_TIER2" == true && "$ACCEPT_TIER2" != true ]]; then
-  echo "error: --include-tier2 requires --accept-tier2-license after reviewing upstream license and IPR terms." >&2
+  echo "error: --include-tier2 requires --accept-tier2-license after reviewing upstream IAB Tech Lab license, terms of use, and IPR policy." >&2
   exit 2
 fi
 
-if [[ "$INCLUDE_IAB_DEVELOP" == true && "$INCLUDE_TIER2" != true ]]; then
-  echo "error: --include-iab-develop requires --include-tier2 --accept-tier2-license." >&2
+if [[ -n "$CHECKSUMS_FILE" && ! -f "$CHECKSUMS_FILE" ]]; then
+  echo "error: checksums file not found: $CHECKSUMS_FILE" >&2
   exit 2
 fi
 
@@ -155,7 +201,91 @@ sha256_file() {
   fi
 }
 
-mkdir -p "$ABS_OUT/tier1/iptc" "$ABS_OUT/tier1/ebu_cs"
+clone_pinned() {
+  local repo_url="$1"
+  local commit_sha="$2"
+  local dest_dir="$3"
+  rm -rf "$dest_dir"
+  git init -q "$dest_dir"
+  git -C "$dest_dir" remote add origin "$repo_url"
+  git -C "$dest_dir" fetch --depth 1 origin "$commit_sha"
+  git -C "$dest_dir" checkout -q --detach FETCH_HEAD
+  local actual_sha
+  actual_sha="$(git -C "$dest_dir" rev-parse HEAD)"
+  if [[ "$actual_sha" != "$commit_sha" ]]; then
+    echo "error: commit SHA mismatch for $repo_url: got $actual_sha, expected $commit_sha" >&2
+    exit 1
+  fi
+}
+
+verify_checksums() {
+  local file="$1"
+  local checked=0
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" == \#* || "$line" == fetched_at_utc=* ]] && continue
+    if [[ "$line" =~ ^git[[:space:]]+([^[:space:]]+)[[:space:]]+([0-9a-fA-F]{40})$ ]]; then
+      local rel="${BASH_REMATCH[1]}"
+      local want_sha="${BASH_REMATCH[2]}"
+      if [[ "$rel" == /* || "$rel" == *".."* ]]; then
+        echo "error: unsafe path in checksums file: $rel" >&2
+        exit 1
+      fi
+      if [[ ! -d "$ABS_OUT/$rel/.git" ]]; then
+        echo "error: expected git checkout missing during verification: $rel" >&2
+        exit 1
+      fi
+      local got_sha
+      got_sha="$(git -C "$ABS_OUT/$rel" rev-parse HEAD)"
+      local got_lc want_lc
+      got_lc="$(printf '%s' "$got_sha" | tr '[:upper:]' '[:lower:]')"
+      want_lc="$(printf '%s' "$want_sha" | tr '[:upper:]' '[:lower:]')"
+      if [[ "$got_lc" != "$want_lc" ]]; then
+        echo "error: git SHA mismatch for $rel: got $got_sha, expected $want_sha" >&2
+        exit 1
+      fi
+      checked=$((checked + 1))
+      continue
+    fi
+    if [[ "$line" =~ ^([0-9a-fA-F]{64})[[:space:]]+(.+)$ ]]; then
+      local want="${BASH_REMATCH[1]}"
+      local rel="${BASH_REMATCH[2]}"
+      if [[ "$rel" == /* || "$rel" == *".."* ]]; then
+        echo "error: unsafe path in checksums file: $rel" >&2
+        exit 1
+      fi
+      if [[ ! -f "$ABS_OUT/$rel" ]]; then
+        echo "error: expected file missing during SHA-256 verification: $rel" >&2
+        exit 1
+      fi
+      local got
+      got="$(sha256_file "$ABS_OUT/$rel")"
+      if [[ "$got" == "unavailable" ]]; then
+        echo "error: neither sha256sum nor shasum is installed; cannot verify SHA-256 digests." >&2
+        exit 1
+      fi
+      local got_lc want_lc
+      got_lc="$(printf '%s' "$got" | tr '[:upper:]' '[:lower:]')"
+      want_lc="$(printf '%s' "$want" | tr '[:upper:]' '[:lower:]')"
+      if [[ "$got_lc" != "$want_lc" ]]; then
+        echo "error: SHA-256 mismatch for $rel: got $got, expected $want" >&2
+        exit 1
+      fi
+      checked=$((checked + 1))
+      continue
+    fi
+    echo "error: unrecognized line in checksums file $file: $line" >&2
+    exit 1
+  done <"$file"
+
+  if [[ "$checked" -eq 0 ]]; then
+    echo "error: checksums file contained no verifiable entries: $file" >&2
+    exit 1
+  fi
+  echo "Verified $checked checksum/commit entries from $file."
+}
+
+mkdir -p "$ABS_OUT/tier1/iptc"
 MANIFEST="$ABS_OUT/MANIFEST.txt"
 {
   printf 'fetched_at_utc=%s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
@@ -178,47 +308,53 @@ curl -fsSL "https://cv.iptc.org/newscodes/genre/?format=json&lang=x-all" \
   -o "$ABS_OUT/tier1/iptc/genre.jsonld"
 record_file "tier1/iptc/genre.jsonld"
 
-echo "Fetching EBU Classification Schemes (CC BY-SA 3.0 XML headers)..."
-EBU_RAW_BASE="https://raw.githubusercontent.com/ebu/ebu_cs/main/metadata/cs"
-for xml_name in ebu_RoleCodeCS.xml ebu_IntendedAudienceCodeCS.xml; do
-  curl -fsSL "$EBU_RAW_BASE/$xml_name" -o "$ABS_OUT/tier1/ebu_cs/$xml_name"
-  record_file "tier1/ebu_cs/$xml_name"
-done
-
-if [[ "$INCLUDE_EBU_NC" == true ]]; then
-  echo "WARNING: ebu_ContentGenreCS.xml carries a CC BY-NC-SA 3.0 XML header (non-commercial, share-alike)."
-  curl -fsSL "$EBU_RAW_BASE/ebu_ContentGenreCS.xml" \
-    -o "$ABS_OUT/tier1/ebu_cs/ebu_ContentGenreCS.xml"
-  record_file "tier1/ebu_cs/ebu_ContentGenreCS.xml"
+# NOTE: ebu/ebu_cs ebu_ContentGenreCS.xml carries an embedded CC BY-NC-SA 3.0
+# (non-commercial, share-alike) XML header and is intentionally omitted here.
+# Share-alike files (ebu_RoleCodeCS.xml, ebu_IntendedAudienceCodeCS.xml;
+# CC BY-SA 3.0) are skipped by default so no unpinned branch is ever fetched;
+# pass --include-ebu-sa --ebu-cs-sha <40-hex-commit-sha> to fetch them pinned.
+if [[ "$INCLUDE_EBU_SA" == true ]]; then
+  echo "WARNING: ebu_RoleCodeCS.xml and ebu_IntendedAudienceCodeCS.xml carry CC BY-SA 3.0 XML headers (share-alike)."
+  mkdir -p "$ABS_OUT/tier1/ebu_cs"
+  EBU_RAW_BASE="https://raw.githubusercontent.com/ebu/ebu_cs/${EBU_CS_COMMIT}/metadata/cs"
+  for xml_name in ebu_RoleCodeCS.xml ebu_IntendedAudienceCodeCS.xml; do
+    curl -fsSL "$EBU_RAW_BASE/$xml_name" -o "$ABS_OUT/tier1/ebu_cs/$xml_name"
+    record_file "tier1/ebu_cs/$xml_name"
+  done
 fi
 
 if [[ "$INCLUDE_OMC" == true ]]; then
-  echo "Cloning MovieLabs OMC repository (shallow)..."
+  echo "Fetching MovieLabs/OMC at pinned commit $MOVIELABS_OMC_COMMIT..."
   OMC_DIR="$ABS_OUT/tier1/movielabs_omc"
-  rm -rf "$OMC_DIR"
-  git clone --depth 1 https://github.com/movielabs/omc.git "$OMC_DIR"
-  printf 'git  tier1/movielabs_omc  %s\n' "$(git -C "$OMC_DIR" rev-parse HEAD)" >>"$MANIFEST"
-  echo "NOTE: Download the 11 OMC vocabulary CSV exports separately from https://mc.movielabs.com/ into $ABS_OUT/tier1/movielabs_omc_vocab/."
+  clone_pinned "https://github.com/MovieLabs/OMC.git" "$MOVIELABS_OMC_COMMIT" "$OMC_DIR"
+  printf 'git  tier1/movielabs_omc  %s\n' "$MOVIELABS_OMC_COMMIT" >>"$MANIFEST"
+  echo "NOTE: Download the 11 OMC vocabulary CSV exports separately from https://mc.movielabs.com/ into $ABS_OUT/tier1/movielabs_omc_vocab/ after reviewing their license."
 fi
 
 if [[ "$INCLUDE_TIER2" == true ]]; then
-  echo "WARNING: Tier 2 taxonomies are restricted. Load only into ontology_restricted with msctl -include-tier2."
+  cat <<'NOTICE'
+CUSTOMER RESPONSIBILITY NOTICE (Tier 2 — IAB Tech Lab Taxonomies):
+  The InteractiveAdvertisingBureau/Taxonomies repository does not contain a
+  standalone LICENSE file; its README references CC-BY-3.0 for OpenRTB. You
+  are solely responsible for reviewing and complying with applicable IAB Tech
+  Lab license terms, website terms of use, and IPR policy before downloading
+  or deploying these taxonomies.
+  - Only the pinned main commit is fetched (no develop / 3.2-draft specs).
+  - Load only into the ontology_restricted dataset via msctl -include-tier2.
+  - Never commit downloaded taxonomy files to git or bake them into images.
+NOTICE
   mkdir -p "$ABS_OUT/tier2"
   IAB_MAIN="$ABS_OUT/tier2/iab_main"
-  rm -rf "$IAB_MAIN"
-  git clone --depth 1 --branch main https://github.com/InteractiveAdvertisingBureau/Taxonomies.git "$IAB_MAIN"
-  printf 'git  tier2/iab_main  %s\n' "$(git -C "$IAB_MAIN" rev-parse HEAD)" >>"$MANIFEST"
+  clone_pinned "https://github.com/InteractiveAdvertisingBureau/Taxonomies.git" "$IAB_TAXONOMIES_COMMIT" "$IAB_MAIN"
+  printf 'git  tier2/iab_main  %s\n' "$IAB_TAXONOMIES_COMMIT" >>"$MANIFEST"
   while IFS= read -r -d '' tsv; do
     rel="${tsv#"$ABS_OUT/"}"
     record_file "$rel"
   done < <(find "$IAB_MAIN" -name '*.tsv' -print0 | sort -z)
+fi
 
-  if [[ "$INCLUDE_IAB_DEVELOP" == true ]]; then
-    IAB_DEV="$ABS_OUT/tier2/iab_develop"
-    rm -rf "$IAB_DEV"
-    git clone --depth 1 --branch develop https://github.com/InteractiveAdvertisingBureau/Taxonomies.git "$IAB_DEV"
-    printf 'git  tier2/iab_develop  %s\n' "$(git -C "$IAB_DEV" rev-parse HEAD)" >>"$MANIFEST"
-  fi
+if [[ -n "$CHECKSUMS_FILE" ]]; then
+  verify_checksums "$CHECKSUMS_FILE"
 fi
 
 echo ""

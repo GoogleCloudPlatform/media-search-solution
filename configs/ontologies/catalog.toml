@@ -14,7 +14,8 @@
 
 # Controlled-vocabulary catalog for cmd/msctl and pkg/ontology.
 #
-# Tier 1 schemes with default_source set are bundled under configs/ontologies/data/.
+# Tier 1 schemes with default_source set are bundled under configs/ontologies/data/
+# (or third_party/ for bundled third-party vocabularies such as CC BY 4.0 data).
 # External Tier 1 and Tier 2 schemes are NOT committed to this repository; fetch
 # them outside the repo with scripts/fetch_taxonomies.sh and pass -source to msctl.
 # Tier 2 schemes require -include-tier2 and are routed exclusively to the
@@ -67,7 +68,7 @@ publisher = "Motion Picture Laboratories, Inc. (MovieLabs)"
 source_url = "https://mc.movielabs.com/"
 license = "CC BY 4.0"
 redistributable = true
-default_source = "data/movielabs_creative_vocabulary_1_0.jsonl"
+default_source = "../../third_party/movielabs_creative_vocabulary/movielabs_creative_vocabulary_1_0.jsonl"
 id_pattern = "^[a-z0-9_]+:[a-z0-9-]+$"
 
 # --- External Tier 1 (fetch at setup; not committed) ---
@@ -171,7 +172,7 @@ tier = 2
 loader = "iab_tsv"
 publisher = "IAB Tech Lab"
 source_url = "https://github.com/InteractiveAdvertisingBureau/Taxonomies"
-license = "Restricted (review upstream repository license and IPR policy before deployment)"
+license = "Verify upstream (no LICENSE file in repo; README references CC-BY-3.0 for OpenRTB)"
 redistributable = false
 default_source = ""
 id_pattern = "^[A-Za-z0-9]+$"
@@ -181,22 +182,9 @@ skip_rows = 1
 default_filename = "Content Taxonomy 3.1.tsv"
 sensitive_root = "v9i3On"
 
-[[schemes]]
-scheme = "iab_content"
-version = "3.2-draft"
-tier = 2
-loader = "iab_tsv"
-publisher = "IAB Tech Lab"
-source_url = "https://github.com/InteractiveAdvertisingBureau/Taxonomies"
-license = "Restricted (review upstream repository license and IPR policy before deployment)"
-redistributable = false
-default_source = ""
-id_pattern = "^[A-Za-z0-9]+$"
-skip_rows = 1
-
-[schemes.options]
-default_filename = "Content Taxonomy 3.2.tsv"
-sensitive_root = "v9i3On"
+# Draft specifications (e.g., iab_content@3.2-draft, public comment open through
+# Jan 8, 2027) are omitted from the default catalog because IAB Tech Lab IPR
+# patent commitments attach only to Final Specifications.
 
 [[schemes]]
 scheme = "iab_ad_product"
@@ -205,7 +193,7 @@ tier = 2
 loader = "iab_tsv"
 publisher = "IAB Tech Lab"
 source_url = "https://github.com/InteractiveAdvertisingBureau/Taxonomies"
-license = "Restricted (review upstream repository license and IPR policy before deployment)"
+license = "Verify upstream (no LICENSE file in repo; README references CC-BY-3.0 for OpenRTB)"
 redistributable = false
 default_source = ""
 id_pattern = "^[0-9]+$"
@@ -221,7 +209,7 @@ tier = 2
 loader = "iab_tsv"
 publisher = "IAB Tech Lab"
 source_url = "https://github.com/InteractiveAdvertisingBureau/Taxonomies"
-license = "Restricted (review upstream repository license and IPR policy before deployment)"
+license = "Verify upstream (no LICENSE file in repo; README references CC-BY-3.0 for OpenRTB)"
 redistributable = false
 default_source = ""
 id_pattern = "^[0-9]+$"
@@ -237,7 +225,7 @@ tier = 2
 loader = "iab_tsv"
 publisher = "IAB Tech Lab"
 source_url = "https://github.com/InteractiveAdvertisingBureau/Taxonomies"
-license = "Restricted (review upstream repository license and IPR policy before deployment)"
+license = "Verify upstream (no LICENSE file in repo; README references CC-BY-3.0 for OpenRTB)"
 redistributable = false
 default_source = ""
 id_pattern = "^[A-Za-z0-9]+$"
@@ -253,7 +241,7 @@ tier = 2
 loader = "ctv_mapping_tsv"
 publisher = "IAB Tech Lab"
 source_url = "https://github.com/InteractiveAdvertisingBureau/Taxonomies"
-license = "Restricted (review upstream repository license and IPR policy before deployment)"
+license = "Verify upstream (no LICENSE file in repo; README references CC-BY-3.0 for OpenRTB)"
 redistributable = false
 default_source = ""
 skip_rows = 0
