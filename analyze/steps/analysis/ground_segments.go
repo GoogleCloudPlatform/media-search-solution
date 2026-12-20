@@ -61,6 +61,12 @@ const (
 
 	profileHintMetadataKey = "ims_profile_hint"
 
+	// Trailers longer than 10 minutes are treated as misclassified by
+	// category_map and routed to film (>= 30 min) or base instead of
+	// trailer_promo. Explicit ims_profile_hint metadata still overrides.
+	maxTrailerPromoDurationS = 600
+	minLongFormFilmDurationS = 1800
+
 	maxRetrieveCandidates = 35
 	maxLexicalExtra       = 10
 	maxDefinitionRunes    = 180
@@ -362,7 +368,8 @@ func datasetForScheme(m ontology.SchemeManifest, cfg cloud.Ontology) (string, er
 
 // routeProfile selects the ontology profile for media using an optional
 // ims_profile_hint GCS metadata value first, then mapping media.Category
-// (movie/film -> film, trailer/trailer_comp -> trailer_promo, else base).
+// (movie/film -> film; trailer/trailer_comp -> trailer_promo when duration is
+// unknown or <= 600s, else film when >= 1800s or base; otherwise base).
 func routeProfile(pf *profiles.ProfileFile, media *model.Media, objMetadata map[string]string, now time.Time) (*profiles.ResolvedProfile, ontology.AssetProfile, error) {
 	if pf == nil {
 		return nil, ontology.AssetProfile{}, errors.New("profiles file must not be nil")
@@ -402,7 +409,17 @@ func routeProfile(pf *profiles.ProfileFile, media *model.Media, objMetadata map[
 				confidence = 0.8
 			}
 		case "trailer", "trailer_comp":
-			if pf.Has("trailer_promo") {
+			if media.LengthInSeconds > maxTrailerPromoDurationS {
+				evidence["duration_guard"] = true
+				evidence["duration_s"] = media.LengthInSeconds
+				if media.LengthInSeconds >= minLongFormFilmDurationS && pf.Has("film") {
+					profileID = "film"
+					confidence = 0.6
+				} else {
+					profileID = "base"
+					confidence = 0.5
+				}
+			} else if pf.Has("trailer_promo") {
 				profileID = "trailer_promo"
 				confidence = 0.8
 			}

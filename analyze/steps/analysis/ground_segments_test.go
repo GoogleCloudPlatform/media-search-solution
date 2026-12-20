@@ -157,25 +157,35 @@ func TestRouteProfile(t *testing.T) {
 	now := time.Date(2026, 12, 19, 1, 2, 3, 0, time.UTC)
 
 	tests := []struct {
-		name       string
-		category   string
-		meta       map[string]string
-		wantID     string
-		wantMethod string
-		wantConf   float64
-		wantHint   string
+		name         string
+		category     string
+		durationS    int
+		meta         map[string]string
+		wantID       string
+		wantMethod   string
+		wantConf     float64
+		wantHint     string
+		wantDurGuard bool
 	}{
-		{"valid hint wins", "trailer", map[string]string{profileHintMetadataKey: "film"}, "film", "hint", 1.0, ""},
-		{"unknown hint falls back to category", "movie", map[string]string{profileHintMetadataKey: "unknown"}, "film", "category_map", 0.8, "unknown"},
-		{"movie maps to film", "Movie", nil, "film", "category_map", 0.8, ""},
-		{"film maps to film", "film", nil, "film", "category_map", 0.8, ""},
-		{"trailer maps to trailer_promo", "trailer", nil, "trailer_promo", "category_map", 0.8, ""},
-		{"trailer_comp maps to trailer_promo", "trailer_comp", nil, "trailer_promo", "category_map", 0.8, ""},
-		{"unknown category defaults to base", "documentary", nil, "base", "category_map", 0.5, ""},
+		{"valid hint wins", "trailer", 5400, map[string]string{profileHintMetadataKey: "film"}, "film", "hint", 1.0, "", false},
+		{"explicit trailer_promo hint overrides duration", "trailer", 5400, map[string]string{profileHintMetadataKey: "trailer_promo"}, "trailer_promo", "hint", 1.0, "", false},
+		{"unknown hint falls back to category", "movie", 0, map[string]string{profileHintMetadataKey: "unknown"}, "film", "category_map", 0.8, "unknown", false},
+		{"movie maps to film", "Movie", 5400, nil, "film", "category_map", 0.8, "", false},
+		{"film maps to film", "film", 0, nil, "film", "category_map", 0.8, "", false},
+		{"trailer unknown duration maps to trailer_promo", "trailer", 0, nil, "trailer_promo", "category_map", 0.8, "", false},
+		{"trailer 150s maps to trailer_promo", "trailer", 150, nil, "trailer_promo", "category_map", 0.8, "", false},
+		{"trailer 600s maps to trailer_promo", "trailer", 600, nil, "trailer_promo", "category_map", 0.8, "", false},
+		{"trailer 601s guarded to base", "trailer", 601, nil, "base", "category_map", 0.5, "", true},
+		{"trailer 1799s guarded to base", "trailer", 1799, nil, "base", "category_map", 0.5, "", true},
+		{"trailer 1800s guarded to film", "trailer", 1800, nil, "film", "category_map", 0.6, "", true},
+		{"trailer 5400s guarded to film", "trailer", 5400, nil, "film", "category_map", 0.6, "", true},
+		{"trailer_comp maps to trailer_promo", "trailer_comp", 300, nil, "trailer_promo", "category_map", 0.8, "", false},
+		{"trailer_comp 5400s guarded to film", "trailer_comp", 5400, nil, "film", "category_map", 0.6, "", true},
+		{"unknown category defaults to base", "documentary", 0, nil, "base", "category_map", 0.5, "", false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			resolved, ap, err := routeProfile(pf, &model.Media{Id: "m1", Category: tc.category}, tc.meta, now)
+			resolved, ap, err := routeProfile(pf, &model.Media{Id: "m1", Category: tc.category, LengthInSeconds: tc.durationS}, tc.meta, now)
 			if err != nil {
 				t.Fatalf("routeProfile error: %v", err)
 			}
@@ -185,6 +195,19 @@ func TestRouteProfile(t *testing.T) {
 			}
 			if !ap.Evidence.Valid || !json.Valid([]byte(ap.Evidence.JSONVal)) {
 				t.Errorf("expected valid JSON evidence, got %+v", ap.Evidence)
+			}
+			var ev map[string]any
+			if err := json.Unmarshal([]byte(ap.Evidence.JSONVal), &ev); err != nil {
+				t.Fatalf("unmarshal evidence: %v", err)
+			}
+			gotGuard, _ := ev["duration_guard"].(bool)
+			if gotGuard != tc.wantDurGuard {
+				t.Errorf("evidence duration_guard = %v, want %v (evidence=%s)", gotGuard, tc.wantDurGuard, ap.Evidence.JSONVal)
+			}
+			if tc.wantDurGuard {
+				if gotDur, _ := ev["duration_s"].(float64); int(gotDur) != tc.durationS {
+					t.Errorf("evidence duration_s = %v, want %d", ev["duration_s"], tc.durationS)
+				}
 			}
 			if tc.wantHint != "" && !strings.Contains(ap.Evidence.JSONVal, tc.wantHint) {
 				t.Errorf("expected ignored_hint %q in evidence %s", tc.wantHint, ap.Evidence.JSONVal)
