@@ -17,6 +17,7 @@ package cloud
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -108,5 +109,140 @@ func TestGenerateMultiModalResponse(t *testing.T) {
 					tc.name, got, err, tc.gen.calls, tc.want, tc.wantErr, tc.wantCalls)
 			}
 		})
+	}
+}
+
+type optionsGenerator struct {
+	baseCalls int
+	optCalls  int
+	gotOpts   *GenerateContentOptions
+	resp      *genai.GenerateContentResponse
+	err       error
+}
+
+func (g *optionsGenerator) GenerateContent(context.Context, string, string, []*genai.Content, *genai.Schema) (*genai.GenerateContentResponse, error) {
+	g.baseCalls++
+	return g.resp, g.err
+}
+
+func (g *optionsGenerator) GenerateContentWithOptions(_ context.Context, _ string, _ string, _ []*genai.Content, _ *genai.Schema, opts *GenerateContentOptions) (*genai.GenerateContentResponse, error) {
+	g.optCalls++
+	if opts != nil {
+		cp := *opts
+		g.gotOpts = &cp
+	}
+	return g.resp, g.err
+}
+
+func TestGenerateMultiModalResponseWithOptions(t *testing.T) {
+	meter := noop.NewMeterProvider().Meter("test")
+	in, _ := meter.Int64Counter("in")
+	out, _ := meter.Int64Counter("out")
+	retry, _ := meter.Int64Counter("retry")
+	saved := modelRetryPolicy
+	t.Cleanup(func() { modelRetryPolicy = saved })
+	sleeper := &fakeSleeper{}
+	modelRetryPolicy = testPolicy(sleeper, time.Minute)
+
+	for _, tc := range []struct {
+		name string
+		opts *GenerateContentOptions
+	}{
+		{"nil opts delegates to GenerateContent", nil},
+		{"empty opts delegates to GenerateContent", &GenerateContentOptions{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gen := &optionsGenerator{resp: textResponse("ok")}
+			got, err := GenerateMultiModalResponseWithOptions(context.Background(), in, out, retry, gen, "", "", nil, nil, tc.opts)
+			if err != nil || got != "ok" || gen.baseCalls != 1 || gen.optCalls != 0 {
+				t.Errorf("got=(%q, %v) baseCalls=%d optCalls=%d", got, err, gen.baseCalls, gen.optCalls)
+			}
+			plain := &scriptedGenerator{resps: []*genai.GenerateContentResponse{textResponse("ok")}, errs: []error{nil}}
+			got, err = GenerateMultiModalResponseWithOptions(context.Background(), in, out, retry, plain, "", "", nil, nil, tc.opts)
+			if err != nil || got != "ok" || plain.calls != 1 {
+				t.Errorf("plain got=(%q, %v) calls=%d", got, err, plain.calls)
+			}
+		})
+	}
+
+	t.Run("non-empty opts calls GenerateContentWithOptions", func(t *testing.T) {
+		gen := &optionsGenerator{resp: textResponse("ok")}
+		want := GenerateContentOptions{
+			MediaResolution: genai.MediaResolutionLow,
+			ThinkingLevel:   genai.ThinkingLevelLow,
+		}
+		got, err := GenerateMultiModalResponseWithOptions(context.Background(), in, out, retry, gen, "", "", nil, nil, &want)
+		if err != nil || got != "ok" || gen.baseCalls != 0 || gen.optCalls != 1 {
+			t.Fatalf("got=(%q, %v) baseCalls=%d optCalls=%d", got, err, gen.baseCalls, gen.optCalls)
+		}
+		if gen.gotOpts == nil || *gen.gotOpts != want {
+			t.Errorf("gotOpts = %+v, want %+v", gen.gotOpts, want)
+		}
+	})
+
+	t.Run("unsupported generator fails fast without retrying", func(t *testing.T) {
+		plain := &scriptedGenerator{
+			resps: make([]*genai.GenerateContentResponse, 2),
+			errs:  make([]error, 2),
+		}
+		s := &fakeSleeper{}
+		modelRetryPolicy = testPolicy(s, time.Minute)
+		_, err := GenerateMultiModalResponseWithOptions(context.Background(), in, out, retry, plain, "", "", nil, nil, &GenerateContentOptions{
+			ThinkingLevel: genai.ThinkingLevelMedium,
+		})
+		if err == nil || !strings.Contains(err.Error(), "GenerateContentOptions") {
+			t.Fatalf("err = %v, want error mentioning GenerateContentOptions", err)
+		}
+		if plain.calls != 0 || len(s.sleeps) != 0 {
+			t.Errorf("calls=%d sleeps=%v, want 0 calls and no retries", plain.calls, s.sleeps)
+		}
+	})
+}
+
+func TestApplyGenerateContentOptionsDoesNotMutateBase(t *testing.T) {
+	budget := int32(256)
+	baseTC := &genai.ThinkingConfig{
+		ThinkingLevel:   genai.ThinkingLevelHigh,
+		ThinkingBudget:  &budget,
+		IncludeThoughts: false,
+	}
+	base := &genai.GenerateContentConfig{
+		MediaResolution: genai.MediaResolutionHigh,
+		ThinkingConfig:  baseTC,
+	}
+
+	got := applyGenerateContentOptions(base, &GenerateContentOptions{
+		MediaResolution: genai.MediaResolutionLow,
+		ThinkingLevel:   genai.ThinkingLevelLow,
+	})
+	if got.MediaResolution != genai.MediaResolutionLow {
+		t.Errorf("got.MediaResolution = %q, want %q", got.MediaResolution, genai.MediaResolutionLow)
+	}
+	if got.ThinkingConfig == nil || got.ThinkingConfig == baseTC {
+		t.Fatalf("got.ThinkingConfig aliased base ThinkingConfig: %p", got.ThinkingConfig)
+	}
+	if got.ThinkingConfig.ThinkingLevel != genai.ThinkingLevelLow ||
+		got.ThinkingConfig.IncludeThoughts ||
+		got.ThinkingConfig.ThinkingBudget == nil || *got.ThinkingConfig.ThinkingBudget != 256 {
+		t.Errorf("got.ThinkingConfig = %+v", got.ThinkingConfig)
+	}
+	if base.MediaResolution != genai.MediaResolutionHigh || baseTC.ThinkingLevel != genai.ThinkingLevelHigh {
+		t.Errorf("base mutated: media=%q thinking=%q", base.MediaResolution, baseTC.ThinkingLevel)
+	}
+
+	// Nil base ThinkingConfig allocates a fresh one without setting IncludeThoughts.
+	noTC := &genai.GenerateContentConfig{}
+	gotNoTC := applyGenerateContentOptions(noTC, &GenerateContentOptions{ThinkingLevel: genai.ThinkingLevelMedium})
+	if noTC.ThinkingConfig != nil {
+		t.Errorf("noTC.ThinkingConfig mutated: %+v", noTC.ThinkingConfig)
+	}
+	if gotNoTC.ThinkingConfig == nil || gotNoTC.ThinkingConfig.ThinkingLevel != genai.ThinkingLevelMedium || gotNoTC.ThinkingConfig.IncludeThoughts {
+		t.Errorf("gotNoTC.ThinkingConfig = %+v", gotNoTC.ThinkingConfig)
+	}
+
+	// Nil opts leaves base fields and ThinkingConfig pointer untouched.
+	unchanged := applyGenerateContentOptions(base, nil)
+	if unchanged.MediaResolution != genai.MediaResolutionHigh || unchanged.ThinkingConfig != baseTC {
+		t.Errorf("unchanged = %+v, want base values preserved", unchanged)
 	}
 }

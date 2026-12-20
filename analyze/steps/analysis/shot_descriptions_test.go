@@ -704,6 +704,43 @@ func TestNormalizeDescribeModeAndEscalation(t *testing.T) {
 	}
 }
 
+func TestResolveDescribeMediaResolutionAndThinkingLevel(t *testing.T) {
+	for _, tc := range []struct {
+		in      string
+		want    genai.MediaResolution
+		wantErr bool
+	}{
+		{"", genai.MediaResolutionLow, false},
+		{"low", genai.MediaResolutionLow, false},
+		{"medium", genai.MediaResolutionMedium, false},
+		{"high", genai.MediaResolutionHigh, false},
+		{"ultra", "", true},
+	} {
+		got, err := resolveDescribeMediaResolution(tc.in)
+		if (err != nil) != tc.wantErr || got != tc.want {
+			t.Errorf("resolveDescribeMediaResolution(%q) = (%q, %v), want (%q, err=%v)", tc.in, got, err, tc.want, tc.wantErr)
+		}
+	}
+	for _, tc := range []struct {
+		in      string
+		want    genai.ThinkingLevel
+		wantErr bool
+	}{
+		{"", genai.ThinkingLevelLow, false},
+		{"low", genai.ThinkingLevelLow, false},
+		{"medium", genai.ThinkingLevelMedium, false},
+		{"high", genai.ThinkingLevelHigh, false},
+		{"default", "", false},
+		{"minimal", "", true},
+		{"off", "", true},
+	} {
+		got, err := resolveDescribeThinkingLevel(tc.in)
+		if (err != nil) != tc.wantErr || got != tc.want {
+			t.Errorf("resolveDescribeThinkingLevel(%q) = (%q, %v), want (%q, err=%v)", tc.in, got, err, tc.want, tc.wantErr)
+		}
+	}
+}
+
 func TestBuildShotChunkParts(t *testing.T) {
 	blackJPEG := encodeSolidJPEG(t, 32, 32, color.RGBA{R: 0, G: 0, B: 0, A: 255})
 	brightJPEG := encodeSolidJPEG(t, 32, 32, color.RGBA{R: 220, G: 220, B: 220, A: 255})
@@ -756,7 +793,9 @@ func TestBuildShotChunkParts(t *testing.T) {
 	if !strings.Contains(parts[0].Text, "segment 3") ||
 		!strings.Contains(parts[0].Text, "A brief confrontation.") ||
 		!strings.Contains(parts[0].Text, "inferred_names") ||
-		!strings.Contains(parts[0].Text, "needs_closer_look") {
+		!strings.Contains(parts[0].Text, "needs_closer_look") ||
+		!strings.Contains(parts[0].Text, "person, character, creature, or franchise") ||
+		!strings.Contains(parts[0].Text, "a giant reptilian monster") {
 		t.Errorf("preamble missing expected text:\n%s", parts[0].Text)
 	}
 	if !strings.Contains(parts[1].Text, "Shot 1 (0.00-0.20 s, 0.20 s)") || !strings.Contains(parts[1].Text, "[NEAR-BLACK]") {
@@ -1079,9 +1118,22 @@ func TestRunSegmentShotDescriptionModes(t *testing.T) {
 			{DescribeMode: "bogus"},
 			{DescribeFrames: "bogus"},
 			{DescribeEscalation: "bogus"},
+			{DescribeMediaResolution: "bogus"},
+			{DescribeThinkingLevel: "minimal"},
 		} {
-			if _, _, err := runSegmentShotDescription(context.Background(), segmentShotModeConfig{segShots: segShots, shotsCfg: cfg}); err == nil {
+			videoCalled := false
+			if _, _, err := runSegmentShotDescription(context.Background(), segmentShotModeConfig{
+				segShots: segShots,
+				shotsCfg: cfg,
+				generateVideo: func(string, bool) (string, error) {
+					videoCalled = true
+					return "", nil
+				},
+			}); err == nil {
 				t.Errorf("expected error for %+v", cfg)
+			}
+			if videoCalled {
+				t.Errorf("expected fail-fast before Pass 1 for %+v", cfg)
 			}
 		}
 	})

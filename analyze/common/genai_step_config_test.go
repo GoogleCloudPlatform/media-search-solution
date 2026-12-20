@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/media-search-solution/pkg/cloud"
 	"google.golang.org/genai"
 )
 
@@ -73,5 +74,30 @@ func TestUserPartsContents(t *testing.T) {
 	}
 	if got[0].Parts[1].InlineData == nil || got[0].Parts[1].InlineData.MIMEType != "image/jpeg" {
 		t.Errorf("part 1 inline data = %+v, want image/jpeg", got[0].Parts[1].InlineData)
+	}
+}
+
+func TestGenerateContentConfigOptions(t *testing.T) {
+	var nilCfg *GenerateContentConfig
+	if got := nilCfg.contentOptions(); got != nil {
+		t.Errorf("nil.contentOptions() = %+v, want nil", got)
+	}
+	if got := (&GenerateContentConfig{}).contentOptions(); got != nil {
+		t.Errorf("empty.contentOptions() = %+v, want nil", got)
+	}
+	want := cloud.GenerateContentOptions{
+		MediaResolution: genai.MediaResolutionLow,
+		ThinkingLevel:   genai.ThinkingLevelLow,
+	}
+	got := (&GenerateContentConfig{
+		MediaResolution: genai.MediaResolutionLow,
+		ThinkingLevel:   genai.ThinkingLevelLow,
+	}).contentOptions()
+	if got == nil || *got != want {
+		t.Errorf("contentOptions() = %+v, want %+v", got, want)
+	}
+	onlyThinking := (&GenerateContentConfig{ThinkingLevel: genai.ThinkingLevelHigh}).contentOptions()
+	if onlyThinking == nil || onlyThinking.MediaResolution != "" || onlyThinking.ThinkingLevel != genai.ThinkingLevelHigh {
+		t.Errorf("onlyThinking = %+v, want ThinkingLevelHigh only", onlyThinking)
 	}
 }

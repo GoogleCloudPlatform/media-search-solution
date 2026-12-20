@@ -140,6 +140,34 @@ func normalizeDescribeEscalation(mode string) (string, error) {
 	}
 }
 
+func resolveDescribeMediaResolution(v string) (genai.MediaResolution, error) {
+	switch v {
+	case "", "low":
+		return genai.MediaResolutionLow, nil
+	case "medium":
+		return genai.MediaResolutionMedium, nil
+	case "high":
+		return genai.MediaResolutionHigh, nil
+	default:
+		return "", fmt.Errorf("invalid shots.describe_media_resolution %q: must be \"low\", \"medium\", or \"high\"", v)
+	}
+}
+
+func resolveDescribeThinkingLevel(v string) (genai.ThinkingLevel, error) {
+	switch v {
+	case "", "low":
+		return genai.ThinkingLevelLow, nil
+	case "medium":
+		return genai.ThinkingLevelMedium, nil
+	case "high":
+		return genai.ThinkingLevelHigh, nil
+	case "default":
+		return "", nil
+	default:
+		return "", fmt.Errorf("invalid shots.describe_thinking_level %q: must be \"low\", \"medium\", \"high\", or \"default\"", v)
+	}
+}
+
 func describeChunkSize(n int) int {
 	if n <= 0 {
 		return defaultDescribeChunkSize
@@ -454,6 +482,12 @@ func runSegmentShotDescription(ctx context.Context, cfg segmentShotModeConfig) (
 	if _, err := normalizeDescribeEscalation(cfg.shotsCfg.DescribeEscalation); err != nil {
 		return "", nil, err
 	}
+	if _, err := resolveDescribeMediaResolution(cfg.shotsCfg.DescribeMediaResolution); err != nil {
+		return "", nil, err
+	}
+	if _, err := resolveDescribeThinkingLevel(cfg.shotsCfg.DescribeThinkingLevel); err != nil {
+		return "", nil, err
+	}
 	if mode == describeModeVideo {
 		promptWithShots := cfg.basePrompt + formatShotListPromptBlock(cfg.segShots.Shots, cfg.originMs)
 		return generateSegmentWithShots(cfg.seq, promptWithShots, cfg.segShots, cfg.originMs, cfg.stats, func(p string) (string, error) {
@@ -598,7 +632,7 @@ func formatShotChunkPreamble(chunk []Shot, opts shotDescribeOptions) string {
 	b.WriteString("- Each shot is anchored by the labeled still frame(s) immediately following its `Shot <index>` header. Describe only what is shown in that shot's frames (plus any matching spoken excerpt); never shift or borrow visuals from neighboring shots.\n")
 	b.WriteString("- index: the exact integer shot index from the header.\n")
 	b.WriteString("- description: one or two concise, concrete visual sentences (objects, actions, setting, visible people) plus relevant off-screen audio/SFX from context if applicable.\n")
-	b.WriteString("- people: visible people in that shot. Strict names rule: use a name ONLY if shown on screen or spoken in that shot; otherwise describe by role and appearance. Never put inferred names in `description` or `people`.\n")
+	b.WriteString("- people: visible people in that shot. Strict names rule: use a proper name (person, character, creature, or franchise) ONLY if shown on screen or spoken in that shot; otherwise describe visually by role, kind, and appearance (e.g. \"a giant reptilian monster\"). Keep inferred names in `inferred_names` only, never in `description` or `people`.\n")
 	b.WriteString("- shot_size, camera_angle, camera_movement: choose from the schema's allowed MovieLabs Creative Vocabulary values, or null if none fits (infer camera movement conservatively from frame progression).\n")
 	b.WriteString("- on_screen_text: verbatim text visible in the shot's frames, or an empty string.\n")
 	b.WriteString("- inferred_names: names known from background knowledge or the segment script that are NOT shown on screen or spoken in this shot. Never put them in `description` or `people`.\n")

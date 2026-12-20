@@ -43,10 +43,49 @@ func NewQuotaAwareModel(wrapped *genai.GenerateContentConfig, modelName string, 
 	}
 }
 
+// GenerateContentOptions overrides per-request generation settings on a
+// shallow copy of the model's base GenerateContentConfig. Zero fields leave
+// the base configuration untouched.
+type GenerateContentOptions struct {
+	MediaResolution genai.MediaResolution
+	ThinkingLevel   genai.ThinkingLevel
+}
+
+var _ OptionsContentGenerator = (*QuotaAwareGenerativeAIModel)(nil)
+
+func applyGenerateContentOptions(base *genai.GenerateContentConfig, opts *GenerateContentOptions) genai.GenerateContentConfig {
+	var config genai.GenerateContentConfig
+	if base != nil {
+		config = *base
+	}
+	if opts == nil {
+		return config
+	}
+	if opts.MediaResolution != "" {
+		config.MediaResolution = opts.MediaResolution
+	}
+	if opts.ThinkingLevel != "" {
+		var tc genai.ThinkingConfig
+		if config.ThinkingConfig != nil {
+			tc = *config.ThinkingConfig
+		}
+		tc.ThinkingLevel = opts.ThinkingLevel
+		config.ThinkingConfig = &tc
+	}
+	return config
+}
+
 // GenerateContent generates content using the wrapped LLM with rate limiting.
 func (q *QuotaAwareGenerativeAIModel) GenerateContent(ctx context.Context, systemInstruction string, cacheName string, contents []*genai.Content, outputSchema *genai.Schema) (resp *genai.GenerateContentResponse, err error) {
+	return q.GenerateContentWithOptions(ctx, systemInstruction, cacheName, contents, outputSchema, nil)
+}
+
+// GenerateContentWithOptions generates content using the wrapped LLM with rate
+// limiting and optional per-request generation overrides applied to a shallow
+// copy of the model's base GenerateContentConfig.
+func (q *QuotaAwareGenerativeAIModel) GenerateContentWithOptions(ctx context.Context, systemInstruction string, cacheName string, contents []*genai.Content, outputSchema *genai.Schema, opts *GenerateContentOptions) (resp *genai.GenerateContentResponse, err error) {
 	// Create a copy of the generative content config to avoid modifying the original.
-	config := *q.GenerativeContentConfig
+	config := applyGenerateContentOptions(q.GenerativeContentConfig, opts)
 
 	// When a cache name is provided, use the cache.
 	if cacheName != "" {
@@ -71,6 +110,6 @@ func (q *QuotaAwareGenerativeAIModel) GenerateContent(ctx context.Context, syste
 	} else {
 		// If rate limit is exceeded, wait for 5 seconds and try again.
 		time.Sleep(time.Second * 5)
-		return q.GenerateContent(ctx, systemInstruction, cacheName, contents, outputSchema)
+		return q.GenerateContentWithOptions(ctx, systemInstruction, cacheName, contents, outputSchema, opts)
 	}
 }

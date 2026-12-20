@@ -88,6 +88,12 @@ type ContentGenerator interface {
 	GenerateContent(ctx context.Context, systemInstruction string, cacheName string, contents []*genai.Content, outputSchema *genai.Schema) (*genai.GenerateContentResponse, error)
 }
 
+// OptionsContentGenerator is optionally implemented by ContentGenerator
+// implementations that accept per-request GenerateContentOptions.
+type OptionsContentGenerator interface {
+	GenerateContentWithOptions(ctx context.Context, systemInstruction string, cacheName string, contents []*genai.Content, outputSchema *genai.Schema, opts *GenerateContentOptions) (*genai.GenerateContentResponse, error)
+}
+
 // modelRetryPolicy is the retry policy for GenerateMultiModalResponse: the
 // defaults (a package variable so tests can replace it).
 var modelRetryPolicy = RetryPolicy{}
@@ -105,6 +111,35 @@ func GenerateMultiModalResponse(
 	cacheName string,
 	contents []*genai.Content,
 	outputSchema *genai.Schema) (string, error) {
+	return GenerateMultiModalResponseWithOptions(
+		ctx,
+		inputTokenCounter,
+		outputTokenCounter,
+		retryCounter,
+		model,
+		systemInstruction,
+		cacheName,
+		contents,
+		outputSchema,
+		nil,
+	)
+}
+
+// GenerateMultiModalResponseWithOptions behaves like GenerateMultiModalResponse
+// and, when opts sets a non-zero override, invokes OptionsContentGenerator. It
+// returns a non-retryable error if non-zero options are supplied for a model
+// that does not implement OptionsContentGenerator.
+func GenerateMultiModalResponseWithOptions(
+	ctx context.Context,
+	inputTokenCounter metric.Int64Counter,
+	outputTokenCounter metric.Int64Counter,
+	retryCounter metric.Int64Counter,
+	model ContentGenerator,
+	systemInstruction string,
+	cacheName string,
+	contents []*genai.Content,
+	outputSchema *genai.Schema,
+	opts *GenerateContentOptions) (string, error) {
 	attempt := 0
 	var value string
 	err := modelRetryPolicy.Do(ctx, func(ctx context.Context) error {
@@ -112,7 +147,19 @@ func GenerateMultiModalResponse(
 			retryCounter.Add(ctx, 1)
 		}
 		attempt++
-		resp, err := model.GenerateContent(ctx, systemInstruction, cacheName, contents, outputSchema)
+		var (
+			resp *genai.GenerateContentResponse
+			err  error
+		)
+		if opts != nil && (opts.MediaResolution != "" || opts.ThinkingLevel != "") {
+			og, ok := model.(OptionsContentGenerator)
+			if !ok {
+				return fmt.Errorf("model %T does not support per-request GenerateContentOptions", model)
+			}
+			resp, err = og.GenerateContentWithOptions(ctx, systemInstruction, cacheName, contents, outputSchema, opts)
+		} else {
+			resp, err = model.GenerateContent(ctx, systemInstruction, cacheName, contents, outputSchema)
+		}
 		if err != nil {
 			log.Printf("Model request failed (attempt %d): %v", attempt, err)
 			return err

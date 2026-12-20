@@ -100,6 +100,14 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 		if segShots != nil && len(segShots.Shots) > 0 {
 			seq := segmentSequenceNumber + 1
 			shotsCfg := config.GenaiRunConfig.CloudConfig.Shots
+			mediaRes, err := resolveDescribeMediaResolution(shotsCfg.DescribeMediaResolution)
+			if err != nil {
+				return "", err
+			}
+			thinkingLevel, err := resolveDescribeThinkingLevel(shotsCfg.DescribeThinkingLevel)
+			if err != nil {
+				return "", err
+			}
 			extract := extractFrameJPEG
 			if frameCache != nil {
 				extract = func(ctx context.Context, mediaPath string, tsMs int64) ([]byte, error) {
@@ -134,6 +142,8 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 						ModelName:         SEGMENT_SUMMARY_STEP_MODEL,
 						SystemInstruction: generateContentConfig.SystemInstruction,
 						Schema:            model.NewShotDescriptionsChunkSchema(),
+						MediaResolution:   mediaRes,
+						ThinkingLevel:     thinkingLevel,
 					}
 					return config.GenerateContentWithParts(chunkCfg, parts)
 				},

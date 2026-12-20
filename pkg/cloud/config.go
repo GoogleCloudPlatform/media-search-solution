@@ -197,6 +197,16 @@ type Shots struct {
 	// DescribeMaxFrames caps the frames sampled for a single shot in "adaptive"
 	// mode. Defaults to 6 when <= 0.
 	DescribeMaxFrames int `toml:"describe_max_frames"`
+	// DescribeMediaResolution sets mediaResolution on inline JPEG still frames
+	// in "frames" mode: "low" (default when empty), "medium", or "high". Inline
+	// frames are extracted at 512 px width, so "low" preserves readability at a
+	// fraction of the token cost; raise to "medium" or "high" for dense small
+	// text.
+	DescribeMediaResolution string `toml:"describe_media_resolution"`
+	// DescribeThinkingLevel sets thinkingConfig.thinkingLevel for
+	// frame-anchored shot description calls: "low" (default when empty),
+	// "medium", "high", or "default" (leaves the configured model default unset).
+	DescribeThinkingLevel string `toml:"describe_thinking_level"`
 	// DescribeEscalation controls optional follow-up escalation of flagged
 	// shots: "off" (default when empty) or "flagged".
 	DescribeEscalation string `toml:"describe_escalation"`
