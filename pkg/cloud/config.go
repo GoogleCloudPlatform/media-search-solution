@@ -240,6 +240,12 @@ type Shots struct {
 	VisualEmbedding string `toml:"visual_embedding"`
 	// EmbedConcurrency limits parallel shot-embedding requests (default 8 when <= 0).
 	EmbedConcurrency int `toml:"embed_concurrency"`
+	// SaveThumbnails persists each shot's extracted frame_middle JPEG to
+	// _derived/thumbnails/<basename>/seg_<seq>_shot_<index>.jpg in the analyzed
+	// media bucket when Embed is true and VisualEmbedding is "frames". Writes are
+	// best-effort and reuse the already-extracted frame without extra ffmpeg
+	// passes; defaults to false when omitted.
+	SaveThumbnails bool `toml:"save_thumbnails"`
 }
 
 // Config represents the overall configuration for the application.
