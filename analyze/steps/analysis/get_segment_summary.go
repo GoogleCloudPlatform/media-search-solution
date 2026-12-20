@@ -92,6 +92,7 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 		outcome := useClip(config.GenaiRunConfig, generateContentConfig, clipName, startMs, endMs, maxSegmentLeadInMs)
 		defer cleanupClip(&config.GenaiRunConfig.BasicRunConfig, clipName, outcome)
 		clipUse.add(outcome)
+		clipVideoURI, clipOriginMs, clipEndOffsetMs := shotVideoSource(generateContentConfig, config.GenaiRunConfig.GetInputFileGCSURI())
 		if utts != nil {
 			generateContentConfig.Prompt += transcriptPromptBlock(utts, generateContentConfig.TimeOriginMs, startMs, endMs, true)
 		}
@@ -141,17 +142,20 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 			}
 			if escalationMode, _ := normalizeDescribeEscalation(shotsCfg.DescribeEscalation); escalationMode == describeEscalationFlagged && desc != nil {
 				escalateFlaggedShots(desc, segShots, shotEscalationOptions{
-					seq:           seq,
-					mode:          escalationMode,
-					videoURI:      config.GenaiRunConfig.GetInputFileGCSURI(),
-					maxPerSegment: shotsCfg.DescribeEscalationMaxPerSegment,
-					fps:           shotsCfg.DescribeEscalationFPS,
-					stats:         shotStats,
+					seq:                 seq,
+					mode:                escalationMode,
+					videoURI:            clipVideoURI,
+					videoOriginMs:       clipOriginMs,
+					videoMaxEndOffsetMs: clipEndOffsetMs,
+					maxPerSegment:       shotsCfg.DescribeEscalationMaxPerSegment,
+					fps:                 shotsCfg.DescribeEscalationFPS,
+					stats:               shotStats,
 					generate: func(parts []*genai.Part) (string, error) {
 						escCfg := &common.GenerateContentConfig{
 							ModelName:         SEGMENT_SUMMARY_STEP_MODEL,
 							SystemInstruction: generateContentConfig.SystemInstruction,
 							Schema:            model.NewSingleShotDescriptionSchema(),
+							ThinkingLevel:     thinkingLevel,
 						}
 						return config.GenerateContentWithParts(escCfg, parts)
 					},

@@ -16,7 +16,8 @@ package main
 
 // Targeted single-shot escalation. When shots.describe_escalation is "flagged",
 // shots marked near_black or needs_closer_look by Pass 2 are re-examined as
-// individual video intervals against the analyzed proxy GCS URI (fail-open).
+// individual video intervals against the segment clip URI when available (or
+// the analyzed proxy GCS URI otherwise), with fail-open handling.
 
 import (
 	"encoding/json"
@@ -34,17 +35,54 @@ const (
 	defaultDescribeEscalationMaxPerSegment = 5
 	defaultDescribeEscalationFPS           = 4.0
 	maxDescribeEscalationFPS               = 24.0
-	minEscalationFPSDurationMs             = 1000
+
+	defaultShotVideoEdgeInsetMs int64 = 80
+	minShotVideoInsetSpanMs     int64 = 50
 )
 
 type shotEscalationOptions struct {
-	seq           int
-	mode          string
-	videoURI      string
-	maxPerSegment int
-	fps           float64
-	stats         *shotDescStats
-	generate      func([]*genai.Part) (string, error)
+	seq                 int
+	mode                string
+	videoURI            string
+	videoOriginMs       int64
+	videoMaxEndOffsetMs int64
+	maxPerSegment       int
+	fps                 float64
+	stats               *shotDescStats
+	generate            func([]*genai.Part) (string, error)
+}
+
+// shotVideoSource returns the GCS URI, physical time origin (media ms at t=0),
+// and optional end offset bound for single-shot video requests. Call it after
+// useClip and before trimClipLeadIn so originMs reflects the clip's physical
+// start rather than the trimmed segment start.
+func shotVideoSource(req *common.GenerateContentConfig, fallbackURI string) (uri string, originMs, maxEndOffsetMs int64) {
+	if req != nil && req.FileURI != "" {
+		return req.FileURI, req.TimeOriginMs, req.EndOffsetMs
+	}
+	return fallbackURI, 0, 0
+}
+
+// shotVideoInterval maps a shot's absolute media interval [startMs, endMs] into
+// offsets relative to originMs, clamped to [0, maxEndOffsetMs] when
+// maxEndOffsetMs > 0, and insets each edge slightly (up to 80 ms or duration/8)
+// when enough span remains to avoid bleeding frames from neighboring cuts.
+func shotVideoInterval(startMs, endMs, originMs, maxEndOffsetMs int64) (startOffset, endOffset time.Duration, ok bool) {
+	relStart := max(int64(0), startMs-originMs)
+	relEnd := endMs - originMs
+	if maxEndOffsetMs > 0 && relEnd > maxEndOffsetMs {
+		relEnd = maxEndOffsetMs
+	}
+	if relEnd <= relStart {
+		return 0, 0, false
+	}
+	durMs := relEnd - relStart
+	insetMs := min(defaultShotVideoEdgeInsetMs, durMs/8)
+	if durMs > minShotVideoInsetSpanMs+2*insetMs {
+		relStart += insetMs
+		relEnd -= insetMs
+	}
+	return time.Duration(relStart) * time.Millisecond, time.Duration(relEnd) * time.Millisecond, true
 }
 
 func describeEscalationMaxPerSegment(n int) int {
@@ -119,7 +157,7 @@ func selectShotsForEscalation(desc *SegmentShotDescriptions, structByIdx map[int
 	return out
 }
 
-func buildSingleShotEscalationParts(seq int, sh Shot, prior ShotDescription, videoURI string, escalationFPS float64) []*genai.Part {
+func buildSingleShotEscalationParts(seq int, sh Shot, prior ShotDescription, videoURI string, startOff, endOff time.Duration, escalationFPS float64) []*genai.Part {
 	startS := float64(sh.StartMs) / 1000.0
 	endS := float64(sh.EndMs) / 1000.0
 	durMs := sh.EndMs - sh.StartMs
@@ -137,7 +175,7 @@ func buildSingleShotEscalationParts(seq int, sh Shot, prior ShotDescription, vid
 	fmt.Fprintf(&b, "\nReturn a single JSON object describing ONLY shot %d:\n", sh.Index)
 	fmt.Fprintf(&b, "- index: %d.\n", sh.Index)
 	b.WriteString("- description: one or two concise, concrete sentences grounded in what is seen and heard in this shot.\n")
-	b.WriteString("- people: visible people in this shot. Strict names rule: use a name ONLY if shown on screen or spoken in this shot; otherwise describe by role and appearance. Never put inferred names in `description` or `people`.\n")
+	b.WriteString("- people: visible people in this shot. Strict names rule: use a proper name (person, character, creature, or franchise) ONLY if shown on screen or spoken in this shot; otherwise describe visually by role, kind, and appearance (e.g. \"a giant reptilian monster\"). Keep inferred names in `inferred_names` only, never in `description` or `people`.\n")
 	b.WriteString("- shot_size, camera_angle, camera_movement: choose from the schema's allowed MovieLabs Creative Vocabulary values, or null if none fits.\n")
 	b.WriteString("- on_screen_text: verbatim text visible in this shot, or an empty string.\n")
 	b.WriteString("- inferred_names: names known from background context that are NOT shown on screen or spoken in this shot. Never put them in `description` or `people`.\n")
@@ -145,13 +183,12 @@ func buildSingleShotEscalationParts(seq int, sh Shot, prior ShotDescription, vid
 	b.WriteString("- missed_transitions: any cut, dissolve, fade, or wipe INSIDE this shot, with `offset_s` in seconds (media time matching the interval above), `type` (CUT, DISSOLVE, FADE, WIPE, or OTHER), and optional `note`; empty array if none.\n")
 
 	vm := &genai.VideoMetadata{
-		StartOffset: time.Duration(sh.StartMs) * time.Millisecond,
-		EndOffset:   time.Duration(sh.EndMs) * time.Millisecond,
-	}
-	// Leave FPS unset on sub-second shots: setting an explicit FPS causes
-	// sub-second clips to sample every frame.
-	if durMs >= minEscalationFPSDurationMs {
-		vm.FPS = genai.Ptr(escalationFPS)
+		StartOffset: startOff,
+		EndOffset:   endOff,
+		// Apply the requested FPS to all escalated shots, including sub-second
+		// clips, so short shots are sampled densely instead of falling back to
+		// the default 1 FPS rate.
+		FPS: genai.Ptr(escalationFPS),
 	}
 	return []*genai.Part{
 		genai.NewPartFromText(b.String()),
@@ -186,7 +223,13 @@ func escalateFlaggedShots(desc *SegmentShotDescriptions, segShots *SegmentShots,
 	for _, pos := range positions {
 		prior := desc.Shots[pos]
 		sh := structByIdx[prior.Index]
-		parts := buildSingleShotEscalationParts(opts.seq, sh, prior, opts.videoURI, fps)
+		startOff, endOff, ok := shotVideoInterval(sh.StartMs, sh.EndMs, opts.videoOriginMs, opts.videoMaxEndOffsetMs)
+		if !ok {
+			log.Printf("Warning: segment %d shot %d escalation interval [%d, %d] ms is outside video source (origin=%d ms, maxEnd=%d ms); keeping prior description",
+				opts.seq, prior.Index, sh.StartMs, sh.EndMs, opts.videoOriginMs, opts.videoMaxEndOffsetMs)
+			continue
+		}
+		parts := buildSingleShotEscalationParts(opts.seq, sh, prior, opts.videoURI, startOff, endOff, fps)
 
 		raw, err := opts.generate(parts)
 		if err != nil {

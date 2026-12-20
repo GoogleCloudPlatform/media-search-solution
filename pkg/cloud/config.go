@@ -217,8 +217,8 @@ type Shots struct {
 	// DescribeEscalationMaxPerSegment caps the number of flagged shots
 	// escalated to a single-shot video request per segment. Defaults to 5 when <= 0.
 	DescribeEscalationMaxPerSegment int `toml:"describe_escalation_max_per_segment"`
-	// DescribeEscalationFPS sets VideoMetadata.FPS for escalated shots lasting
-	// at least 1 second (clamped to 24.0; defaults to 4.0 when <= 0).
+	// DescribeEscalationFPS sets VideoMetadata.FPS for all escalated shots,
+	// including sub-second shots (clamped to 24.0; defaults to 4.0 when <= 0).
 	DescribeEscalationFPS float64 `toml:"describe_escalation_fps"`
 	// DropRepeatedFrames has the cut pass also score the frames left after
 	// dropping single repeated frames (24 fps film in 29.97 fps video repeats
