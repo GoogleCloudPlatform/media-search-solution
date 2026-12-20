@@ -185,7 +185,9 @@ type Shots struct {
 	Describe bool `toml:"describe"`
 	// DescribeMode selects how shots are described when Describe is true:
 	// "frames" (default when empty; decoupled segment summary followed by
-	// frame-anchored shot chunks) or "video" (legacy single-call video prompt).
+	// frame-anchored shot chunks), "video" (legacy single-call whole-segment
+	// prompt), or "video_per_shot" (one short video+audio call per shot using
+	// the segment clip, edge inset, and describe_escalation_fps).
 	DescribeMode string `toml:"describe_mode"`
 	// DescribeFrames selects how many frames are sampled per shot in "frames"
 	// mode: "adaptive" (default when empty), "tri" (first, middle, last), or
@@ -220,6 +222,13 @@ type Shots struct {
 	// DescribeEscalationFPS sets VideoMetadata.FPS for all escalated shots,
 	// including sub-second shots (clamped to 24.0; defaults to 4.0 when <= 0).
 	DescribeEscalationFPS float64 `toml:"describe_escalation_fps"`
+	// DescribeConcurrency sets the number of concurrent per-shot calls per
+	// segment in "video_per_shot" mode. Defaults to 1 when <= 0 (sequential per
+	// segment so each shot receives the previous shot's 1-line description for
+	// continuity and same_shot_as_previous, while segments still run
+	// concurrently). Values > 1 run a bounded worker pool per segment using the
+	// Pass 1 segment script snippet only and set same_shot_as_previous to false.
+	DescribeConcurrency int `toml:"describe_concurrency"`
 	// DropRepeatedFrames has the cut pass also score the frames left after
 	// dropping single repeated frames (24 fps film in 29.97 fps video repeats
 	// one frame in five), and cuts shots on those scores. Unset means true.

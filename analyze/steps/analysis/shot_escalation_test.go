@@ -15,13 +15,19 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
+	"github.com/GoogleCloudPlatform/media-search-solution/pkg/cloud"
+	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
 	"google.golang.org/genai"
 )
 
@@ -127,11 +133,20 @@ func TestSelectShotsForEscalation(t *testing.T) {
 	}
 }
 
-func TestBuildSingleShotEscalationParts(t *testing.T) {
+func TestBuildSingleShotVideoParts(t *testing.T) {
 	const uri = "gs://low-res/sample.mp4"
 
-	t.Run("sets FPS when duration >= 1000ms and omits near-black cue when bright", func(t *testing.T) {
-		parts := buildSingleShotEscalationParts(2, Shot{Index: 4, StartMs: 10000, EndMs: 11000}, ShotDescription{Index: 4, Description: "Blurry sign."}, uri, 580*time.Millisecond, 1420*time.Millisecond, 4.0)
+	t.Run("escalation sets FPS when duration >= 1000ms and omits near-black cue when bright", func(t *testing.T) {
+		prior := ShotDescription{Index: 4, Description: "Blurry sign."}
+		parts := buildSingleShotVideoParts(singleShotVideoPrompt{
+			seq:        2,
+			sh:         Shot{Index: 4, StartMs: 10000, EndMs: 11000},
+			videoURI:   uri,
+			startOff:   580 * time.Millisecond,
+			endOff:     1420 * time.Millisecond,
+			fps:        4.0,
+			priorDraft: &prior,
+		})
 		if len(parts) != 2 {
 			t.Fatalf("len(parts) = %d, want 2", len(parts))
 		}
@@ -157,8 +172,17 @@ func TestBuildSingleShotEscalationParts(t *testing.T) {
 		}
 	})
 
-	t.Run("keeps FPS set for sub-second shot and includes near-black audio cue", func(t *testing.T) {
-		parts := buildSingleShotEscalationParts(2, Shot{Index: 5, StartMs: 11000, EndMs: 11500}, ShotDescription{Index: 5, NearBlack: true}, uri, 11062*time.Millisecond, 11438*time.Millisecond, 6.0)
+	t.Run("escalation keeps FPS set for sub-second shot and includes near-black audio cue", func(t *testing.T) {
+		prior := ShotDescription{Index: 5, NearBlack: true}
+		parts := buildSingleShotVideoParts(singleShotVideoPrompt{
+			seq:        2,
+			sh:         Shot{Index: 5, StartMs: 11000, EndMs: 11500},
+			videoURI:   uri,
+			startOff:   11062 * time.Millisecond,
+			endOff:     11438 * time.Millisecond,
+			fps:        6.0,
+			priorDraft: &prior,
+		})
 		if !strings.Contains(parts[0].Text, "near-black") || !strings.Contains(parts[0].Text, "audio/SFX") {
 			t.Errorf("missing near-black audio cue: %s", parts[0].Text)
 		}
@@ -167,6 +191,92 @@ func TestBuildSingleShotEscalationParts(t *testing.T) {
 			t.Errorf("expected FPS=6.0 for sub-second shot, got %+v", vm)
 		}
 	})
+
+	t.Run("video_per_shot truncates segment script and toggles prev shot continuity", func(t *testing.T) {
+		longScript := strings.Repeat("x", maxPerShotScriptRunes+200)
+		withPrev := buildSingleShotVideoParts(singleShotVideoPrompt{
+			seq:             1,
+			sh:              Shot{Index: 2, StartMs: 2000, EndMs: 4000},
+			videoURI:        uri,
+			startOff:        2080 * time.Millisecond,
+			endOff:          3920 * time.Millisecond,
+			fps:             4.0,
+			segmentScript:   longScript,
+			prevShotSummary: "Shot 1: A door opens.",
+			spokenExcerpt:   "Hello there.",
+			hasPrevShot:     true,
+		})[0].Text
+		if !strings.Contains(withPrev, "Segment script (background context only; do not invent visuals not in this clip):") {
+			t.Errorf("missing segment script label:\n%s", withPrev)
+		}
+		if strings.Contains(withPrev, longScript) {
+			t.Errorf("segment script was not truncated")
+		}
+		if !strings.Contains(withPrev, "Shot 1: A door opens.") {
+			t.Errorf("missing prevShotSummary:\n%s", withPrev)
+		}
+		if !strings.Contains(withPrev, `"Hello there."`) {
+			t.Errorf("missing spokenExcerpt:\n%s", withPrev)
+		}
+		if !strings.Contains(withPrev, "true only if this shot continues the previous shot") {
+			t.Errorf("expected continuity same_shot_as_previous instruction:\n%s", withPrev)
+		}
+
+		noPrev := buildSingleShotVideoParts(singleShotVideoPrompt{
+			seq:             1,
+			sh:              Shot{Index: 2, StartMs: 2000, EndMs: 4000},
+			videoURI:        uri,
+			startOff:        2080 * time.Millisecond,
+			endOff:          3920 * time.Millisecond,
+			fps:             4.0,
+			prevShotSummary: "Shot 1: Should be omitted.",
+			hasPrevShot:     false,
+		})[0].Text
+		if strings.Contains(noPrev, "Should be omitted") {
+			t.Errorf("prevShotSummary included when hasPrevShot=false:\n%s", noPrev)
+		}
+		if !strings.Contains(noPrev, "must be false for this shot") {
+			t.Errorf("expected forced-false same_shot_as_previous instruction:\n%s", noPrev)
+		}
+	})
+}
+
+func TestParseSingleShotDescription(t *testing.T) {
+	d, rejected, err := parseSingleShotDescription(`  {"index":42,"description":"Ok","shot_size":"Bad","camera_angle":"Low Angle"}  `, 3)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if d.Index != 3 || d.ShotSize != "" || d.CameraAngle != "Low Angle" || rejected != 1 {
+		t.Errorf("got d=%+v rejected=%d", d, rejected)
+	}
+	for _, raw := range []string{"null", "[]", `"str"`, "{bad", ""} {
+		if _, _, err := parseSingleShotDescription(raw, 1); err == nil {
+			t.Errorf("expected error for %q", raw)
+		}
+	}
+}
+
+func TestShouldEscalateFlaggedShots(t *testing.T) {
+	desc := &SegmentShotDescriptions{Sequence: 1}
+	flagged := cloud.Shots{DescribeEscalation: "flagged"}
+	off := cloud.Shots{DescribeEscalation: "off"}
+	if !shouldEscalateFlaggedShots(describeModeFrames, flagged, desc) {
+		t.Error("expected frames + flagged + desc to escalate")
+	}
+	for _, tc := range []struct {
+		mode string
+		cfg  cloud.Shots
+		desc *SegmentShotDescriptions
+	}{
+		{describeModeFrames, off, desc},
+		{describeModeFrames, flagged, nil},
+		{describeModeVideo, flagged, desc},
+		{describeModeVideoPerShot, flagged, desc},
+	} {
+		if shouldEscalateFlaggedShots(tc.mode, tc.cfg, tc.desc) {
+			t.Errorf("expected no escalation for mode=%q cfg=%+v descNil=%v", tc.mode, tc.cfg, tc.desc == nil)
+		}
+	}
 }
 
 func TestEscalateFlaggedShots(t *testing.T) {
@@ -304,6 +414,179 @@ func TestEscalateFlaggedShots(t *testing.T) {
 		})
 		if desc.Shots[0].Description != "Keep me" || stats.escalationErr.Load() != 1 || stats.escalated.Load() != 0 {
 			t.Errorf("null response did not fail open: shot=%+v stats=%s", desc.Shots[0], &stats)
+		}
+	})
+}
+
+func TestDescribeSegmentShotsVideoPerShot(t *testing.T) {
+	const clipURI = "gs://low-res/_derived/clips/sample.mp4/2.mp4"
+
+	t.Run("sequential threads prior shot summary and handles same_shot_as_previous", func(t *testing.T) {
+		shots := []Shot{
+			{Index: 1, StartMs: 10000, EndMs: 11000},
+			{Index: 2, StartMs: 11000, EndMs: 12000},
+			{Index: 3, StartMs: 12000, EndMs: 13000},
+		}
+		utts := []Utterance{{StartMs: 11100, EndMs: 11900, Text: "Move now."}}
+		longFirst := strings.Repeat("a", maxPriorShotRunes+50)
+		var prompts []string
+		desc := describeSegmentShotsVideoPerShot(context.Background(), shots, videoPerShotOptions{
+			seq:                 2,
+			originMs:            10000,
+			videoURI:            clipURI,
+			videoOriginMs:       9500,
+			videoMaxEndOffsetMs: 4000,
+			segmentScript:       "A quiet hallway.",
+			utts:                utts,
+			fps:                 5.0,
+			concurrency:         1,
+			generate: func(parts []*genai.Part) (string, error) {
+				idx := len(prompts) + 1
+				prompts = append(prompts, parts[0].Text)
+				switch idx {
+				case 1:
+					// Model tries same_shot_as_previous=true on shot 1; Go must force false.
+					return fmt.Sprintf(`{"index":9,"description":%q,"same_shot_as_previous":true}`, longFirst), nil
+				case 2:
+					vm := parts[1].VideoMetadata
+					if vm == nil || vm.StartOffset != 1580*time.Millisecond || vm.EndOffset != 2420*time.Millisecond || vm.FPS == nil || *vm.FPS != 5.0 {
+						t.Errorf("shot 2 VideoMetadata = %+v, want 1580ms-2420ms at 5.0 fps", vm)
+					}
+					return `{"index":2,"description":"Same angle continues.","same_shot_as_previous":true}`, nil
+				default:
+					return `{"index":3,"description":"Cut to exterior.","same_shot_as_previous":false}`, nil
+				}
+			},
+		})
+		if desc == nil || desc.Sequence != 2 || desc.VocabVersion != model.ShotGrammarVocabVersion || desc.TimeOriginMs != 10000 {
+			t.Fatalf("desc header = %+v", desc)
+		}
+		if len(desc.Shots) != 3 {
+			t.Fatalf("len(desc.Shots) = %d, want 3", len(desc.Shots))
+		}
+		if desc.Shots[0].Index != 1 || desc.Shots[0].SameShotAsPrevious {
+			t.Errorf("shot 1 = %+v, want index=1 same_shot_as_previous=false", desc.Shots[0])
+		}
+		if !desc.Shots[1].SameShotAsPrevious {
+			t.Errorf("shot 2 = %+v, want same_shot_as_previous=true", desc.Shots[1])
+		}
+		if !strings.Contains(prompts[0], "must be false for this shot") || strings.Contains(prompts[0], "Previous shot") {
+			t.Errorf("shot 1 prompt unexpected:\n%s", prompts[0])
+		}
+		wantTrunc := "Shot 1: " + strings.Repeat("a", maxPriorShotRunes) + "..."
+		if !strings.Contains(prompts[1], wantTrunc) || !strings.Contains(prompts[1], `"Move now."`) {
+			t.Errorf("shot 2 prompt missing truncated prior or spoken excerpt:\n%s", prompts[1])
+		}
+		if !strings.Contains(prompts[2], "Shot 2: Same angle continues.") {
+			t.Errorf("shot 3 prompt missing shot 2 summary:\n%s", prompts[2])
+		}
+	})
+
+	t.Run("concurrent pool bounds workers and forces same_shot_as_previous false", func(t *testing.T) {
+		shots := make([]Shot, 9)
+		for i := range shots {
+			shots[i] = Shot{Index: i + 1, StartMs: int64(i) * 1000, EndMs: int64(i+1) * 1000}
+		}
+		var inFlight atomic.Int32
+		var maxInFlight atomic.Int32
+		var mu sync.Mutex
+		var sawPrevPrompt bool
+		desc := describeSegmentShotsVideoPerShot(context.Background(), shots, videoPerShotOptions{
+			seq:           1,
+			videoURI:      clipURI,
+			segmentScript: "Fast montage.",
+			concurrency:   3,
+			generate: func(parts []*genai.Part) (string, error) {
+				cur := inFlight.Add(1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				defer inFlight.Add(-1)
+				time.Sleep(5 * time.Millisecond)
+				text := parts[0].Text
+				if strings.Contains(text, "Previous shot") {
+					mu.Lock()
+					sawPrevPrompt = true
+					mu.Unlock()
+				}
+				return `{"index":1,"description":"Frame.","same_shot_as_previous":true}`, nil
+			},
+		})
+		if desc == nil || len(desc.Shots) != 9 {
+			t.Fatalf("desc = %+v, want 9 shots", desc)
+		}
+		if sawPrevPrompt {
+			t.Error("concurrent mode must not include previous shot summary")
+		}
+		if maxInFlight.Load() > 3 || maxInFlight.Load() < 1 {
+			t.Errorf("maxInFlight = %d, want in [1, 3]", maxInFlight.Load())
+		}
+		for i, sh := range desc.Shots {
+			if sh.Index != i+1 || sh.SameShotAsPrevious {
+				t.Errorf("shot[%d] = %+v, want index=%d same_shot_as_previous=false", i, sh, i+1)
+			}
+		}
+	})
+
+	t.Run("partial failure fails open, resets prior summary, and increments shotErr", func(t *testing.T) {
+		shots := []Shot{
+			{Index: 1, StartMs: 1000, EndMs: 2000},
+			{Index: 2, StartMs: 2000, EndMs: 3000}, // generate error
+			{Index: 3, StartMs: 3000, EndMs: 4000}, // invalid JSON
+			{Index: 4, StartMs: 9000, EndMs: 9500}, // out of range (maxEnd=5000)
+			{Index: 5, StartMs: 4000, EndMs: 5000}, // succeeds, no prior summary
+		}
+		var stats shotDescStats
+		var shot5Prompt string
+		desc := describeSegmentShotsVideoPerShot(context.Background(), shots, videoPerShotOptions{
+			seq:                 1,
+			videoURI:            clipURI,
+			videoMaxEndOffsetMs: 5000,
+			concurrency:         1,
+			stats:               &stats,
+			generate: func(parts []*genai.Part) (string, error) {
+				p := parts[0].Text
+				switch {
+				case strings.Contains(p, "single shot 1"):
+					return `{"index":1,"description":"First."}`, nil
+				case strings.Contains(p, "single shot 2"):
+					return "", errors.New("boom")
+				case strings.Contains(p, "single shot 3"):
+					return "null", nil
+				case strings.Contains(p, "single shot 5"):
+					shot5Prompt = p
+					return `{"index":5,"description":"Fifth.","same_shot_as_previous":true}`, nil
+				default:
+					t.Errorf("unexpected prompt: %s", p)
+					return "", nil
+				}
+			},
+		})
+		if desc == nil || len(desc.Shots) != 2 || desc.Shots[0].Index != 1 || desc.Shots[1].Index != 5 {
+			t.Fatalf("desc = %+v, want shots 1 and 5", desc)
+		}
+		if strings.Contains(shot5Prompt, "Previous shot") || desc.Shots[1].SameShotAsPrevious {
+			t.Errorf("shot 5 leaked prior summary or kept same_shot_as_previous: shot=%+v prompt=%s", desc.Shots[1], shot5Prompt)
+		}
+		if stats.shotErr.Load() != 3 || !strings.Contains(stats.String(), "3 shot errors") {
+			t.Errorf("stats = %s, want 3 shot errors", &stats)
+		}
+	})
+
+	t.Run("all shots failing returns nil", func(t *testing.T) {
+		shots := []Shot{{Index: 1, StartMs: 0, EndMs: 1000}}
+		var stats shotDescStats
+		desc := describeSegmentShotsVideoPerShot(context.Background(), shots, videoPerShotOptions{
+			seq:      1,
+			videoURI: clipURI,
+			stats:    &stats,
+			generate: func([]*genai.Part) (string, error) { return "", errors.New("down") },
+		})
+		if desc != nil || stats.shotErr.Load() != 1 {
+			t.Errorf("desc=%+v stats=%s, want nil and 1 shot error", desc, &stats)
 		}
 	})
 }

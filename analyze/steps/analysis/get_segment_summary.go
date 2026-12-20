@@ -104,16 +104,29 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 			if err != nil {
 				return "", err
 			}
+			generateSingleShot := func(parts []*genai.Part) (string, error) {
+				escCfg := &common.GenerateContentConfig{
+					ModelName:         SEGMENT_SUMMARY_STEP_MODEL,
+					SystemInstruction: generateContentConfig.SystemInstruction,
+					Schema:            model.NewSingleShotDescriptionSchema(),
+					ThinkingLevel:     resolved.thinkingLevel,
+				}
+				return config.GenerateContentWithParts(escCfg, parts)
+			}
 			compact, desc, err := runSegmentShotDescription(config.BasicRunConfig.Ctx, segmentShotModeConfig{
-				seq:        seq,
-				startLabel: segmentTimeSpan.Start,
-				endLabel:   segmentTimeSpan.End,
-				originMs:   generateContentConfig.TimeOriginMs,
-				basePrompt: generateContentConfig.Prompt,
-				segShots:   segShots,
-				utts:       utts,
-				shotsCfg:   shotsCfg,
-				stats:      shotStats,
+				seq:                 seq,
+				startMs:             startMs,
+				startLabel:          segmentTimeSpan.Start,
+				endLabel:            segmentTimeSpan.End,
+				originMs:            generateContentConfig.TimeOriginMs,
+				videoURI:            clipVideoURI,
+				videoOriginMs:       clipOriginMs,
+				videoMaxEndOffsetMs: clipEndOffsetMs,
+				basePrompt:          generateContentConfig.Prompt,
+				segShots:            segShots,
+				utts:                utts,
+				shotsCfg:            shotsCfg,
+				stats:               shotStats,
 				generateVideo: func(p string, withShotsSchema bool) (string, error) {
 					req := *generateContentConfig
 					req.Prompt = p
@@ -136,29 +149,22 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 					}
 					return config.GenerateContentWithParts(chunkCfg, parts)
 				},
+				generateSingleShot: generateSingleShot,
 			})
 			if err != nil {
 				return "", err
 			}
-			if escalationMode, _ := normalizeDescribeEscalation(shotsCfg.DescribeEscalation); escalationMode == describeEscalationFlagged && desc != nil {
+			if shouldEscalateFlaggedShots(resolved.mode, shotsCfg, desc) {
 				escalateFlaggedShots(desc, segShots, shotEscalationOptions{
 					seq:                 seq,
-					mode:                escalationMode,
+					mode:                resolved.escalation,
 					videoURI:            clipVideoURI,
 					videoOriginMs:       clipOriginMs,
 					videoMaxEndOffsetMs: clipEndOffsetMs,
 					maxPerSegment:       shotsCfg.DescribeEscalationMaxPerSegment,
 					fps:                 shotsCfg.DescribeEscalationFPS,
 					stats:               shotStats,
-					generate: func(parts []*genai.Part) (string, error) {
-						escCfg := &common.GenerateContentConfig{
-							ModelName:         SEGMENT_SUMMARY_STEP_MODEL,
-							SystemInstruction: generateContentConfig.SystemInstruction,
-							Schema:            model.NewSingleShotDescriptionSchema(),
-							ThinkingLevel:     thinkingLevel,
-						}
-						return config.GenerateContentWithParts(escCfg, parts)
-					},
+					generate:            generateSingleShot,
 				})
 			}
 			// Persist the derived shot descriptions before returning compact JSON

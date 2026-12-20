@@ -613,6 +613,7 @@ func TestNormalizeDescribeMode(t *testing.T) {
 		{"", "frames", false},
 		{"frames", "frames", false},
 		{"video", "video", false},
+		{"video_per_shot", "video_per_shot", false},
 		{"hybrid", "", true},
 	} {
 		got, err := normalizeDescribeMode(tc.in)
@@ -1193,6 +1194,62 @@ func TestRunSegmentShotDescriptionModes(t *testing.T) {
 		})
 		if err == nil || calls != 2 || stats.retried.Load() != 1 || chunkCalled {
 			t.Errorf("err=%v calls=%d retried=%d chunkCalled=%v; want err, 2, 1, false", err, calls, stats.retried.Load(), chunkCalled)
+		}
+	})
+
+	t.Run("video_per_shot mode skips resolveMediaPath and uses clip offsets", func(t *testing.T) {
+		const clipURI = "gs://low-res/_derived/clips/v.mp4/1.mp4"
+		resolveCalled := false
+		chunkCalled := false
+		var pass1WithShots bool
+		var gotURI string
+		var gotPrompt string
+		compact, desc, err := runSegmentShotDescription(context.Background(), segmentShotModeConfig{
+			seq:                 1,
+			startMs:             1000,
+			originMs:            1000,
+			videoURI:            clipURI,
+			videoOriginMs:       500,
+			videoMaxEndOffsetMs: 2000,
+			basePrompt:          "BASE",
+			segShots: &SegmentShots{
+				Sequence: 1,
+				Shots:    []Shot{{Index: 1, StartMs: 1000, EndMs: 2000}},
+			},
+			shotsCfg: cloud.Shots{
+				DescribeMode:          "video_per_shot",
+				DescribeEscalationFPS: 4.0,
+				DescribeConcurrency:   1,
+			},
+			generateVideo: func(_ string, withShotsSchema bool) (string, error) {
+				pass1WithShots = withShotsSchema
+				return `{"sequence":1,"start":"00:00:01","end":"00:00:02","script":"Per-shot script"}`, nil
+			},
+			resolveMediaPath: func() (string, error) {
+				resolveCalled = true
+				return "", errors.New("should not be called")
+			},
+			generateChunk: func([]*genai.Part) (string, error) {
+				chunkCalled = true
+				return "", nil
+			},
+			generateSingleShot: func(parts []*genai.Part) (string, error) {
+				gotPrompt = parts[0].Text
+				gotURI = parts[1].FileData.FileURI
+				return `{"index":1,"description":"Per-shot desc"}`, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if pass1WithShots || resolveCalled || chunkCalled {
+			t.Errorf("pass1WithShots=%v resolveCalled=%v chunkCalled=%v", pass1WithShots, resolveCalled, chunkCalled)
+		}
+		if gotURI != clipURI || !strings.Contains(gotPrompt, "Per-shot script") {
+			t.Errorf("gotURI=%q gotPrompt=%q", gotURI, gotPrompt)
+		}
+		if !strings.Contains(compact, "Per-shot script") || desc == nil || len(desc.Shots) != 1 || desc.Shots[0].Description != "Per-shot desc" {
+			t.Errorf("compact=%s desc=%+v", compact, desc)
 		}
 	})
 
