@@ -44,6 +44,9 @@ const (
 	describeModeFrames = "frames"
 	describeModeVideo  = "video"
 
+	describeEscalationOff     = "off"
+	describeEscalationFlagged = "flagged"
+
 	defaultDescribeChunkSize = 10
 	maxChunkScriptRunes      = 6000
 	maxShotSpokenRunes       = 240
@@ -124,9 +127,23 @@ func normalizeDescribeMode(mode string) (string, error) {
 	}
 }
 
+func normalizeDescribeEscalation(mode string) (string, error) {
+	if mode == "" {
+		return describeEscalationOff, nil
+	}
+	switch mode {
+	case describeEscalationOff, describeEscalationFlagged:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("invalid shots.describe_escalation %q: must be %q or %q",
+			mode, describeEscalationOff, describeEscalationFlagged)
+	}
+}
+
 type resolvedShotDescribeConfig struct {
 	mode            string
 	framesMode      string
+	escalation      string
 	mediaResolution genai.MediaResolution
 	thinkingLevel   genai.ThinkingLevel
 }
@@ -137,6 +154,10 @@ func validateShotDescribeConfig(shotsCfg cloud.Shots) (resolvedShotDescribeConfi
 		return resolvedShotDescribeConfig{}, err
 	}
 	framesMode, err := normalizeDescribeFrames(shotsCfg.DescribeFrames)
+	if err != nil {
+		return resolvedShotDescribeConfig{}, err
+	}
+	escalation, err := normalizeDescribeEscalation(shotsCfg.DescribeEscalation)
 	if err != nil {
 		return resolvedShotDescribeConfig{}, err
 	}
@@ -151,6 +172,7 @@ func validateShotDescribeConfig(shotsCfg cloud.Shots) (resolvedShotDescribeConfi
 	return resolvedShotDescribeConfig{
 		mode:            mode,
 		framesMode:      framesMode,
+		escalation:      escalation,
 		mediaResolution: mediaRes,
 		thinkingLevel:   thinkingLevel,
 	}, nil
@@ -211,6 +233,8 @@ type shotDescStats struct {
 	mismatch        atomic.Int64
 	rejectedGrammar atomic.Int64
 	writeErr        atomic.Int64
+	escalated       atomic.Int64
+	escalationErr   atomic.Int64
 }
 
 func (s *shotDescStats) incDescribed() {
@@ -243,9 +267,21 @@ func (s *shotDescStats) incWriteErr() {
 	}
 }
 
+func (s *shotDescStats) incEscalated() {
+	if s != nil {
+		s.escalated.Add(1)
+	}
+}
+
+func (s *shotDescStats) incEscalationErr() {
+	if s != nil {
+		s.escalationErr.Add(1)
+	}
+}
+
 func (s *shotDescStats) String() string {
-	return fmt.Sprintf("%d described, %d retried, %d mismatched (dropped), %d grammar values rejected, %d write errors",
-		s.described.Load(), s.retried.Load(), s.mismatch.Load(), s.rejectedGrammar.Load(), s.writeErr.Load())
+	return fmt.Sprintf("%d described, %d retried, %d mismatched (dropped), %d grammar values rejected, %d write errors, %d escalated, %d escalation errors",
+		s.described.Load(), s.retried.Load(), s.mismatch.Load(), s.rejectedGrammar.Load(), s.writeErr.Load(), s.escalated.Load(), s.escalationErr.Load())
 }
 
 // loadSegmentShots reads _derived/shots/<input_file>.json and maps each segment

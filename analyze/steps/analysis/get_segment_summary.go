@@ -139,6 +139,24 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 			if err != nil {
 				return "", err
 			}
+			if escalationMode, _ := normalizeDescribeEscalation(shotsCfg.DescribeEscalation); escalationMode == describeEscalationFlagged && desc != nil {
+				escalateFlaggedShots(desc, segShots, shotEscalationOptions{
+					seq:           seq,
+					mode:          escalationMode,
+					videoURI:      config.GenaiRunConfig.GetInputFileGCSURI(),
+					maxPerSegment: shotsCfg.DescribeEscalationMaxPerSegment,
+					fps:           shotsCfg.DescribeEscalationFPS,
+					stats:         shotStats,
+					generate: func(parts []*genai.Part) (string, error) {
+						escCfg := &common.GenerateContentConfig{
+							ModelName:         SEGMENT_SUMMARY_STEP_MODEL,
+							SystemInstruction: generateContentConfig.SystemInstruction,
+							Schema:            model.NewSingleShotDescriptionSchema(),
+						}
+						return config.GenerateContentWithParts(escCfg, parts)
+					},
+				})
+			}
 			// Persist the derived shot descriptions before returning compact JSON
 			// so StepCompleted is only written once the derived file is durable.
 			saveSegmentShotDescriptions(seq, desc, shotStats, func(d *SegmentShotDescriptions) error {

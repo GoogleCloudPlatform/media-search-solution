@@ -211,6 +211,15 @@ type Shots struct {
 	// in media and segment responses. Defaults to false (omitted from API
 	// responses unless explicitly enabled).
 	ExposeInferredNames bool `toml:"expose_inferred_names"`
+	// DescribeEscalation controls optional follow-up escalation of flagged
+	// shots: "off" (default when empty) or "flagged".
+	DescribeEscalation string `toml:"describe_escalation"`
+	// DescribeEscalationMaxPerSegment caps the number of flagged shots
+	// escalated to a single-shot video request per segment. Defaults to 5 when <= 0.
+	DescribeEscalationMaxPerSegment int `toml:"describe_escalation_max_per_segment"`
+	// DescribeEscalationFPS sets VideoMetadata.FPS for escalated shots lasting
+	// at least 1 second (clamped to 24.0; defaults to 4.0 when <= 0).
+	DescribeEscalationFPS float64 `toml:"describe_escalation_fps"`
 	// DropRepeatedFrames has the cut pass also score the frames left after
 	// dropping single repeated frames (24 fps film in 29.97 fps video repeats
 	// one frame in five), and cuts shots on those scores. Unset means true.

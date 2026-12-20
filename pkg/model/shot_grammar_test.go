@@ -206,3 +206,21 @@ func TestNewShotDescriptionsChunkSchema(t *testing.T) {
 		t.Errorf("near_black should not be in chunk schema")
 	}
 }
+
+func TestNewSingleShotDescriptionSchema(t *testing.T) {
+	s := NewSingleShotDescriptionSchema()
+	if s.Type != "object" {
+		t.Fatalf("Type = %q, want object", s.Type)
+	}
+	if _, hasShots := s.Properties["shots"]; hasShots {
+		t.Errorf("single shot schema should not wrap in shots array")
+	}
+	for _, req := range []string{"index", "description", "shot_size", "camera_angle", "camera_movement"} {
+		if !slices.Contains(s.Required, req) {
+			t.Errorf("single shot schema missing required field %q", req)
+		}
+	}
+	if ncl := s.Properties["needs_closer_look"]; ncl == nil || ncl.Type != "boolean" || slices.Contains(s.Required, "needs_closer_look") {
+		t.Errorf("needs_closer_look should be optional boolean, got %#v", ncl)
+	}
+}
