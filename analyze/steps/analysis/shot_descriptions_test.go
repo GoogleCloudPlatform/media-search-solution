@@ -357,14 +357,66 @@ func TestGenerateSegmentWithShots(t *testing.T) {
 		}
 	})
 
-	t.Run("initial invalid JSON propagates without retry", func(t *testing.T) {
+	t.Run("transient invalid JSON retries once and succeeds", func(t *testing.T) {
+		var stats shotDescStats
+		var prompts []string
+		compact, desc, err := generateSegmentWithShots(1, "BASE", segShots, 250, &stats, func(p string) (string, error) {
+			prompts = append(prompts, p)
+			if len(prompts) == 1 {
+				return `{"sequence":1,"shots":[{"same_shot_as_previous":thue}]}`, nil
+			}
+			return validResp, nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(prompts) != 2 || prompts[0] != "BASE" || prompts[1] != "BASE" {
+			t.Fatalf("prompts = %q, want 2 calls with BASE", prompts)
+		}
+		if desc == nil || len(desc.Shots) != 2 || desc.TimeOriginMs != 250 {
+			t.Fatalf("desc = %+v, want 2 shots with origin 250", desc)
+		}
+		if !strings.Contains(compact, "Good script.") || strings.Contains(compact, "shots") {
+			t.Errorf("compact = %s", compact)
+		}
+		if stats.retried.Load() != 1 || stats.mismatch.Load() != 0 || stats.rejectedGrammar.Load() != 1 {
+			t.Errorf("stats = %s", &stats)
+		}
+	})
+
+	t.Run("persistent invalid JSON fails after two attempts", func(t *testing.T) {
+		var stats shotDescStats
 		calls := 0
-		_, _, err := generateSegmentWithShots(1, "BASE", segShots, 0, nil, func(string) (string, error) {
+		_, _, err := generateSegmentWithShots(1, "BASE", segShots, 0, &stats, func(string) (string, error) {
 			calls++
 			return "not-json", nil
 		})
-		if err == nil || calls != 1 {
-			t.Errorf("err=%v calls=%d, want error and 1", err, calls)
+		if err == nil || !strings.Contains(err.Error(), "parse segment 1 response") || calls != 2 {
+			t.Errorf("err=%v calls=%d, want parse error and 2", err, calls)
+		}
+		if stats.retried.Load() != 1 || stats.mismatch.Load() != 0 {
+			t.Errorf("stats = %s", &stats)
+		}
+	})
+
+	t.Run("invalid JSON then mismatch keeps compact segment without third call", func(t *testing.T) {
+		var stats shotDescStats
+		calls := 0
+		compact, desc, err := generateSegmentWithShots(1, "BASE", segShots, 0, &stats, func(string) (string, error) {
+			calls++
+			if calls == 1 {
+				return "not-json", nil
+			}
+			return mismatchResp1, nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if calls != 2 || desc != nil || !strings.Contains(compact, "First script.") {
+			t.Fatalf("calls=%d desc=%v compact=%s", calls, desc, compact)
+		}
+		if stats.retried.Load() != 1 || stats.mismatch.Load() != 1 {
+			t.Errorf("stats = %s", &stats)
 		}
 	})
 }

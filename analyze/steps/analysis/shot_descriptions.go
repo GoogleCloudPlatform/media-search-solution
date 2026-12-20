@@ -271,10 +271,11 @@ func parseAndValidateSegmentWithShots(raw string, seq, expectedCount int, origin
 }
 
 // generateSegmentWithShots calls generate to produce a segment summary plus
-// shot descriptions, retrying once on a shot-count or index mismatch. On a
-// second mismatch (or if the retry itself fails after a valid initial segment
-// response), it logs a warning, increments stats.mismatch, and returns the
-// compact {sequence, start, end, script} JSON with a nil description so the
+// shot descriptions, retrying once on invalid JSON or a shot-count or index
+// mismatch. If the retry after invalid JSON also fails, the error is returned.
+// On a second mismatch (or if the retry itself fails after a valid initial
+// segment response), it logs a warning, increments stats.mismatch, and returns
+// the compact {sequence, start, end, script} JSON with a nil description so the
 // segment itself never fails because of shots.
 func generateSegmentWithShots(
 	seq int,
@@ -289,14 +290,30 @@ func generateSegmentWithShots(
 	if err != nil {
 		return "", nil, err
 	}
+	retried := false
 	compact, err := stripShotsToSegmentJSON(raw)
 	if err != nil {
-		return "", nil, fmt.Errorf("parse segment %d response: %w", seq, err)
+		log.Printf("Warning: segment %d returned invalid JSON (%v); retrying once", seq, err)
+		stats.incRetried()
+		retried = true
+		raw, err = generate(basePrompt)
+		if err != nil {
+			return "", nil, err
+		}
+		compact, err = stripShotsToSegmentJSON(raw)
+		if err != nil {
+			return "", nil, fmt.Errorf("parse segment %d response: %w", seq, err)
+		}
 	}
 	desc, rejected, valErr := parseAndValidateSegmentWithShots(raw, seq, expected, originMs)
 	if valErr == nil {
 		stats.addRejectedGrammar(rejected)
 		return compact, desc, nil
+	}
+	if retried {
+		log.Printf("Warning: segment %d shot-description mismatch after retry (%v); keeping segment without shots", seq, valErr)
+		stats.incMismatch()
+		return compact, nil, nil
 	}
 
 	stats.incRetried()
