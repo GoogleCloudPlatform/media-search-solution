@@ -26,6 +26,72 @@ import (
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
 )
 
+func TestTrimClipLeadIn(t *testing.T) {
+	const clipURI = "gs://low-res/_derived/clips/sample.mp4/2.mp4"
+	tests := []struct {
+		name    string
+		req     common.GenerateContentConfig
+		startMs int64
+		want    common.GenerateContentConfig
+	}{
+		{
+			name:    "trims keyframe lead-in on segment clip",
+			req:     common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 0, EndOffsetMs: 5501, TimeOriginMs: 9499},
+			startMs: 10000,
+			want:    common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 501, EndOffsetMs: 5501, TimeOriginMs: 10000},
+		},
+		{
+			name:    "no-op when clip starts exactly on segment start",
+			req:     common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 0, EndOffsetMs: 5000, TimeOriginMs: 10000},
+			startMs: 10000,
+			want:    common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 0, EndOffsetMs: 5000, TimeOriginMs: 10000},
+		},
+		{
+			name:    "no-op when clip origin is slightly after start due to slack",
+			req:     common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 0, EndOffsetMs: 4999, TimeOriginMs: 10001},
+			startMs: 10000,
+			want:    common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 0, EndOffsetMs: 4999, TimeOriginMs: 10001},
+		},
+		{
+			name:    "no-op when EndOffsetMs equals lead-in",
+			req:     common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 0, EndOffsetMs: 501, TimeOriginMs: 9499},
+			startMs: 10000,
+			want:    common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 0, EndOffsetMs: 501, TimeOriginMs: 9499},
+		},
+		{
+			name:    "no-op when EndOffsetMs is less than lead-in",
+			req:     common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 0, EndOffsetMs: 400, TimeOriginMs: 9499},
+			startMs: 10000,
+			want:    common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 0, EndOffsetMs: 400, TimeOriginMs: 9499},
+		},
+		{
+			name:    "no-op for whole-file request without FileURI",
+			req:     common.GenerateContentConfig{StartOffsetMs: 10000, EndOffsetMs: 15000, TimeOriginMs: 9500},
+			startMs: 10000,
+			want:    common.GenerateContentConfig{StartOffsetMs: 10000, EndOffsetMs: 15000, TimeOriginMs: 9500},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.req
+			trimClipLeadIn(&got, tc.startMs)
+			if got != tc.want {
+				t.Errorf("trimClipLeadIn(%+v, %d) = %+v, want %+v", tc.req, tc.startMs, got, tc.want)
+			}
+		})
+	}
+	// Nil receiver must not panic.
+	trimClipLeadIn(nil, 10000)
+
+	// After trimming, relative shot-list timestamps start at 0.00 s.
+	req := common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 0, EndOffsetMs: 5501, TimeOriginMs: 9499}
+	trimClipLeadIn(&req, 10000)
+	block := formatShotListPromptBlock([]Shot{{Index: 1, StartMs: 10000, EndMs: 12450}}, req.TimeOriginMs)
+	if !strings.Contains(block, "shot 1: 0.00-2.45 s") {
+		t.Errorf("expected trimmed shot list to start at 0.00 s, got:\n%s", block)
+	}
+}
+
 func TestShotDescribeEnabled(t *testing.T) {
 	cases := []struct {
 		enabled  bool

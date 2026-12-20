@@ -82,12 +82,15 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 		}
 		generateContentConfig.TimeOriginMs = startMs
 		// Send the segment as its own clip, named after its sequence number, when
-		// the clip starts at most maxSegmentLeadInMs before it; the model then
-		// counts time from the clip's keyframe.
+		// the clip starts at most maxSegmentLeadInMs before it, then trim any
+		// preceding keyframe lead-in so the model starts at startMs (matching
+		// TimeOriginMs and relative prompt timestamps) rather than the tail of
+		// the previous segment.
 		clipName := strconv.Itoa(segmentSequenceNumber + 1)
 		outcome := useClip(config.GenaiRunConfig, generateContentConfig, clipName, startMs, endMs, maxSegmentLeadInMs)
 		defer cleanupClip(&config.GenaiRunConfig.BasicRunConfig, clipName, outcome)
 		clipUse.add(outcome)
+		trimClipLeadIn(generateContentConfig, startMs)
 		if utts != nil {
 			generateContentConfig.Prompt += transcriptPromptBlock(utts, generateContentConfig.TimeOriginMs, startMs, endMs, true)
 		}
@@ -115,6 +118,24 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 
 		return config.GenerateContentWithClippingInterval(generateContentConfig)
 	}
+}
+
+// trimClipLeadIn advances a segment clip request's StartOffsetMs and
+// TimeOriginMs past any preceding keyframe lead-in so the model begins at
+// startMs rather than the tail of the prior segment. It leaves EndOffsetMs
+// relative to the clip start untouched and is a no-op for whole-file requests,
+// clips whose keyframe already sits at or after startMs, or clips whose
+// EndOffsetMs would not remain strictly greater than the shifted StartOffsetMs.
+func trimClipLeadIn(req *common.GenerateContentConfig, startMs int64) {
+	if req == nil || req.FileURI == "" || req.TimeOriginMs >= startMs {
+		return
+	}
+	leadInMs := startMs - req.TimeOriginMs
+	if req.EndOffsetMs <= req.StartOffsetMs+leadInMs {
+		return
+	}
+	req.StartOffsetMs += leadInMs
+	req.TimeOriginMs = startMs
 }
 
 func getTimeDurationFrom(timestamp string) (int, error) {
