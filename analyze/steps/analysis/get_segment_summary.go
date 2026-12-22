@@ -155,7 +155,7 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 				return "", err
 			}
 			if shouldEscalateFlaggedShots(resolved.mode, shotsCfg, desc) {
-				escalateFlaggedShots(desc, segShots, shotEscalationOptions{
+				escalateFlaggedShots(config.BasicRunConfig.Ctx, desc, segShots, shotEscalationOptions{
 					seq:                 seq,
 					mode:                resolved.escalation,
 					videoURI:            clipVideoURI,

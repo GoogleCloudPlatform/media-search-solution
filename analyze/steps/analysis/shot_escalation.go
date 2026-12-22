@@ -230,7 +230,9 @@ func buildSingleShotVideoParts(p singleShotVideoPrompt) []*genai.Part {
 	b.WriteString("- shot_size, camera_angle, camera_movement: choose from the schema's allowed MovieLabs Creative Vocabulary values, or null if none fits.\n")
 	b.WriteString("- on_screen_text: verbatim text visible in this shot, or an empty string.\n")
 	b.WriteString("- inferred_names: names known from background context that are NOT shown on screen or spoken in this shot. Never put them in `description` or `people`.\n")
-	if p.priorDraft == nil && (p.sh.Index == 1 || !p.hasPrevShot) {
+	if p.priorDraft != nil && !p.hasPrevShot {
+		b.WriteString("- same_shot_as_previous: no prior shot context is attached; the caller preserves Pass 2's value.\n")
+	} else if p.priorDraft == nil && (p.sh.Index == 1 || !p.hasPrevShot) {
 		b.WriteString("- same_shot_as_previous: must be false for this shot (no prior shot context or shot 1).\n")
 	} else {
 		b.WriteString("- same_shot_as_previous: true only if this shot continues the previous shot without a real cut; always false for shot 1.\n")
@@ -268,8 +270,9 @@ func shouldEscalateFlaggedShots(descMode string, shotsCfg cloud.Shots, desc *Seg
 // escalateFlaggedShots re-runs up to maxPerSegment flagged shots from desc as
 // targeted single-shot video requests when opts.mode is "flagged". It is
 // fail-open: errors or invalid JSON leave Pass 2's description intact and
-// increment stats.escalationErr.
-func escalateFlaggedShots(desc *SegmentShotDescriptions, segShots *SegmentShots, opts shotEscalationOptions) {
+// increment stats.escalationErr. Because escalation does not pass a prior-shot
+// summary, Pass 2's same_shot_as_previous value is preserved.
+func escalateFlaggedShots(ctx context.Context, desc *SegmentShotDescriptions, segShots *SegmentShots, opts shotEscalationOptions) {
 	if opts.mode != describeEscalationFlagged || desc == nil || segShots == nil || len(desc.Shots) == 0 || opts.videoURI == "" || opts.generate == nil {
 		return
 	}
@@ -284,6 +287,10 @@ func escalateFlaggedShots(desc *SegmentShotDescriptions, segShots *SegmentShots,
 	positions := selectShotsForEscalation(desc, structByIdx, maxPerSeg)
 
 	for _, pos := range positions {
+		if ctx != nil && ctx.Err() != nil {
+			log.Printf("Warning: segment %d shot escalation stopped: %v", opts.seq, ctx.Err())
+			break
+		}
 		prior := desc.Shots[pos]
 		sh := structByIdx[prior.Index]
 		startOff, endOff, ok := shotVideoInterval(sh.StartMs, sh.EndMs, opts.videoOriginMs, opts.videoMaxEndOffsetMs)
@@ -318,6 +325,7 @@ func escalateFlaggedShots(desc *SegmentShotDescriptions, segShots *SegmentShots,
 		opts.stats.addRejectedGrammar(rejected)
 		updated.NearBlack = prior.NearBlack
 		updated.NeedsCloserLook = false
+		updated.SameShotAsPrevious = prior.SameShotAsPrevious
 		desc.Shots[pos] = updated
 		opts.stats.incEscalated()
 	}

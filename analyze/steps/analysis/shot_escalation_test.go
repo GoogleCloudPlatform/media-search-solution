@@ -297,7 +297,7 @@ func TestEscalateFlaggedShots(t *testing.T) {
 			Shots:    []ShotDescription{{Index: 1, Description: "Original", NearBlack: true, NeedsCloserLook: true}},
 		}
 		called := false
-		escalateFlaggedShots(desc, segShots, shotEscalationOptions{
+		escalateFlaggedShots(context.Background(), desc, segShots, shotEscalationOptions{
 			seq:      1,
 			mode:     "off",
 			videoURI: uri,
@@ -323,7 +323,7 @@ func TestEscalateFlaggedShots(t *testing.T) {
 		}
 		var stats shotDescStats
 		calls := 0
-		escalateFlaggedShots(desc, segShots, shotEscalationOptions{
+		escalateFlaggedShots(context.Background(), desc, segShots, shotEscalationOptions{
 			seq:           1,
 			mode:          "flagged",
 			videoURI:      uri,
@@ -382,7 +382,7 @@ func TestEscalateFlaggedShots(t *testing.T) {
 		}
 		var stats shotDescStats
 		called := false
-		escalateFlaggedShots(desc, segShots, shotEscalationOptions{
+		escalateFlaggedShots(context.Background(), desc, segShots, shotEscalationOptions{
 			seq:                 1,
 			mode:                "flagged",
 			videoURI:            uri,
@@ -405,7 +405,7 @@ func TestEscalateFlaggedShots(t *testing.T) {
 			Shots:    []ShotDescription{{Index: 1, Description: "Keep me", NeedsCloserLook: true}},
 		}
 		var stats shotDescStats
-		escalateFlaggedShots(desc, segShots, shotEscalationOptions{
+		escalateFlaggedShots(context.Background(), desc, segShots, shotEscalationOptions{
 			seq:      1,
 			mode:     "flagged",
 			videoURI: uri,
@@ -414,6 +414,66 @@ func TestEscalateFlaggedShots(t *testing.T) {
 		})
 		if desc.Shots[0].Description != "Keep me" || stats.escalationErr.Load() != 1 || stats.escalated.Load() != 0 {
 			t.Errorf("null response did not fail open: shot=%+v stats=%s", desc.Shots[0], &stats)
+		}
+	})
+
+	t.Run("preserves Pass 2 same_shot_as_previous when no prior shot summary is passed", func(t *testing.T) {
+		desc := &SegmentShotDescriptions{
+			Sequence: 1,
+			Shots: []ShotDescription{
+				{Index: 1, Description: "Prior 1", NeedsCloserLook: true, SameShotAsPrevious: true},
+				{Index: 2, Description: "Prior 2", NeedsCloserLook: true, SameShotAsPrevious: false},
+			},
+		}
+		var sawPromptNote bool
+		escalateFlaggedShots(context.Background(), desc, segShots, shotEscalationOptions{
+			seq:      1,
+			mode:     "flagged",
+			videoURI: uri,
+			generate: func(parts []*genai.Part) (string, error) {
+				prompt := parts[0].Text
+				if strings.Contains(prompt, "preserves Pass 2's value") {
+					sawPromptNote = true
+				}
+				if strings.Contains(prompt, "single shot 1") {
+					return `{"index":1,"description":"Updated 1","same_shot_as_previous":false}`, nil
+				}
+				return `{"index":2,"description":"Updated 2","same_shot_as_previous":true}`, nil
+			},
+		})
+		if !sawPromptNote {
+			t.Errorf("expected escalation prompt to note Pass 2 same_shot_as_previous is preserved")
+		}
+		if !desc.Shots[0].SameShotAsPrevious || desc.Shots[0].Description != "Updated 1" {
+			t.Errorf("shot 1 = %+v, want Description=Updated 1 and SameShotAsPrevious=true preserved", desc.Shots[0])
+		}
+		if desc.Shots[1].SameShotAsPrevious || desc.Shots[1].Description != "Updated 2" {
+			t.Errorf("shot 2 = %+v, want Description=Updated 2 and SameShotAsPrevious=false preserved", desc.Shots[1])
+		}
+	})
+
+	t.Run("stops between escalated shots when context is cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		desc := &SegmentShotDescriptions{
+			Sequence: 1,
+			Shots: []ShotDescription{
+				{Index: 1, Description: "Prior 1", NearBlack: true, NeedsCloserLook: true},
+				{Index: 2, Description: "Prior 2", NeedsCloserLook: true},
+			},
+		}
+		calls := 0
+		escalateFlaggedShots(ctx, desc, segShots, shotEscalationOptions{
+			seq:      1,
+			mode:     "flagged",
+			videoURI: uri,
+			generate: func([]*genai.Part) (string, error) {
+				calls++
+				cancel()
+				return `{"index":1,"description":"Updated 1"}`, nil
+			},
+		})
+		if calls != 1 || desc.Shots[0].Description != "Updated 1" || desc.Shots[1].Description != "Prior 2" {
+			t.Errorf("calls=%d s1=%+v s2=%+v; want 1 call, s1 updated, s2 untouched", calls, desc.Shots[0], desc.Shots[1])
 		}
 	})
 }
