@@ -20,8 +20,9 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"path/filepath"
+	"path"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -579,15 +580,26 @@ func generateShotEmbeddings(
 }
 
 // shotThumbnailRelPath returns the deterministic derived GCS object path for a
-// shot's frame_middle JPEG: _derived/thumbnails/<basename>/seg_<seq>_shot_<shotIdx>.jpg.
-// Directory components are stripped with filepath.Base; an empty string is
-// returned when fileName has no usable basename (e.g. "", ".", "..", "/").
+// shot's frame_middle JPEG: _derived/thumbnails/<file>/seg_<seq>_shot_<shotIdx>.jpg.
+// Subdirectory prefixes are preserved so identically named files in different
+// folders do not collide. Leading slashes are stripped, paths are normalized
+// with path.Clean, and empty, ".", "..", trailing-slash, or any path containing
+// a ".." traversal segment returns an empty string.
 func shotThumbnailRelPath(fileName string, seq, shotIdx int) string {
-	base := filepath.Base(fileName)
-	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
+	for _, seg := range strings.Split(fileName, "/") {
+		if seg == ".." {
+			return ""
+		}
+	}
+	trimmed := strings.TrimLeft(fileName, "/")
+	if trimmed == "" || strings.HasSuffix(trimmed, "/") {
 		return ""
 	}
-	return fmt.Sprintf("%sthumbnails/%s/seg_%d_shot_%d.jpg", common.DerivedPrefix, base, seq, shotIdx)
+	cleaned := path.Clean(trimmed)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") || strings.HasSuffix(cleaned, "/..") {
+		return ""
+	}
+	return fmt.Sprintf("%sthumbnails/%s/seg_%d_shot_%d.jpg", common.DerivedPrefix, cleaned, seq, shotIdx)
 }
 
 func inlineJPEGBytes(contents []*genai.Content) []byte {

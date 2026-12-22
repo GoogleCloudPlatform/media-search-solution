@@ -58,26 +58,44 @@ func TestShotThumbnailRelPath(t *testing.T) {
 			want:     "_derived/thumbnails/clip_01.mp4/seg_1_shot_2.jpg",
 		},
 		{
-			name:     "nested object path uses basename",
+			name:     "nested object path preserves subdirectory prefix",
 			fileName: "folder/sub/clip_01.mp4",
 			seq:      3,
 			shotIdx:  4,
-			want:     "_derived/thumbnails/clip_01.mp4/seg_3_shot_4.jpg",
+			want:     "_derived/thumbnails/folder/sub/clip_01.mp4/seg_3_shot_4.jpg",
 		},
 		{
-			name:     "absolute path uses basename",
-			fileName: "/mnt/sample-bucket/clip_01.mp4",
+			name:     "distinct prefixes with same basename do not collide (a)",
+			fileName: "a/clip.mp4",
+			seq:      1,
+			shotIdx:  1,
+			want:     "_derived/thumbnails/a/clip.mp4/seg_1_shot_1.jpg",
+		},
+		{
+			name:     "distinct prefixes with same basename do not collide (b)",
+			fileName: "b/clip.mp4",
+			seq:      1,
+			shotIdx:  1,
+			want:     "_derived/thumbnails/b/clip.mp4/seg_1_shot_1.jpg",
+		},
+		{
+			name:     "duplicate slashes and dot segments are normalized",
+			fileName: "folder//./sub/clip_01.mp4",
+			seq:      1,
+			shotIdx:  1,
+			want:     "_derived/thumbnails/folder/sub/clip_01.mp4/seg_1_shot_1.jpg",
+		},
+		{
+			name:     "leading slash is stripped",
+			fileName: "/abs/clip.mp4",
 			seq:      2,
 			shotIdx:  1,
-			want:     "_derived/thumbnails/clip_01.mp4/seg_2_shot_1.jpg",
+			want:     "_derived/thumbnails/abs/clip.mp4/seg_2_shot_1.jpg",
 		},
-		{
-			name:     "parent traversal is stripped",
-			fileName: "../../escape/clip_01.mp4",
-			seq:      1,
-			shotIdx:  5,
-			want:     "_derived/thumbnails/clip_01.mp4/seg_1_shot_5.jpg",
-		},
+		{name: "parent traversal is rejected", fileName: "../evil.mp4", seq: 1, shotIdx: 5, want: ""},
+		{name: "nested parent traversal is rejected", fileName: "a/../b/clip.mp4", seq: 1, shotIdx: 5, want: ""},
+		{name: "leading slash parent traversal is rejected", fileName: "/../evil.mp4", seq: 1, shotIdx: 5, want: ""},
+		{name: "trailing slash is rejected", fileName: "folder/sub/", seq: 1, shotIdx: 1, want: ""},
 		{name: "empty filename", fileName: "", seq: 1, shotIdx: 1, want: ""},
 		{name: "dot filename", fileName: ".", seq: 1, shotIdx: 1, want: ""},
 		{name: "dotdot filename", fileName: "..", seq: 1, shotIdx: 1, want: ""},
@@ -284,8 +302,8 @@ func TestRunShotEmbeddingTasksThumbnails(t *testing.T) {
 			retryPolicy:   fastRetryPolicy(),
 			logf:          func(string, ...any) {},
 		})
-		if err != nil {
-			t.Fatalf("runShotEmbeddingTasks error = %v", err)
+		if err == nil {
+			t.Fatal("runShotEmbeddingTasks error = nil, want all-failed error when sole task returns empty frame")
 		}
 		if len(rows) != 0 || writes.Load() != 0 || stats.failed != 1 || stats.thumbnailsSaved != 0 || stats.thumbnailErrors != 0 {
 			t.Errorf("len(rows)=%d writes=%d stats=%+v", len(rows), writes.Load(), stats)
@@ -371,7 +389,7 @@ func TestWriteShotThumbnailGCS(t *testing.T) {
 	wg.Wait()
 
 	for i := 1; i <= 4; i++ {
-		obj := fmt.Sprintf("_derived/thumbnails/sample.mp4/seg_2_shot_%d.jpg", i)
+		obj := fmt.Sprintf("_derived/thumbnails/dir/sample.mp4/seg_2_shot_%d.jpg", i)
 		if got := uploads[obj]; !bytes.Equal(got, wantPayload) {
 			t.Errorf("uploads[%q] = %x, want %x", obj, got, wantPayload)
 		}
