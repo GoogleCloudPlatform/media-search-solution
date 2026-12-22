@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
+	"github.com/GoogleCloudPlatform/media-search-solution/pkg/cloud"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
 	"google.golang.org/genai"
 )
@@ -84,15 +85,16 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 		}
 		generateContentConfig.TimeOriginMs = startMs
 		// Send the segment as its own clip, named after its sequence number, when
-		// the clip starts at most maxSegmentLeadInMs before it, then trim any
-		// preceding keyframe lead-in so the model starts at startMs (matching
-		// TimeOriginMs and relative prompt timestamps) rather than the tail of
-		// the previous segment.
+		// the clip starts at most maxSegmentLeadInMs before it. When shot
+		// descriptions are enabled, trim any preceding keyframe lead-in so the
+		// model starts at startMs (matching TimeOriginMs and relative prompt
+		// timestamps) rather than the tail of the previous segment; otherwise keep
+		// the untrimmed clip behavior unchanged.
 		clipName := strconv.Itoa(segmentSequenceNumber + 1)
 		outcome := useClip(config.GenaiRunConfig, generateContentConfig, clipName, startMs, endMs, maxSegmentLeadInMs)
 		defer cleanupClip(&config.GenaiRunConfig.BasicRunConfig, clipName, outcome)
 		clipUse.add(outcome)
-		trimClipLeadIn(generateContentConfig, startMs)
+		trimClipLeadInIfEnabled(generateContentConfig, startMs, config.GenaiRunConfig.CloudConfig)
 		if utts != nil {
 			generateContentConfig.Prompt += transcriptPromptBlock(utts, generateContentConfig.TimeOriginMs, startMs, endMs, true)
 		}
@@ -162,6 +164,16 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 
 		return config.GenerateContentWithClippingInterval(generateContentConfig)
 	}
+}
+
+// trimClipLeadInIfEnabled trims a segment clip's keyframe lead-in only when
+// shot descriptions are enabled (so non-shot segment summaries preserve their
+// untrimmed clip behavior).
+func trimClipLeadInIfEnabled(req *common.GenerateContentConfig, startMs int64, cfg *cloud.Config) {
+	if cfg == nil || !shotDescribeEnabled(cfg) {
+		return
+	}
+	trimClipLeadIn(req, startMs)
 }
 
 // trimClipLeadIn advances a segment clip request's StartOffsetMs and

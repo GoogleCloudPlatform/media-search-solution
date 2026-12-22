@@ -96,6 +96,31 @@ func TestTrimClipLeadIn(t *testing.T) {
 	if !strings.Contains(block, "shot 1: 0.00-2.45 s") {
 		t.Errorf("expected trimmed shot list to start at 0.00 s, got:\n%s", block)
 	}
+
+	t.Run("trimClipLeadInIfEnabled gates on shotDescribeEnabled", func(t *testing.T) {
+		base := common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 0, EndOffsetMs: 5501, TimeOriginMs: 9499}
+		trimmed := common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 501, EndOffsetMs: 5501, TimeOriginMs: 10000}
+		cases := []struct {
+			name string
+			cfg  *cloud.Config
+			want common.GenerateContentConfig
+		}{
+			{"describe=true trims", &cloud.Config{Shots: cloud.Shots{Enabled: true, Describe: true}, Segmentation: cloud.Segmentation{Mode: SegmentationModeWindowed}}, trimmed},
+			{"describe=false leaves untrimmed", &cloud.Config{Shots: cloud.Shots{Enabled: true, Describe: false}, Segmentation: cloud.Segmentation{Mode: SegmentationModeWindowed}}, base},
+			{"shots disabled leaves untrimmed", &cloud.Config{Shots: cloud.Shots{Enabled: false, Describe: true}, Segmentation: cloud.Segmentation{Mode: SegmentationModeWindowed}}, base},
+			{"non-windowed mode leaves untrimmed", &cloud.Config{Shots: cloud.Shots{Enabled: true, Describe: true}, Segmentation: cloud.Segmentation{Mode: "chunked"}}, base},
+			{"nil config leaves untrimmed", nil, base},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := base
+				trimClipLeadInIfEnabled(&got, 10000, tc.cfg)
+				if got != tc.want {
+					t.Errorf("trimClipLeadInIfEnabled() = %+v, want %+v", got, tc.want)
+				}
+			})
+		}
+	})
 }
 
 func TestShotDescribeEnabled(t *testing.T) {
@@ -1017,6 +1042,55 @@ func TestDescribeSegmentShots(t *testing.T) {
 			t.Errorf("stats = %s, want 1 mismatch and 1 retry", &stats)
 		}
 	})
+
+	t.Run("cancelled context stops before extracting frames or calling model", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		extractCalls := 0
+		genCalls := 0
+		shots := []Shot{{Index: 1, StartMs: 0, EndMs: 500}, {Index: 2, StartMs: 500, EndMs: 1000}}
+		desc := describeSegmentShots(ctx, shots, shotDescribeOptions{
+			seq:       1,
+			mediaPath: "/mnt/b/v.mp4",
+			chunkSize: 1,
+			extractFrame: func(context.Context, string, int64) ([]byte, error) {
+				extractCalls++
+				return brightJPEG, nil
+			},
+			generate: func([]*genai.Part) (string, error) {
+				genCalls++
+				return "", nil
+			},
+		})
+		if desc != nil || extractCalls != 0 || genCalls != 0 {
+			t.Errorf("got desc=%v extractCalls=%d genCalls=%d; want nil, 0, 0", desc, extractCalls, genCalls)
+		}
+	})
+
+	t.Run("context cancelled mid-chunk stops remaining frame extractions and model calls", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		extractCalls := 0
+		genCalls := 0
+		shots := []Shot{{Index: 1, StartMs: 0, EndMs: 500}, {Index: 2, StartMs: 500, EndMs: 1000}, {Index: 3, StartMs: 1000, EndMs: 1500}}
+		desc := describeSegmentShots(ctx, shots, shotDescribeOptions{
+			seq:        1,
+			mediaPath:  "/mnt/b/v.mp4",
+			framesMode: "mid",
+			chunkSize:  2,
+			extractFrame: func(context.Context, string, int64) ([]byte, error) {
+				extractCalls++
+				cancel()
+				return brightJPEG, nil
+			},
+			generate: func([]*genai.Part) (string, error) {
+				genCalls++
+				return makeChunkJSON([]int{1, 2}, "OK", ""), nil
+			},
+		})
+		if desc != nil || extractCalls != 1 || genCalls != 0 {
+			t.Errorf("got desc=%v extractCalls=%d genCalls=%d; want nil, 1, 0", desc, extractCalls, genCalls)
+		}
+	})
 }
 
 func TestRunSegmentShotDescriptionModes(t *testing.T) {
@@ -1094,6 +1168,64 @@ func TestRunSegmentShotDescriptionModes(t *testing.T) {
 		}
 		if !strings.Contains(compact, "Pass 1 script") || desc == nil || desc.Shots[0].Description != "From frame 1" {
 			t.Errorf("compact=%s desc=%+v", compact, desc)
+		}
+	})
+
+	t.Run("frames mode retries malformed Pass 1 JSON once", func(t *testing.T) {
+		calls := 0
+		var stats shotDescStats
+		var pass2Preamble string
+		compact, desc, err := runSegmentShotDescription(context.Background(), segmentShotModeConfig{
+			seq:        1,
+			startMs:    1000,
+			basePrompt: "BASE",
+			segShots:   segShots,
+			shotsCfg:   cloud.Shots{DescribeMode: "frames"},
+			stats:      &stats,
+			generateVideo: func(string, bool) (string, error) {
+				calls++
+				if calls == 1 {
+					return "{not-json", nil
+				}
+				return `{"sequence":1,"start":"00:00:01","end":"00:00:02","script":"Recovered script"}`, nil
+			},
+			resolveMediaPath: func() (string, error) { return "/mnt/b/v.mp4", nil },
+			extractFrame:     func(context.Context, string, int64) ([]byte, error) { return brightJPEG, nil },
+			generateChunk: func(parts []*genai.Part) (string, error) {
+				pass2Preamble = parts[0].Text
+				return makeChunkJSON([]int{1}, "From frame", ""), nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if calls != 2 || stats.retried.Load() != 1 || !strings.Contains(compact, "Recovered script") || !strings.Contains(pass2Preamble, "Recovered script") || desc == nil {
+			t.Errorf("calls=%d retried=%d compact=%q desc=%v", calls, stats.retried.Load(), compact, desc)
+		}
+	})
+
+	t.Run("frames mode returns error if Pass 1 JSON remains malformed after retry", func(t *testing.T) {
+		calls := 0
+		chunkCalled := false
+		var stats shotDescStats
+		_, _, err := runSegmentShotDescription(context.Background(), segmentShotModeConfig{
+			seq:        1,
+			basePrompt: "BASE",
+			segShots:   segShots,
+			shotsCfg:   cloud.Shots{DescribeMode: "frames"},
+			stats:      &stats,
+			generateVideo: func(string, bool) (string, error) {
+				calls++
+				return "{broken", nil
+			},
+			resolveMediaPath: func() (string, error) { return "/mnt/b/v.mp4", nil },
+			generateChunk: func([]*genai.Part) (string, error) {
+				chunkCalled = true
+				return "", nil
+			},
+		})
+		if err == nil || calls != 2 || stats.retried.Load() != 1 || chunkCalled {
+			t.Errorf("err=%v calls=%d retried=%d chunkCalled=%v; want err, 2, 1, false", err, calls, stats.retried.Load(), chunkCalled)
 		}
 	})
 

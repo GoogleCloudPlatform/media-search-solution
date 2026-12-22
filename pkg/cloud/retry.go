@@ -109,9 +109,13 @@ func (p RetryPolicy) Do(ctx context.Context, fn func(context.Context) error) err
 
 // Retryable reports whether err is worth retrying: HTTP 408, 429 or 5xx, a
 // timeout, a network error (dial or read failure, connection reset or refused,
-// unexpected EOF) or ErrEmptyResponse. Cancellation and permanent transport
-// errors (for example a TLS certificate error or a malformed URL) are not.
+// unexpected EOF) or ErrEmptyResponse. Cancellation, deterministic safety
+// blocks (ErrSafetyBlocked), and permanent transport errors (for example a TLS
+// certificate error or a malformed URL) are not.
 func Retryable(err error) bool {
+	if errors.Is(err, ErrSafetyBlocked) {
+		return false
+	}
 	var apiErr genai.APIError
 	if errors.As(err, &apiErr) {
 		return retryableCode(apiErr.Code)
@@ -158,6 +162,9 @@ func retryableCode(code int) bool {
 
 // ErrEmptyResponse marks a successful call that returned no usable content; it is retried.
 var ErrEmptyResponse = errors.New("empty response from model")
+
+// ErrSafetyBlocked marks a deterministic safety/policy block that must not be retried.
+var ErrSafetyBlocked = errors.New("response blocked by model safety policy")
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)

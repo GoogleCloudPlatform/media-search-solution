@@ -173,7 +173,12 @@ func GenerateMultiModalResponseWithOptions(
 		}
 		value = responseText(resp)
 		if value == "" {
-			log.Printf("Empty response from model (attempt %d): %s", attempt, emptyReason(resp))
+			reason := emptyReason(resp)
+			if isDeterministicBlock(resp) {
+				log.Printf("Response blocked by model (attempt %d): %s", attempt, reason)
+				return fmt.Errorf("%w: %s", ErrSafetyBlocked, reason)
+			}
+			log.Printf("Empty response from model (attempt %d): %s", attempt, reason)
 			return ErrEmptyResponse
 		}
 		return nil
@@ -189,11 +194,50 @@ func responseText(resp *genai.GenerateContentResponse) string {
 	for _, candidate := range resp.Candidates {
 		if candidate != nil && candidate.Content != nil {
 			for _, part := range candidate.Content.Parts {
-				value += part.Text
+				if part != nil {
+					value += part.Text
+				}
 			}
 		}
 	}
 	return value
+}
+
+func isDeterministicBlock(resp *genai.GenerateContentResponse) bool {
+	if resp == nil {
+		return false
+	}
+	if resp.PromptFeedback != nil {
+		switch resp.PromptFeedback.BlockReason {
+		case genai.BlockedReasonProhibitedContent,
+			genai.BlockedReasonSafety,
+			genai.BlockedReasonBlocklist,
+			genai.BlockedReason("SPII"):
+			return true
+		}
+	}
+	if len(resp.Candidates) == 0 {
+		return false
+	}
+	for _, c := range resp.Candidates {
+		if c == nil || !isDeterministicBlockFinishReason(c.FinishReason) {
+			return false
+		}
+	}
+	return true
+}
+
+func isDeterministicBlockFinishReason(reason genai.FinishReason) bool {
+	switch reason {
+	case genai.FinishReasonSafety,
+		genai.FinishReasonRecitation,
+		genai.FinishReasonBlocklist,
+		genai.FinishReasonProhibitedContent,
+		genai.FinishReasonSPII:
+		return true
+	default:
+		return false
+	}
 }
 
 // emptyReason describes why a response has no text: block reason, finish

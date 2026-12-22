@@ -495,10 +495,24 @@ func runSegmentShotDescription(ctx context.Context, cfg segmentShotModeConfig) (
 		})
 	}
 
-	// Pass 1: compact segment summary without the shot list.
+	// Pass 1: compact segment summary without the shot list, retrying once on
+	// invalid JSON to match video mode and chunked Pass 2.
 	compact, err := cfg.generateVideo(cfg.basePrompt, false)
 	if err != nil {
 		return "", nil, err
+	}
+	var seg compactSegment
+	if jerr := json.Unmarshal([]byte(compact), &seg); jerr != nil {
+		log.Printf("Warning: segment %d returned invalid JSON (%v); retrying once", cfg.seq, jerr)
+		cfg.stats.incRetried()
+		compact, err = cfg.generateVideo(cfg.basePrompt, false)
+		if err != nil {
+			return "", nil, err
+		}
+		seg = compactSegment{}
+		if jerr2 := json.Unmarshal([]byte(compact), &seg); jerr2 != nil {
+			return "", nil, fmt.Errorf("parse segment %d response: %w", cfg.seq, jerr2)
+		}
 	}
 	localPath, err := cfg.resolveMediaPath()
 	if err != nil {
@@ -669,11 +683,17 @@ func buildShotChunkParts(ctx context.Context, chunk []Shot, opts shotDescribeOpt
 		data  []byte
 	}
 	for i, sh := range chunk {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
 		expected[i] = sh.Index
 		tsList := adaptiveFrameTimestampsMs(sh.StartMs, sh.EndMs, framesMode, maxFrames)
 		labels := frameLabels(len(tsList))
 		extracted := make([]labeledFrame, 0, len(tsList))
 		for j, ts := range tsList {
+			if ctx != nil && ctx.Err() != nil {
+				break
+			}
 			data, err := extract(ctx, opts.mediaPath, ts)
 			if err != nil {
 				log.Printf("Warning: segment %d shot %d: extract frame at %d ms failed: %v; skipping frame", opts.seq, sh.Index, ts, err)
@@ -781,9 +801,17 @@ func describeSegmentShots(ctx context.Context, shots []Shot, opts shotDescribeOp
 	var allShots []ShotDescription
 
 	for start := 0; start < len(shots); start += chunkSize {
+		if ctx != nil && ctx.Err() != nil {
+			log.Printf("Warning: segment %d shot descriptions stopped: %v", opts.seq, ctx.Err())
+			break
+		}
 		end := min(start+chunkSize, len(shots))
 		chunk := shots[start:end]
 		parts, nearBlack, expected := buildShotChunkParts(ctx, chunk, opts)
+		if ctx != nil && ctx.Err() != nil {
+			log.Printf("Warning: segment %d shot descriptions stopped after frame extraction: %v", opts.seq, ctx.Err())
+			break
+		}
 		label := formatIndexList(expected)
 
 		raw, err := opts.generate(parts)

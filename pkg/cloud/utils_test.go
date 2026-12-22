@@ -16,6 +16,7 @@ package cloud
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -245,4 +246,78 @@ func TestApplyGenerateContentOptionsDoesNotMutateBase(t *testing.T) {
 	if unchanged.MediaResolution != genai.MediaResolutionHigh || unchanged.ThinkingConfig != baseTC {
 		t.Errorf("unchanged = %+v, want base values preserved", unchanged)
 	}
+}
+
+func TestResponseTextSkipsNilParts(t *testing.T) {
+	resp := &genai.GenerateContentResponse{
+		Candidates: []*genai.Candidate{
+			nil,
+			{},
+			{Content: &genai.Content{Parts: []*genai.Part{nil, {Text: "hello "}, nil, {Text: "world"}}}},
+		},
+	}
+	if got := responseText(resp); got != "hello world" {
+		t.Errorf("responseText() = %q, want %q", got, "hello world")
+	}
+}
+
+func TestGenerateMultiModalResponseDeterministicBlocksNotRetried(t *testing.T) {
+	meter := noop.NewMeterProvider().Meter("test")
+	in, _ := meter.Int64Counter("in")
+	out, _ := meter.Int64Counter("out")
+	retry, _ := meter.Int64Counter("retry")
+	saved := modelRetryPolicy
+	t.Cleanup(func() { modelRetryPolicy = saved })
+
+	blockCases := []struct {
+		name string
+		resp *genai.GenerateContentResponse
+	}{
+		{"prompt PROHIBITED_CONTENT", &genai.GenerateContentResponse{PromptFeedback: &genai.GenerateContentResponsePromptFeedback{BlockReason: genai.BlockedReasonProhibitedContent}}},
+		{"prompt SAFETY", &genai.GenerateContentResponse{PromptFeedback: &genai.GenerateContentResponsePromptFeedback{BlockReason: genai.BlockedReasonSafety}}},
+		{"prompt BLOCKLIST", &genai.GenerateContentResponse{PromptFeedback: &genai.GenerateContentResponsePromptFeedback{BlockReason: genai.BlockedReasonBlocklist}}},
+		{"prompt SPII", &genai.GenerateContentResponse{PromptFeedback: &genai.GenerateContentResponsePromptFeedback{BlockReason: genai.BlockedReason("SPII")}}},
+		{"candidate SAFETY", &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{FinishReason: genai.FinishReasonSafety}}}},
+		{"candidate RECITATION", &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{FinishReason: genai.FinishReasonRecitation}}}},
+		{"candidate BLOCKLIST", &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{FinishReason: genai.FinishReasonBlocklist}}}},
+		{"candidate PROHIBITED_CONTENT", &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{FinishReason: genai.FinishReasonProhibitedContent}}}},
+		{"candidate SPII", &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{FinishReason: genai.FinishReasonSPII}}}},
+		{"all candidates blocked", &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{FinishReason: genai.FinishReasonSafety}, {FinishReason: genai.FinishReasonRecitation}}}},
+	}
+	for _, tc := range blockCases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &fakeSleeper{}
+			modelRetryPolicy = testPolicy(s, time.Minute)
+			gen := &scriptedGenerator{
+				resps: []*genai.GenerateContentResponse{tc.resp, textResponse("should-not-reach")},
+				errs:  []error{nil, nil},
+			}
+			_, err := GenerateMultiModalResponse(context.Background(), in, out, retry, gen, "", "", nil, nil)
+			if !errors.Is(err, ErrSafetyBlocked) {
+				t.Fatalf("err = %v, want errors.Is(_, ErrSafetyBlocked)", err)
+			}
+			if Retryable(err) {
+				t.Errorf("Retryable(%v) = true, want false", err)
+			}
+			if gen.calls != 1 || len(s.sleeps) != 0 {
+				t.Errorf("calls=%d sleeps=%v, want 1 call and 0 sleeps", gen.calls, s.sleeps)
+			}
+		})
+	}
+
+	t.Run("mixed candidate finish reasons still retry", func(t *testing.T) {
+		s := &fakeSleeper{}
+		modelRetryPolicy = testPolicy(s, time.Minute)
+		gen := &scriptedGenerator{
+			resps: []*genai.GenerateContentResponse{
+				{Candidates: []*genai.Candidate{{FinishReason: genai.FinishReasonSafety}, {FinishReason: genai.FinishReasonOther}}},
+				textResponse("ok"),
+			},
+			errs: []error{nil, nil},
+		}
+		got, err := GenerateMultiModalResponse(context.Background(), in, out, retry, gen, "", "", nil, nil)
+		if err != nil || got != "ok" || gen.calls != 2 {
+			t.Errorf("got=(%q, %v) calls=%d, want (ok, nil) after 2 calls", got, err, gen.calls)
+		}
+	})
 }
