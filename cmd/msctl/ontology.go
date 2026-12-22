@@ -71,6 +71,7 @@ type loadedScheme struct {
 
 type ontologyStore interface {
 	ManifestExists(ctx context.Context, dataset, scheme, version string) (bool, error)
+	CountSchemeVersionRows(ctx context.Context, dataset, scheme, mappingFromScheme, version string) (int64, error)
 	DeleteSchemeVersion(ctx context.Context, dataset, scheme, mappingFromScheme, version string) error
 	InsertConcepts(ctx context.Context, dataset string, rows []ontology.Concept) error
 	InsertMappings(ctx context.Context, dataset string, rows []ontology.Mapping) error
@@ -136,7 +137,7 @@ func runOntologyLoadCmd(ctx context.Context, args []string, stdout, stderr io.Wr
 	fs.BoolVar(&o.dryRun, "dry-run", false, "parse, validate, and report target datasets without embedding or writing to BigQuery")
 	fs.BoolVar(&o.includeTier2, "include-tier2", false, "allow loading Tier 2 (restricted) schemes into -restricted-dataset")
 	fs.BoolVar(&o.includeRetired, "include-retired", false, "include retired/deprecated SKOS concepts")
-	fs.BoolVar(&o.replace, "replace", false, "delete existing rows for (scheme, scheme_version) before inserting")
+	fs.BoolVar(&o.replace, "replace", false, "delete existing rows for (scheme, scheme_version) via DELETE FROM before inserting (may require waiting for BigQuery's streaming buffer after a recent load)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -329,6 +330,15 @@ func executeOntologyLoad(ctx context.Context, o loadOptions, stdout io.Writer, d
 		if exists && !o.replace {
 			return fmt.Errorf("scheme %s@%s already exists in %s.manifests; pass -replace to overwrite", item.manifest.Scheme, version, ds)
 		}
+		if !o.replace && !exists {
+			partial, err := store.CountSchemeVersionRows(ctx, ds, item.manifest.Scheme, item.manifest.MappingFromScheme(), version)
+			if err != nil {
+				return fmt.Errorf("checking existing rows for %s: %w", item.manifest.Key(), err)
+			}
+			if partial > 0 {
+				return fmt.Errorf("scheme %s@%s has %d existing rows in %s without a manifest (likely from a prior failed load); pass -replace to delete and reload (note: -replace runs DELETE FROM, which may require waiting for BigQuery's streaming buffer after a recent load)", item.manifest.Scheme, version, partial, ds)
+			}
+		}
 	}
 
 	var emb textEmbedder
@@ -377,6 +387,8 @@ func executeOntologyLoad(ctx context.Context, o loadOptions, stdout io.Writer, d
 			}
 		}
 
+		// DeleteSchemeVersion runs DELETE FROM, which may require waiting for
+		// BigQuery's streaming buffer to flush after a recent load.
 		if o.replace {
 			if err := store.DeleteSchemeVersion(ctx, ds, item.manifest.Scheme, item.manifest.MappingFromScheme(), version); err != nil {
 				return fmt.Errorf("deleting existing %s@%s from %s: %w", item.manifest.Scheme, version, ds, err)
@@ -680,6 +692,35 @@ func (s *bigQueryStore) ManifestExists(ctx context.Context, dataset, scheme, ver
 	return row.Count > 0, nil
 }
 
+func (s *bigQueryStore) CountSchemeVersionRows(ctx context.Context, dataset, scheme, mappingFromScheme, version string) (int64, error) {
+	q := s.client.Query(fmt.Sprintf(
+		"SELECT (SELECT COUNT(1) FROM `%s` WHERE scheme = @scheme AND scheme_version = @scheme_version) + "+
+			"(SELECT COUNT(1) FROM `%s` WHERE from_scheme = @from_scheme AND from_version = @from_version) AS cnt",
+		s.fqn(dataset, "concepts"),
+		s.fqn(dataset, "mappings"),
+	))
+	q.Parameters = []bigquery.QueryParameter{
+		{Name: "scheme", Value: scheme},
+		{Name: "scheme_version", Value: version},
+		{Name: "from_scheme", Value: mappingFromScheme},
+		{Name: "from_version", Value: version},
+	}
+	it, err := q.Read(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var row struct {
+		Count int64 `bigquery:"cnt"`
+	}
+	if err := it.Next(&row); err != nil {
+		if errors.Is(err, iterator.Done) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return row.Count, nil
+}
+
 func (s *bigQueryStore) DeleteSchemeVersion(ctx context.Context, dataset, scheme, mappingFromScheme, version string) error {
 	stmts := []struct {
 		sql    string
@@ -751,6 +792,7 @@ func (s *bigQueryStore) InsertManifest(ctx context.Context, dataset string, rec 
 
 type vertexEmbedder struct {
 	client  *genai.Client
+	embedFn func(context.Context, string, []*genai.Content, *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error)
 	model   string
 	dims    int
 	cfg     *genai.EmbedContentConfig
@@ -787,11 +829,15 @@ func (e *vertexEmbedder) Embed(ctx context.Context, text string) ([]float64, err
 		if err := e.limiter.Wait(rctx); err != nil {
 			return err
 		}
-		resp, err := e.client.Models.EmbedContent(rctx, e.model, []*genai.Content{genai.NewContentFromText(text, genai.RoleUser)}, e.cfg)
+		call := e.embedFn
+		if call == nil {
+			call = e.client.Models.EmbedContent
+		}
+		resp, err := call(rctx, e.model, []*genai.Content{genai.NewContentFromText(text, genai.RoleUser)}, e.cfg)
 		if err != nil {
 			return err
 		}
-		if resp == nil || len(resp.Embeddings) == 0 || resp.Embeddings[0] == nil {
+		if resp == nil || len(resp.Embeddings) == 0 || resp.Embeddings[0] == nil || len(resp.Embeddings[0].Values) == 0 {
 			return cloud.ErrEmptyResponse
 		}
 		vals := resp.Embeddings[0].Values

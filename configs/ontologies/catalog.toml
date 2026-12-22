@@ -106,10 +106,13 @@ id_pattern = "^genre:[A-Za-z0-9_-]+$"
 default_filename = "genre.jsonld"
 pref_scheme_alias = "genre"
 
+# EBU classification schemes carry CC BY-NC-SA 3.0 / CC BY-SA 3.0 share-alike
+# licenses, so they are gated as tier = 2 (requiring -include-tier2 and isolated
+# into the restricted dataset).
 [[schemes]]
 scheme = "ebu_content_genre"
 version = "2019-10-10"
-tier = 1
+tier = 2
 loader = "ebu_xml"
 publisher = "European Broadcasting Union (EBU)"
 source_url = "https://github.com/ebu/ebu_cs"
@@ -123,7 +126,7 @@ default_filename = "ebu_ContentGenreCS.xml"
 [[schemes]]
 scheme = "ebu_role_code"
 version = "2019-06-24"
-tier = 1
+tier = 2
 loader = "ebu_xml"
 publisher = "European Broadcasting Union (EBU)"
 source_url = "https://github.com/ebu/ebu_cs"
@@ -137,7 +140,7 @@ default_filename = "ebu_RoleCodeCS.xml"
 [[schemes]]
 scheme = "ebu_intended_audience"
 version = "2013-01-07"
-tier = 1
+tier = 2
 loader = "ebu_xml"
 publisher = "European Broadcasting Union (EBU)"
 source_url = "https://github.com/ebu/ebu_cs"

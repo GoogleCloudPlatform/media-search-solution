@@ -48,6 +48,9 @@ go_test(
     ],
     embed = [":msctl_lib"],
     deps = [
+        "//pkg/cloud",
         "//pkg/ontology",
+        "@org_golang_google_genai//:genai",
+        "@org_golang_x_time//rate",
     ],
 )
