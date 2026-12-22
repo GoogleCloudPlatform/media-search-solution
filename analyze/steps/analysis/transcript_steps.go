@@ -590,6 +590,9 @@ const recheckCutoff = 2 * time.Hour
 // jobStart is when this task attempt started.
 var jobStart = time.Now()
 
+// writeRecheckDerived is overridden in unit tests to avoid GCS writes.
+var writeRecheckDerived = writeDerived
+
 // runRecheck re-requests one unchecked span with the full retry window. On
 // failure it returns the error (the task retry resumes here), unless this is the
 // last attempt or the error is permanent: then the span stays unchecked.
@@ -611,11 +614,12 @@ func runRecheck(cfg *common.BasicRunConfig, tr transcriber, span Interval, last 
 	out := recheckStepOutput{Status: recheckNonSpeech, InputTokens: res.InputTokens, OutputTokens: res.OutputTokens}
 	inSpan := wordsInSpan(res.Words, span)
 	sort.SliceStable(inSpan, func(i, j int) bool { return inSpan[i].StartMs < inSpan[j].StartMs })
+	inSpan, _ = dedupOverlappingWords(inSpan)
 	if _, dropped, _ := dropRepetitions(inSpan); dropped > 0 {
 		log.Printf("Warning: re-request %d-%d ms still looped (%d repeated words dropped), leaving it unchecked", span.StartMs, span.EndMs, dropped)
 		out.Status, out.Repetitions, out.Error = recheckUnchecked, dropped, "repetition loop"
 	} else if len(inSpan) > 0 {
-		uri, err := writeDerived(cfg, recheckObject(cfg, span), res)
+		uri, err := writeRecheckDerived(cfg, recheckObject(cfg, span), res)
 		if err != nil {
 			return "", err
 		}

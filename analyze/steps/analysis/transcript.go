@@ -161,8 +161,8 @@ func stitchChunks(chunks []Interval, words [][]Word, report *GuardReport) []Word
 	return out
 }
 
-// applyGuards drops broken, out-of-range, runaway-repetition, and
-// overlapping-duplicate words and records counts.
+// applyGuards drops broken or past-end timestamps, collapses overlapping
+// duplicate words, removes runaway repetition loops, and records counts.
 func applyGuards(words []Word, durationMs int64, report *GuardReport) []Word {
 	out := words[:0:0]
 	for _, w := range words {
@@ -180,10 +180,10 @@ func applyGuards(words []Word, durationMs int64, report *GuardReport) []Word {
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].StartMs < out[j].StartMs })
 	var dropped int
-	out, dropped, _ = dropRepetitions(out)
-	report.Repetitions += dropped
 	out, dropped = dedupOverlappingWords(out)
 	report.Duplicates += dropped
+	out, dropped, _ = dropRepetitions(out)
+	report.Repetitions += dropped
 	speakers := map[string]bool{}
 	for _, w := range out {
 		if w.Speaker != "" {
@@ -613,8 +613,8 @@ func wordsInSpan(words []Word, span Interval) []Word {
 	return out
 }
 
-// transcribeComplete transcribes chunk c, drops any runaway repetition loops,
-// collapses overlapping duplicate words, and re-requests dropped loop spans (of
+// transcribeComplete transcribes chunk c, collapses overlapping duplicate
+// words, drops any runaway repetition loops, and re-requests dropped loop spans (of
 // at least minRerequestMs) and suspicious gaps once. Words from a clean re-request are merged in; a span
 // that still has no words is accepted as non-speech. A chunk that finished
 // normally without any words (music or ambience without speech) is recorded as
@@ -634,16 +634,16 @@ func transcribeComplete(ctx context.Context, tr transcriber, c Interval, silence
 		return res, nil
 	}
 	sort.SliceStable(res.Words, func(i, j int) bool { return res.Words[i].StartMs < res.Words[j].StartMs })
+	if deduped, n := dedupOverlappingWords(res.Words); n > 0 {
+		log.Printf("Chunk %d-%d ms dropped %d overlapping duplicate words", c.StartMs, c.EndMs, n)
+		res.Words = deduped
+		res.Duplicates += n
+	}
 	kept, dropped, loopSpans := dropRepetitions(res.Words)
 	if dropped > 0 {
 		log.Printf("Chunk %d-%d ms dropped %d repeated words across %v", c.StartMs, c.EndMs, dropped, loopSpans)
 		res.Words = kept
 		res.Repetitions += dropped
-	}
-	if deduped, n := dedupOverlappingWords(res.Words); n > 0 {
-		log.Printf("Chunk %d-%d ms dropped %d overlapping duplicate words", c.StartMs, c.EndMs, n)
-		res.Words = deduped
-		res.Duplicates += n
 	}
 	rereq := suspiciousSpans(c, res.Words, res.FinishReason, silences)
 	for _, s := range loopSpans {
@@ -667,6 +667,7 @@ func transcribeComplete(ctx context.Context, tr transcriber, c Interval, silence
 		res.OutputTokens += extra.OutputTokens
 		added := wordsInSpan(extra.Words, span)
 		sort.SliceStable(added, func(i, j int) bool { return added[i].StartMs < added[j].StartMs })
+		added, addedDup := dedupOverlappingWords(added)
 		if _, extraDropped, _ := dropRepetitions(added); extraDropped > 0 {
 			log.Printf("Re-request %d-%d ms still looped (%d repeated words dropped); marking span unchecked", span.StartMs, span.EndMs, extraDropped)
 			res.Repetitions += extraDropped
@@ -679,10 +680,14 @@ func transcribeComplete(ctx context.Context, tr transcriber, c Interval, silence
 		}
 		res.Words = append(res.Words, added...)
 		sort.SliceStable(res.Words, func(i, j int) bool { return res.Words[i].StartMs < res.Words[j].StartMs })
+		mergedDup := 0
 		if deduped, n := dedupOverlappingWords(res.Words); n > 0 {
-			log.Printf("Chunk %d-%d ms dropped %d overlapping duplicate words after re-request %d-%d ms", c.StartMs, c.EndMs, n, span.StartMs, span.EndMs)
 			res.Words = deduped
-			res.Duplicates += n
+			mergedDup = n
+		}
+		if totalDup := addedDup + mergedDup; totalDup > 0 {
+			log.Printf("Chunk %d-%d ms dropped %d overlapping duplicate words after re-request %d-%d ms", c.StartMs, c.EndMs, totalDup, span.StartMs, span.EndMs)
+			res.Duplicates += totalDup
 		}
 	}
 	return res, nil

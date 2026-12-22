@@ -445,6 +445,54 @@ func TestTranscribeCompleteOverlappingDuplicates(t *testing.T) {
 			t.Errorf("assembleTranscript() Duplicates=%d, words=%+v; want 2, 3 words", a.Report.Duplicates, a.Words)
 		}
 	})
+
+	t.Run("16 overlapping identical copies in 300 ms collapse to 1 without loop drop", func(t *testing.T) {
+		c := Interval{0, 60_000}
+		head := words(dense(1_000, 20_000)...)
+		tail := words(dense(25_000, 55_000)...)
+		burst := make([]Word, 16)
+		for i := range burst {
+			burst[i] = Word{Text: "ready", StartMs: 22_000 + int64(i*5), EndMs: 22_300}
+		}
+		tr := &scriptedTranscriber{
+			results: []ChunkResult{{Words: slices.Concat(head, burst, tail), FinishReason: "STOP"}},
+			errs:    []error{nil},
+		}
+		res, err := transcribeComplete(context.Background(), tr, c, nil)
+		if err != nil {
+			t.Fatalf("transcribeComplete() error = %v, want nil", err)
+		}
+		if res.Duplicates != 15 || res.Repetitions != 0 || res.Rerequests != 0 || len(res.Words) != len(head)+1+len(tail) {
+			t.Errorf("got Duplicates=%d, Repetitions=%d, Rerequests=%d, words=%d; want 15, 0, 0, %d",
+				res.Duplicates, res.Repetitions, res.Rerequests, len(res.Words), len(head)+1+len(tail))
+		}
+	})
+
+	t.Run("re-request with 16 overlapping identical copies is kept as 1 word", func(t *testing.T) {
+		c := Interval{0, 60_000}
+		before := words(dense(1_000, 20_000)...)
+		loop := repeatPhrase([]string{"ah"}, 15, 22_000, 500)
+		after := words(dense(35_000, 55_000)...)
+		burst := make([]Word, 16)
+		for i := range burst {
+			burst[i] = Word{Text: "clear", StartMs: 24_000 + int64(i*5), EndMs: 24_300}
+		}
+		tr := &scriptedTranscriber{
+			results: []ChunkResult{
+				{Words: slices.Concat(before, loop, after), FinishReason: "STOP"},
+				{Words: burst, FinishReason: "STOP"},
+			},
+			errs: []error{nil, nil},
+		}
+		res, err := transcribeComplete(context.Background(), tr, c, nil)
+		if err != nil {
+			t.Fatalf("transcribeComplete() error = %v, want nil", err)
+		}
+		if len(res.Unchecked) != 0 || res.Duplicates != 15 || res.Repetitions != 15 || len(res.Words) != len(before)+1+len(after) {
+			t.Errorf("got Unchecked=%v, Duplicates=%d, Repetitions=%d, words=%d; want nil, 15, 15, %d",
+				res.Unchecked, res.Duplicates, res.Repetitions, len(res.Words), len(before)+1+len(after))
+		}
+	})
 }
 
 // TestTranscribeRetryWorstCase keeps the worst case for one transcription
@@ -561,6 +609,32 @@ func TestRunRecheck(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("overlapping duplicates deduped before repetition check and word count", func(t *testing.T) {
+		savedWrite := writeRecheckDerived
+		t.Cleanup(func() { writeRecheckDerived = savedWrite })
+		writeRecheckDerived = func(_ *common.BasicRunConfig, obj string, _ any) (string, error) {
+			return "gs://test-bucket/" + obj, nil
+		}
+		burst := make([]Word, 0, 17)
+		for i := range 16 {
+			burst = append(burst, Word{Text: "hello", StartMs: 120_000 + int64(i*5), EndMs: 120_300})
+		}
+		burst = append(burst, Word{Text: "world", StartMs: 120_400, EndMs: 120_700})
+		tr := &fixedTranscriber{res: ChunkResult{Words: burst, FinishReason: "STOP"}}
+		jobStart = time.Now()
+		out, err := runRecheck(cfg, tr, span, false)
+		if err != nil {
+			t.Fatalf("runRecheck() error = %v, want nil", err)
+		}
+		var got recheckStepOutput
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatalf("runRecheck() output %q is not JSON: %v", out, err)
+		}
+		if got.Status != recheckOK || got.Words != 2 || got.Repetitions != 0 {
+			t.Errorf("runRecheck() = %+v; want status=%q words=2 repetitions=0", got, recheckOK)
+		}
+	})
 }
 
 func TestParseRecheckStep(t *testing.T) {

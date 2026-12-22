@@ -240,17 +240,24 @@ func TestApplyGuardsRepetitions(t *testing.T) {
 		if len(got) != 2 || got[0].Text != "Hm." || got[1].Text != "Hm." {
 			t.Fatalf("kept %d words (%+v), want only the two Hm. words", len(got), got)
 		}
+		// The 96 positive-duration "ah" words are ~2 ms apart with 100 ms
+		// duration, so dedupOverlappingWords collapses 94 of them into 2
+		// anchored copies before dropRepetitions removes the remaining 4832.
+		const (
+			wantDuplicates  = 94
+			wantRepetitions = totalAh - wantDuplicates
+		)
 		hasSpeech := !r.TooLittleText
-		if r.Repetitions != totalAh || r.BrokenTimes != 0 || !r.TooLittleText || hasSpeech {
-			t.Errorf("report=%+v, hasSpeech=%v; want Repetitions=%d, BrokenTimes=0, TooLittleText=true, hasSpeech=false",
-				r, hasSpeech, totalAh)
+		if r.Duplicates != wantDuplicates || r.Repetitions != wantRepetitions || r.BrokenTimes != 0 || !r.TooLittleText || hasSpeech {
+			t.Errorf("report=%+v, hasSpeech=%v; want Duplicates=%d, Repetitions=%d, BrokenTimes=0, TooLittleText=true, hasSpeech=false",
+				r, hasSpeech, wantDuplicates, wantRepetitions)
 		}
 
 		// Verify the same result through assembleTranscript.
 		a := assembleTranscript([]chunkOutcome{{Interval: Interval{0, 600_000}, Words: in}}, 600_000)
-		if len(a.Words) != 2 || a.Report.Repetitions != totalAh || !a.Report.TooLittleText {
-			t.Errorf("assembleTranscript() kept %d words, report=%+v; want 2, Repetitions=%d, TooLittleText=true",
-				len(a.Words), a.Report, totalAh)
+		if len(a.Words) != 2 || a.Report.Duplicates != wantDuplicates || a.Report.Repetitions != wantRepetitions || !a.Report.TooLittleText {
+			t.Errorf("assembleTranscript() kept %d words, report=%+v; want 2, Duplicates=%d, Repetitions=%d, TooLittleText=true",
+				len(a.Words), a.Report, wantDuplicates, wantRepetitions)
 		}
 	})
 
@@ -438,6 +445,18 @@ func TestApplyGuardsOverlappingDuplicates(t *testing.T) {
 		}
 		if got, dropped := dedupOverlappingWords(broken); len(got) != 2 || dropped != 0 {
 			t.Errorf("broken: kept %d, dropped=%d; want 2, 0", len(got), dropped)
+		}
+	})
+
+	t.Run("16 overlapping identical copies in 300 ms collapse to 1 instead of dropping as loop", func(t *testing.T) {
+		in := make([]Word, 16)
+		for i := range in {
+			in[i] = Word{Text: "Wait", StartMs: 1_000 + int64(i*5), EndMs: 1_300}
+		}
+		var r GuardReport
+		got := applyGuards(in, 60_000, &r)
+		if len(got) != 1 || got[0].Text != "Wait" || r.Duplicates != 15 || r.Repetitions != 0 {
+			t.Errorf("got %+v, report=%+v; want 1 word \"Wait\", Duplicates=15, Repetitions=0", got, r)
 		}
 	})
 }
