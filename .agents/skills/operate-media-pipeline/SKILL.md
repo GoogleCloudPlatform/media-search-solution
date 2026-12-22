@@ -244,7 +244,7 @@ isolated to a single execution.
 
 For per-chunk transcription tokens, inspect `input_tokens` and `output_tokens` directly inside the `ims_transcript_c_*`
 and `ims_transcript_r_*` metadata JSON on the low-res proxy. The analysis job also emits OpenTelemetry counters
-`<stepKey>.gemini.token.input`, `.output` and `.retry` (`analyze/common/genai_step_config.go:67-69`). Confirm unit
+`<stepKey>.gemini.token.input`, `.output` and `.retry` (`NewGenaiStepConfig` in `analyze/common/genai_step_config.go`). Confirm unit
 prices against the Vertex AI pricing page or Cloud Billing before quoting costs.
 
 ## Pitfalls
