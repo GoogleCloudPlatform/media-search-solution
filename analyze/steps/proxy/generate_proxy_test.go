@@ -102,14 +102,22 @@ func resolveFFTool(t *testing.T, envVar, name string) string {
 		}
 		t.Skipf("%s=%q not found; skipping ffmpeg integration test", envVar, p)
 	}
+	if p := filepath.Join("..", "..", "..", "bin", name); fileExists(p) {
+		return p
+	}
 	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
 		p := filepath.Join("..", "..", "..", "third_party", "ffmpeg", "linux_x86_64", name)
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+		if fileExists(p) {
 			return p
 		}
 	}
 	t.Skipf("%s not set and vendored %s not found; skipping ffmpeg integration test", envVar, name)
 	return ""
+}
+
+func fileExists(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir()
 }
 
 func runCmd(t *testing.T, bin string, args ...string) []byte {
