@@ -289,6 +289,7 @@ func runShotEmbeddingTasks(ctx context.Context, tasks []shotEmbedTask, opts shot
 		mu       sync.Mutex
 		rows     = make([]*model.ShotEmbedding, 0, len(tasks))
 		fatalErr error
+		lastErr  error
 		textCnt  atomic.Int64
 		visCnt   atomic.Int64
 		failCnt  atomic.Int64
@@ -301,6 +302,12 @@ func runShotEmbeddingTasks(ctx context.Context, tasks []shotEmbedTask, opts shot
 			cancel()
 		}
 		mu.Unlock()
+	}
+	recordFail := func(err error) {
+		mu.Lock()
+		lastErr = err
+		mu.Unlock()
+		failCnt.Add(1)
 	}
 
 	workers := min(concurrency, len(tasks))
@@ -318,7 +325,7 @@ func runShotEmbeddingTasks(ctx context.Context, tasks []shotEmbedTask, opts shot
 						return
 					}
 					opts.logf("Warning: segment %d shot %d (%s): %v; skipping", task.seq, task.shotIdx, task.kind, err)
-					failCnt.Add(1)
+					recordFail(err)
 					continue
 				}
 
@@ -342,7 +349,7 @@ func runShotEmbeddingTasks(ctx context.Context, tasks []shotEmbedTask, opts shot
 						return
 					}
 					opts.logf("Warning: segment %d shot %d (%s) embedding failed: %v; skipping", task.seq, task.shotIdx, task.kind, err)
-					failCnt.Add(1)
+					recordFail(err)
 					continue
 				}
 
@@ -386,6 +393,9 @@ func runShotEmbeddingTasks(ctx context.Context, tasks []shotEmbedTask, opts shot
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, stats, err
+	}
+	if len(tasks) > 0 && len(rows) == 0 {
+		return nil, stats, fmt.Errorf("all %d shot embedding tasks failed (last error: %v)", len(tasks), lastErr)
 	}
 
 	sort.Slice(rows, func(i, j int) bool {

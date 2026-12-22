@@ -176,9 +176,10 @@ func TestFindSegmentsByVectorBigQueryRouting(t *testing.T) {
 	}
 
 	var (
-		mu   sync.Mutex
-		reqs []bqReq
-		fail bool
+		mu       sync.Mutex
+		reqs     []bqReq
+		failShot bool
+		failSeg  bool
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -190,10 +191,15 @@ func TestFindSegmentsByVectorBigQueryRouting(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		mu.Lock()
 		reqs = append(reqs, body)
-		shouldFail := fail && strings.Contains(body.Query, "shot_embeddings")
+		shouldFailShot := failShot && strings.Contains(body.Query, "shot_embeddings")
+		shouldFailSeg := failSeg && strings.Contains(body.Query, "segment_embeddings")
 		mu.Unlock()
-		if shouldFail {
-			http.Error(w, `{"error":{"code":400,"message":"boom","errors":[{"reason":"invalid"}]}}`, http.StatusBadRequest)
+		if shouldFailShot {
+			http.Error(w, `{"error":{"code":404,"message":"Not found: Table p:media_ds.shot_embeddings","errors":[{"reason":"notFound"}]}}`, http.StatusNotFound)
+			return
+		}
+		if shouldFailSeg {
+			http.Error(w, `{"error":{"code":400,"message":"segment boom","errors":[{"reason":"invalid"}]}}`, http.StatusBadRequest)
 			return
 		}
 		if strings.Contains(body.Query, "shot_embeddings") {
@@ -292,11 +298,24 @@ func TestFindSegmentsByVectorBigQueryRouting(t *testing.T) {
 		t.Errorf("RRF got = %+v, want m1/1 with matched shot 2", got)
 	}
 
-	// Error from shot query is propagated (not swallowed).
+	// Error from shot_embeddings queries degrades gracefully to segment-only results.
 	mu.Lock()
-	fail = true
+	failShot = true
+	mu.Unlock()
+	got, err = svc.findSegmentsByVector(ctx, []float32{0.5, -0.5}, 5)
+	if err != nil {
+		t.Fatalf("expected graceful degradation when shot_embeddings query fails, got error: %v", err)
+	}
+	if len(got) != 1 || got[0].MediaId != "m1" || got[0].SequenceNumber != 1 || len(got[0].MatchedShots) != 0 {
+		t.Errorf("degraded got = %+v, want segment m1/1 without matched shots", got)
+	}
+
+	// Error from segment_embeddings query is still propagated.
+	mu.Lock()
+	failShot = false
+	failSeg = true
 	mu.Unlock()
 	if _, err := svc.findSegmentsByVector(ctx, []float32{0.5, -0.5}, 5); err == nil {
-		t.Error("expected error when shot_embeddings query fails, got nil")
+		t.Error("expected error when segment_embeddings query fails, got nil")
 	}
 }

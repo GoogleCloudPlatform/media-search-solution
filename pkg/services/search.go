@@ -20,6 +20,7 @@ package services
 import (
 	"context"
 	"fmt"
+	"log"
 	"math"
 	"sort"
 	"strconv"
@@ -97,28 +98,19 @@ func (s *SearchService) findSegmentsByVector(ctx context.Context, values []float
 		segHits        []*model.SegmentMatchResult
 		shotTextHits   []shotMatchHit
 		shotVisualHits []shotMatchHit
-		mu             sync.Mutex
-		firstErr       error
+		segErr         error
+		shotTextErr    error
+		shotVisualErr  error
 		wg             sync.WaitGroup
 	)
-	recordErr := func(err error) {
-		if err == nil {
-			return
-		}
-		mu.Lock()
-		if firstErr == nil {
-			firstErr = err
-			cancel()
-		}
-		mu.Unlock()
-	}
 
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		hits, err := s.querySegments(qctx, vectorLiteral, dims, candidateK)
 		if err != nil {
-			recordErr(fmt.Errorf("segment_text search: %w", err))
+			segErr = fmt.Errorf("segment_text search: %w", err)
+			cancel()
 			return
 		}
 		segHits = hits
@@ -127,7 +119,7 @@ func (s *SearchService) findSegmentsByVector(ctx context.Context, values []float
 		defer wg.Done()
 		hits, err := s.queryShots(qctx, vectorLiteral, dims, candidateK, []string{model.ShotEmbeddingKindText})
 		if err != nil {
-			recordErr(fmt.Errorf("shot_text search: %w", err))
+			shotTextErr = err
 			return
 		}
 		shotTextHits = hits
@@ -136,15 +128,21 @@ func (s *SearchService) findSegmentsByVector(ctx context.Context, values []float
 		defer wg.Done()
 		hits, err := s.queryShots(qctx, vectorLiteral, dims, candidateK, model.VisualShotEmbeddingKinds())
 		if err != nil {
-			recordErr(fmt.Errorf("shot_visual search: %w", err))
+			shotVisualErr = err
 			return
 		}
 		shotVisualHits = hits
 	}()
 	wg.Wait()
 
-	if firstErr != nil {
-		return make([]*model.SegmentMatchResult, 0), firstErr
+	if segErr != nil {
+		return make([]*model.SegmentMatchResult, 0), segErr
+	}
+	if shotTextErr != nil {
+		log.Printf("Warning: shot_text search failed (%v); degrading without shot_text results", shotTextErr)
+	}
+	if shotVisualErr != nil {
+		log.Printf("Warning: shot_visual search failed (%v); degrading without shot_visual results", shotVisualErr)
 	}
 	return fuseSearchResults(segHits, shotTextHits, shotVisualHits, maxResults, rrfK), nil
 }

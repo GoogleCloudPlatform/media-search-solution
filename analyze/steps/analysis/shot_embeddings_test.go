@@ -281,6 +281,30 @@ func TestRunShotEmbeddingTasksRetryPartialFailureAndDims(t *testing.T) {
 			t.Errorf("rows = %v, want nil on dimension mismatch", rows)
 		}
 	})
+
+	t.Run("all tasks failing returns non-nil error", func(t *testing.T) {
+		tasks := []shotEmbedTask{
+			{mediaID: "m1", seq: 1, shotIdx: 1, kind: model.ShotEmbeddingKindText, text: "a"},
+			{mediaID: "m1", seq: 1, shotIdx: 2, kind: model.ShotEmbeddingKindText, text: "b"},
+		}
+		emb := fakeEmbedder{fn: func(_ context.Context, _ string, _ []*genai.Content, _ *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
+			return nil, genai.APIError{Code: http.StatusBadRequest, Message: "bad request"}
+		}}
+		rows, stats, err := runShotEmbeddingTasks(context.Background(), tasks, shotEmbedOptions{
+			embedder:     emb,
+			modelName:    "gemini-embedding-2",
+			expectedDims: 3,
+			rpm:          60000,
+			concurrency:  2,
+			retryPolicy:  fastRetryPolicy(),
+		})
+		if err == nil || !strings.Contains(err.Error(), "all 2 shot embedding tasks failed") {
+			t.Fatalf("err = %v, want all-failed error", err)
+		}
+		if rows != nil || stats.failed != 2 {
+			t.Errorf("rows=%v stats=%+v; want nil rows and failed=2", rows, stats)
+		}
+	})
 }
 
 func TestRunShotEmbeddingTasksConcurrencyAndRateLimit(t *testing.T) {
