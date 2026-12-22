@@ -522,10 +522,10 @@ func runGrounding(
 				subtreeIDs[i] = c.ConceptID
 			}
 			if len(filtered) == 0 {
-				opts.logf("Warning: axis %q root %q matched 0 active concepts in %s@%s", ax.Axis, root, ax.Scheme, ax.SchemeVersion)
+				return nil, ontology.AssetProfile{}, groundingStats{}, fmt.Errorf("axis %q root %q matched 0 active concepts in %s.%s@%s (ensure the ontology scheme is loaded before grounding)", ax.Axis, root, ds, ax.Scheme, ax.SchemeVersion)
 			}
 		} else if len(filtered) == 0 {
-			opts.logf("Warning: axis %q has 0 active concepts in %s.%s@%s", ax.Axis, ds, ax.Scheme, ax.SchemeVersion)
+			return nil, ontology.AssetProfile{}, groundingStats{}, fmt.Errorf("axis %q has 0 active concepts in %s.%s@%s (ensure the ontology scheme is loaded before grounding)", ax.Axis, ds, ax.Scheme, ax.SchemeVersion)
 		}
 
 		byID := make(map[string]ontology.Concept, len(filtered))

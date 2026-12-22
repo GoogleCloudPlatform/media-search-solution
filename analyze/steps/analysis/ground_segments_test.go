@@ -517,6 +517,50 @@ func TestGroundSegmentsEndToEndAndConcurrency(t *testing.T) {
 		}
 	})
 
+	t.Run("zero active concepts for required axis returns error", func(t *testing.T) {
+		tier1PF := &profiles.ProfileFile{
+			Profiles: []profiles.Profile{{
+				ID:      "base",
+				Version: "1.0",
+				Axes: []profiles.AxisConfig{
+					{Axis: "suitability", Scheme: "pub_safety", SchemeVersion: "1.0", Method: profiles.MethodEnum, MaxPicks: 1, MinConfidence: 0.5},
+				},
+			}},
+		}
+		store := newFakeGroundingStore()
+		_, _, _, err := runGrounding(context.Background(), &model.Media{Id: "m1"}, nil, cloud.Ontology{}, cat, tier1PF, groundingOptions{
+			store: store,
+		})
+		if err == nil || !strings.Contains(err.Error(), "0 active concepts") {
+			t.Fatalf("expected 0 active concepts error, got %v", err)
+		}
+		if len(store.profiles) != 0 || len(store.assertions) != 0 {
+			t.Errorf("expected nothing persisted on empty ontology, got profiles=%d assertions=%d", len(store.profiles), len(store.assertions))
+		}
+	})
+
+	t.Run("root matching zero active concepts returns error", func(t *testing.T) {
+		tier1PF := &profiles.ProfileFile{
+			Profiles: []profiles.Profile{{
+				ID:      "base",
+				Version: "1.0",
+				Axes: []profiles.AxisConfig{
+					{Axis: "topic", Scheme: "pub_topic", SchemeVersion: "1.0", Root: "missing_root", Method: profiles.MethodEnum, MaxPicks: 1, MinConfidence: 0.5},
+				},
+			}},
+		}
+		store := newFakeGroundingStore()
+		store.conceptsByKey["ontology:pub_topic@1.0"] = []ontology.Concept{
+			{ConceptID: "t1", PrefLabel: "Astronomy", Status: ontology.StatusActive},
+		}
+		_, _, _, err := runGrounding(context.Background(), &model.Media{Id: "m1"}, nil, cloud.Ontology{}, cat, tier1PF, groundingOptions{
+			store: store,
+		})
+		if err == nil || !strings.Contains(err.Error(), "matched 0 active concepts") {
+			t.Fatalf("expected root-matched 0 active concepts error, got %v", err)
+		}
+	})
+
 	t.Run("persistence failure returns error", func(t *testing.T) {
 		tier1PF := &profiles.ProfileFile{Profiles: []profiles.Profile{{ID: "base", Version: "1.0"}}}
 		store := newFakeGroundingStore()

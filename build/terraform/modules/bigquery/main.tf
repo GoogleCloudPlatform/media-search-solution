@@ -564,18 +564,32 @@ resource "google_bigquery_table" "media_ds_asset_concepts" {
   view {
     use_legacy_sql = false
     query          = <<EOF
+WITH latest_runs AS (
+  SELECT
+    media_id,
+    run_id
+  FROM `${google_bigquery_table.media_ds_segment_concepts.project}.${google_bigquery_table.media_ds_segment_concepts.dataset_id}.${google_bigquery_table.media_ds_segment_concepts.table_id}`
+  GROUP BY media_id, run_id
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY media_id
+    ORDER BY MAX(created_at) DESC, run_id DESC
+  ) = 1
+)
 SELECT
-  media_id,
-  axis,
-  scheme,
-  scheme_version,
-  concept_id,
-  COUNT(DISTINCT sequence_number) AS segment_count,
-  AVG(confidence) AS avg_confidence,
-  MAX(confidence) AS max_confidence,
-  MAX(created_at) AS last_grounded_at
-FROM `${google_bigquery_table.media_ds_segment_concepts.project}.${google_bigquery_table.media_ds_segment_concepts.dataset_id}.${google_bigquery_table.media_ds_segment_concepts.table_id}`
-GROUP BY media_id, axis, scheme, scheme_version, concept_id
+  sc.media_id,
+  sc.axis,
+  sc.scheme,
+  sc.scheme_version,
+  sc.concept_id,
+  COUNT(DISTINCT sc.sequence_number) AS segment_count,
+  AVG(sc.confidence) AS avg_confidence,
+  MAX(sc.confidence) AS max_confidence,
+  MAX(sc.created_at) AS last_grounded_at
+FROM `${google_bigquery_table.media_ds_segment_concepts.project}.${google_bigquery_table.media_ds_segment_concepts.dataset_id}.${google_bigquery_table.media_ds_segment_concepts.table_id}` AS sc
+JOIN latest_runs AS lr
+  ON sc.media_id = lr.media_id
+  AND (sc.run_id = lr.run_id OR (sc.run_id IS NULL AND lr.run_id IS NULL))
+GROUP BY sc.media_id, sc.axis, sc.scheme, sc.scheme_version, sc.concept_id
 EOF
   }
 }
