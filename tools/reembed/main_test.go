@@ -233,3 +233,38 @@ func TestMissingShotsQuery(t *testing.T) {
 		t.Errorf("missingShotsQuery missing trimmed-people check:\n%s", gotQuery)
 	}
 }
+
+func TestEmbedShotsIncludesTranscript(t *testing.T) {
+	if !strings.Contains(missingShotsQuery, "IFNULL(sh.transcript, '') AS transcript") ||
+		!strings.Contains(missingShotsQuery, "TRIM(IFNULL(sh.transcript, '')) != ''") {
+		t.Errorf("missingShotsQuery does not select/filter sh.transcript:\n%s", missingShotsQuery)
+	}
+
+	limiter := rate.NewLimiter(rate.Inf, 1)
+	todo := []missingShot{
+		{MediaID: "m1", SequenceNumber: 1, ShotIndex: 1, Description: "Anchor speaks.", Transcript: "Good evening."},
+		{MediaID: "m1", SequenceNumber: 1, ShotIndex: 2, Transcript: "Spoken only line."},
+		{MediaID: "m1", SequenceNumber: 1, ShotIndex: 3, Transcript: "   "}, // skipped
+	}
+	var gotTexts []string
+	inserted, skipped, err := embedShots(context.Background(), todo, "gemini-embedding-2", limiter, 10,
+		func(_ context.Context, text string) ([]float64, error) {
+			gotTexts = append(gotTexts, text)
+			return []float64{1}, nil
+		},
+		func(_ context.Context, _ []*model.ShotEmbedding) error { return nil },
+	)
+	if err != nil {
+		t.Fatalf("embedShots error = %v", err)
+	}
+	if inserted != 2 || skipped != 1 {
+		t.Errorf("got inserted=%d skipped=%d, want 2, 1", inserted, skipped)
+	}
+	want := []string{
+		"Anchor speaks.\nSpoken: Good evening.",
+		"Spoken: Spoken only line.",
+	}
+	if !reflect.DeepEqual(gotTexts, want) {
+		t.Errorf("gotTexts = %v, want %v", gotTexts, want)
+	}
+}

@@ -63,13 +63,14 @@ const missingSegmentsQuery = "SELECT m.id AS media_id, s.sequence AS sequence_nu
 	"AND e.model_name = @model_name AND (@dims = 0 OR ARRAY_LENGTH(e.embeddings) = @dims)) " +
 	"ORDER BY media_id, sequence_number"
 
-// missingShotsQuery selects shots with non-empty text (description, people, or
-// on-screen text) that have no kind=@kind embedding for @model_name with @dims
-// dimensions (@dims = 0 matches any dimensionality).
+// missingShotsQuery selects shots with non-empty text (description, people,
+// on-screen text, or spoken transcript) that have no kind=@kind embedding for
+// @model_name with @dims dimensions (@dims = 0 matches any dimensionality).
 const missingShotsQuery = "SELECT m.id AS media_id, s.sequence AS sequence_number, sh.index AS shot_index, " +
-	"IFNULL(sh.description, '') AS description, sh.people AS people, IFNULL(sh.on_screen_text, '') AS on_screen_text " +
+	"IFNULL(sh.description, '') AS description, sh.people AS people, IFNULL(sh.on_screen_text, '') AS on_screen_text, " +
+	"IFNULL(sh.transcript, '') AS transcript " +
 	"FROM `%s` AS m, UNNEST(m.segments) AS s, UNNEST(s.shots) AS sh " +
-	"WHERE (TRIM(IFNULL(sh.description, '')) != '' OR EXISTS(SELECT 1 FROM UNNEST(sh.people) AS p WHERE TRIM(p) != '') OR TRIM(IFNULL(sh.on_screen_text, '')) != '') " +
+	"WHERE (TRIM(IFNULL(sh.description, '')) != '' OR EXISTS(SELECT 1 FROM UNNEST(sh.people) AS p WHERE TRIM(p) != '') OR TRIM(IFNULL(sh.on_screen_text, '')) != '' OR TRIM(IFNULL(sh.transcript, '')) != '') " +
 	"AND NOT EXISTS (SELECT 1 FROM `%s` AS e WHERE e.media_id = m.id AND e.sequence_number = s.sequence " +
 	"AND e.shot_index = sh.index AND e.kind = @kind AND e.model_name = @model_name " +
 	"AND (@dims = 0 OR ARRAY_LENGTH(e.embeddings) = @dims)) " +
@@ -107,6 +108,7 @@ type missingShot struct {
 	Description    string   `bigquery:"description"`
 	People         []string `bigquery:"people"`
 	OnScreenText   string   `bigquery:"on_screen_text"`
+	Transcript     string   `bigquery:"transcript"`
 }
 
 func main() {
@@ -360,6 +362,7 @@ func embedShots(
 				Description:  sh.Description,
 				People:       sh.People,
 				OnScreenText: sh.OnScreenText,
+				Transcript:   sh.Transcript,
 			})
 		},
 		func(sh missingShot) string {
