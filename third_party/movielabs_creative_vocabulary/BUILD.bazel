@@ -15,7 +15,7 @@
 exports_files(
     [
         "LICENSE",
-        "METADATA",
+        "README.md",
         "movielabs_creative_vocabulary_1_0.jsonl",
     ],
     visibility = ["//visibility:public"],
@@ -25,7 +25,7 @@ filegroup(
     name = "all_files",
     srcs = [
         "LICENSE",
-        "METADATA",
+        "README.md",
         "movielabs_creative_vocabulary_1_0.jsonl",
     ],
     visibility = ["//visibility:public"],
