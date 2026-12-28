@@ -42,10 +42,11 @@ func TestBuildProxyArgs(t *testing.T) {
 				"-i", "/mnt/hi/in.mov",
 				// One argument: \, keeps the comma inside min() from splitting the filter graph.
 				"-filter:v", `scale=w=trunc(min(iw\,740)/2)*2:h=-2`,
-				"-force_key_frames", "expr:gte(t,n_forced*1)",
-				"-ac", "2", "-b:a", "128k",
+				"-filter:a", "aformat=channel_layouts=stereo|mono", "-b:a", "128k",
 				"-movflags", "+faststart",
-				"-f", "mp4", "/tmp/out",
+				"-f", "mp4",
+				"-force_key_frames", "expr:gte(t,n_forced*1)",
+				"/tmp/out",
 			},
 		},
 		{
@@ -56,10 +57,11 @@ func TestBuildProxyArgs(t *testing.T) {
 				"-analyzeduration", "0", "-probesize", "5000000", "-y", "-hide_banner",
 				"-i", "/mnt/hi/in.mov",
 				"-filter:v", `scale=w=trunc(min(iw\,740)/2)*2:h=-2`,
-				"-force_key_frames", "expr:gte(t,n_forced*2)",
-				"-ac", "2", "-b:a", "128k",
+				"-filter:a", "aformat=channel_layouts=stereo|mono", "-b:a", "128k",
 				"-movflags", "+faststart",
-				"-f", "mp4", "/tmp/out",
+				"-f", "mp4",
+				"-force_key_frames", "expr:gte(t,n_forced*2)",
+				"/tmp/out",
 			},
 		},
 		{
@@ -70,7 +72,7 @@ func TestBuildProxyArgs(t *testing.T) {
 				"-analyzeduration", "0", "-probesize", "5000000", "-y", "-hide_banner",
 				"-i", "/mnt/hi/in.mov",
 				"-filter:v", `scale=w=trunc(min(iw\,740)/2)*2:h=-2`,
-				"-ac", "2", "-b:a", "128k",
+				"-filter:a", "aformat=channel_layouts=stereo|mono", "-b:a", "128k",
 				"-movflags", "+faststart",
 				"-f", "mp4", "/tmp/out",
 			},
@@ -221,6 +223,42 @@ func TestProxyFFmpeg(t *testing.T) {
 		}
 		if s := probed.Streams[0]; s.Channels != 2 || s.ChannelLayout != "stereo" {
 			t.Errorf("audio stream = %+v, want channels=2 channel_layout=stereo", s)
+		}
+	})
+
+	t.Run("mono audio stays mono without upmixing", func(t *testing.T) {
+		dir := t.TempDir()
+		in := filepath.Join(dir, "mono.mp4")
+		out := filepath.Join(dir, "proxy.mp4")
+		runCmd(t, ffmpeg, "-y", "-hide_banner", "-v", "error",
+			"-f", "lavfi", "-i", "color=c=red:s=320x180:r=24:d=2",
+			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+			"-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", in)
+
+		args, err := buildProxyArgs(DefaultArgsStringTemplate, in, "740", "1", out)
+		if err != nil {
+			t.Fatalf("buildProxyArgs() error = %v", err)
+		}
+		runCmd(t, ffmpeg, args...)
+
+		raw := runCmd(t, ffprobe, "-v", "error",
+			"-select_streams", "a",
+			"-show_entries", "stream=channels,channel_layout",
+			"-of", "json", out)
+		var probed struct {
+			Streams []struct {
+				Channels      int    `json:"channels"`
+				ChannelLayout string `json:"channel_layout"`
+			} `json:"streams"`
+		}
+		if err := json.Unmarshal(raw, &probed); err != nil {
+			t.Fatalf("unmarshal ffprobe output: %v\n%s", err, raw)
+		}
+		if len(probed.Streams) != 1 {
+			t.Fatalf("got %d audio streams (%+v), want 1", len(probed.Streams), probed.Streams)
+		}
+		if s := probed.Streams[0]; s.Channels != 1 || s.ChannelLayout != "mono" {
+			t.Errorf("audio stream = %+v, want channels=1 channel_layout=mono", s)
 		}
 	})
 

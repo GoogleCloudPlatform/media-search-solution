@@ -35,17 +35,18 @@ const (
 	// DefaultArgsStringTemplate encodes the proxy. The width is capped at the
 	// target width but never upscaled (Gemini tokenizes video per frame, so a
 	// larger proxy adds no detail, only bytes), and kept even for H.264; the
-	// height follows the aspect ratio (-2: even). Audio is downmixed to stereo
-	// at 128 kb/s with an explicit stereo channel layout so multi-channel
-	// sources (such as 5.1) don't bloat the proxy or rely on guessed layouts;
-	// ffmpeg ignores these audio flags on video-only inputs. +faststart writes
-	// the MP4 index (moov) at the front, so readers of the proxy (Gemini
+	// height follows the aspect ratio (-2: even). Audio with more than two
+	// channels (such as 5.1) is downmixed to stereo at 128 kb/s with an explicit
+	// stereo channel layout so multi-channel sources don't bloat the proxy or
+	// rely on guessed layouts, while mono and stereo inputs keep their channel
+	// layout; ffmpeg ignores these audio flags on video-only inputs. +faststart
+	// writes the MP4 index (moov) at the front, so readers of the proxy (Gemini
 	// requests with time offsets, ffmpeg/ffprobe over the GCS mount) don't have
 	// to fetch it from the end of the file. When KEYFRAME_INTERVAL_SEC is > 0,
 	// buildProxyArgs also inserts -force_key_frames expr:gte(t,n_forced*<N>) so
 	// stream-copy segment clips can start close to any boundary without
 	// re-encoding, while keeping libx264's automatic scenecut keyframes.
-	DefaultArgsStringTemplate  = "-analyzeduration 0 -probesize 5000000 -y -hide_banner -i %s -filter:v scale=w=trunc(min(iw\\,%s)/2)*2:h=-2 -ac 2 -b:a 128k -movflags +faststart -f mp4 %s"
+	DefaultArgsStringTemplate  = "-analyzeduration 0 -probesize 5000000 -y -hide_banner -i %s -filter:v scale=w=trunc(min(iw\\,%s)/2)*2:h=-2 -filter:a aformat=channel_layouts=stereo|mono -b:a 128k -movflags +faststart -f mp4 %s"
 	DefaultKeyframeIntervalSec = "1"
 	TempFilePrefix             = "ffmpeg-output-"
 )
@@ -89,10 +90,7 @@ func buildProxyArgs(template, inputPath, targetWidth, keyframeIntervalSec, outpu
 		return nil, err
 	}
 	if interval > 0 {
-		idx := slices.Index(args, "-ac")
-		if idx < 0 {
-			idx = max(len(args)-1, 0)
-		}
+		idx := max(len(args)-1, 0)
 		args = slices.Insert(args, idx, "-force_key_frames", fmt.Sprintf("expr:gte(t,n_forced*%d)", interval))
 	}
 	return args, nil
