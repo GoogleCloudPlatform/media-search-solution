@@ -26,14 +26,26 @@ import (
 )
 
 type MediaService struct {
-	BigqueryClient *bigquery.Client
-	DatasetName    string
-	MediaTable     string
+	BigqueryClient      *bigquery.Client
+	DatasetName         string
+	MediaTable          string
+	ExposeInferredNames bool
 }
 
 // GetFQN returns the fully qualified BQ Table Name
 func (s *MediaService) GetFQN() string {
 	return strings.Replace(s.BigqueryClient.Dataset(s.DatasetName).Table(s.MediaTable).FullyQualifiedName(), ":", ".", -1)
+}
+
+func (s *MediaService) sanitizeShots(shots []*model.Shot) {
+	if s.ExposeInferredNames {
+		return
+	}
+	for _, sh := range shots {
+		if sh != nil {
+			sh.InferredNames = nil
+		}
+	}
 }
 
 // Get returns a media object by id, or an error if it doesn't exist
@@ -53,8 +65,15 @@ func (s *MediaService) Get(ctx context.Context, id string) (media *model.Media, 
 		ShotGrammarVocab bigquery.NullString `bigquery:"shot_grammar_vocab"`
 	}
 	err = itr.Next(&row)
-	if err == nil && row.ShotGrammarVocab.Valid {
-		row.Media.ShotGrammarVocab = row.ShotGrammarVocab.StringVal
+	if err == nil {
+		if row.ShotGrammarVocab.Valid {
+			row.Media.ShotGrammarVocab = row.ShotGrammarVocab.StringVal
+		}
+		for _, seg := range row.Media.Segments {
+			if seg != nil {
+				s.sanitizeShots(seg.Shots)
+			}
+		}
 	}
 	return &row.Media, err
 }
@@ -73,5 +92,8 @@ func (s *MediaService) GetSegment(ctx context.Context, id string, segmentSequenc
 	segment = &model.Segment{}
 	// Since this should only return a single result
 	err = itr.Next(segment)
+	if err == nil {
+		s.sanitizeShots(segment.Shots)
+	}
 	return segment, err
 }

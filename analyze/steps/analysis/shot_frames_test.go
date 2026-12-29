@@ -17,13 +17,10 @@ package main
 import (
 	"bytes"
 	"context"
-	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"slices"
-	"sync"
-	"sync/atomic"
 	"testing"
 )
 
@@ -116,6 +113,8 @@ func TestAdaptiveFrameTimestampsMs(t *testing.T) {
 		{"adaptive empty mode defaults to adaptive", 1000, 1300, "", 0, []int64{1150}},
 		{"adaptive 350ms returns tri", 1000, 1350, "adaptive", 6, []int64{1058, 1175, 1292}},
 		{"adaptive 8000ms returns tri", 1000, 9000, "adaptive", 6, []int64{1150, 5000, 8850}},
+		{"adaptive 5000ms maxFrames=1 returns mid", 0, 5000, "adaptive", 1, []int64{2500}},
+		{"adaptive 5000ms maxFrames=2 returns endpoints", 0, 5000, "adaptive", 2, []int64{150, 4850}},
 		{"adaptive 10000ms returns 4 evenly spaced", 0, 10000, "adaptive", 6, []int64{150, 3383, 6617, 9850}},
 		{"adaptive >8s capped at maxFrames", 0, 30000, "adaptive", 6, []int64{150, 6090, 12030, 17970, 23910, 29850}},
 		{"adaptive maxFrames default when <= 0", 0, 30000, "adaptive", 0, []int64{150, 6090, 12030, 17970, 23910, 29850}},
@@ -173,117 +172,6 @@ func TestIsNearBlackJPEG(t *testing.T) {
 	if isNearBlackJPEG(nil) || isNearBlackJPEG([]byte("not-a-jpeg")) {
 		t.Error("expected empty/invalid bytes not to be near-black")
 	}
-}
-
-func TestShotFrameCache(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("hit avoids duplicate extraction and isolates mutations", func(t *testing.T) {
-		cache := newShotFrameCache(1024)
-		calls := 0
-		extract := func(context.Context, string, int64) ([]byte, error) {
-			calls++
-			return []byte{1, 2, 3, 4}, nil
-		}
-		b1, err := cache.GetOrExtract(ctx, "/mnt/b/v.mp4", 1000, extract)
-		if err != nil {
-			t.Fatal(err)
-		}
-		b1[0] = 99
-		b2, err := cache.GetOrExtract(ctx, "/mnt/b/v.mp4", 1000, extract)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if calls != 1 {
-			t.Errorf("calls = %d, want 1", calls)
-		}
-		if !bytes.Equal(b2, []byte{1, 2, 3, 4}) {
-			t.Errorf("cached bytes mutated: got %v, want [1 2 3 4]", b2)
-		}
-	})
-
-	t.Run("FIFO eviction when exceeding maxBytes", func(t *testing.T) {
-		cache := newShotFrameCache(10)
-		var calls atomic.Int64
-		extract := func(_ context.Context, _ string, ts int64) ([]byte, error) {
-			calls.Add(1)
-			return []byte{byte(ts), 0, 0, 0, 0}, nil // 5 bytes each
-		}
-		for _, ts := range []int64{1, 2, 3} {
-			if _, err := cache.GetOrExtract(ctx, "/mnt/b/v.mp4", ts, extract); err != nil {
-				t.Fatal(err)
-			}
-		}
-		// 1 should be evicted; 2 and 3 remain.
-		if _, err := cache.GetOrExtract(ctx, "/mnt/b/v.mp4", 2, extract); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := cache.GetOrExtract(ctx, "/mnt/b/v.mp4", 3, extract); err != nil {
-			t.Fatal(err)
-		}
-		if calls.Load() != 3 {
-			t.Errorf("expected 2 and 3 to hit cache, calls = %d", calls.Load())
-		}
-		if _, err := cache.GetOrExtract(ctx, "/mnt/b/v.mp4", 1, extract); err != nil {
-			t.Fatal(err)
-		}
-		if calls.Load() != 4 {
-			t.Errorf("expected evicted key 1 to re-extract, calls = %d", calls.Load())
-		}
-	})
-
-	t.Run("oversized entry and errors are not cached", func(t *testing.T) {
-		cache := newShotFrameCache(4)
-		calls := 0
-		extract := func(_ context.Context, _ string, ts int64) ([]byte, error) {
-			calls++
-			if ts == 1 {
-				return nil, errors.New("eof")
-			}
-			return []byte{1, 2, 3, 4, 5}, nil
-		}
-		if _, err := cache.GetOrExtract(ctx, "/mnt/b/v.mp4", 1, extract); err == nil {
-			t.Fatal("expected error")
-		}
-		if _, err := cache.GetOrExtract(ctx, "/mnt/b/v.mp4", 1, extract); err == nil {
-			t.Fatal("expected error on retry")
-		}
-		if _, err := cache.GetOrExtract(ctx, "/mnt/b/v.mp4", 2, extract); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := cache.GetOrExtract(ctx, "/mnt/b/v.mp4", 2, extract); err != nil {
-			t.Fatal(err)
-		}
-		if calls != 4 {
-			t.Errorf("calls = %d, want 4", calls)
-		}
-	})
-
-	t.Run("nil cache passes through and concurrent access is race-free", func(t *testing.T) {
-		var nilCache *shotFrameCache
-		out, err := nilCache.GetOrExtract(ctx, "/mnt/b/v.mp4", 10, func(context.Context, string, int64) ([]byte, error) {
-			return []byte{7}, nil
-		})
-		if err != nil || !bytes.Equal(out, []byte{7}) {
-			t.Fatalf("nil cache = (%v, %v), want ([7], nil)", out, err)
-		}
-
-		cache := newShotFrameCache(64)
-		var wg sync.WaitGroup
-		for g := range 8 {
-			wg.Add(1)
-			go func(id int) {
-				defer wg.Done()
-				for i := range 20 {
-					ts := int64((id + i) % 10)
-					_, _ = cache.GetOrExtract(ctx, "/mnt/b/v.mp4", ts, func(context.Context, string, int64) ([]byte, error) {
-						return make([]byte, 10), nil
-					})
-				}
-			}(g)
-		}
-		wg.Wait()
-	})
 }
 
 func TestExtractFrameJPEGValidation(t *testing.T) {

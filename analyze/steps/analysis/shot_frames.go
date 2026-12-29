@@ -14,9 +14,8 @@
 
 package main
 
-// Shared shot-frame extraction, adaptive sampling timestamps, lightweight
-// near-black detection, and bounded in-memory frame caching for shot
-// descriptions (and downstream visual embedding reuse).
+// Shared shot-frame extraction, adaptive sampling timestamps, and lightweight
+// near-black detection for frame-anchored shot descriptions.
 
 import (
 	"bytes"
@@ -25,7 +24,7 @@ import (
 	"image/jpeg"
 	"math"
 	"os/exec"
-	"sync"
+	"time"
 
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
 )
@@ -35,8 +34,8 @@ const (
 	describeFramesTri      = "tri"
 	describeFramesMiddle   = "middle"
 
-	defaultDescribeMaxFrames   = 6
-	defaultShotFrameCacheBytes = 128 << 20 // 128 MiB
+	defaultDescribeMaxFrames = 6
+	frameExtractTimeout      = 30 * time.Second
 
 	shortShotSingleFrameMs = 350
 	triFrameMaxDurationMs  = 8000
@@ -99,17 +98,17 @@ func adaptiveFrameTimestampsMs(startMs, endMs int64, mode string, maxFrames int)
 		first, middle, last := frameTimestampsMs(startMs, endMs)
 		return dedupInt64([]int64{first, middle, last})
 	default: // describeFramesAdaptive or ""
-		if dur < shortShotSingleFrameMs {
+		if dur < shortShotSingleFrameMs || maxFrames == 1 {
 			return []int64{mid}
 		}
 		first, middle, last := frameTimestampsMs(startMs, endMs)
+		if maxFrames == 2 {
+			return dedupInt64([]int64{first, last})
+		}
 		if dur <= triFrameMaxDurationMs {
 			return dedupInt64([]int64{first, middle, last})
 		}
 		n := min(maxFrames, max(3, int(math.Round(float64(dur)/adaptiveFrameStepMs))))
-		if n <= 1 {
-			return []int64{mid}
-		}
 		span := float64(last - first)
 		ts := make([]int64, n)
 		for i := range n {
@@ -146,7 +145,12 @@ func extractFrameJPEG(ctx context.Context, mediaPath string, tsMs int64) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, ffmpegPath(), args...)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fctx, cancel := context.WithTimeout(ctx, frameExtractTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(fctx, ffmpegPath(), args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -195,80 +199,4 @@ func isNearBlackJPEG(jpegBytes []byte) bool {
 	mean := sum / count
 	variance := max(0, sumSq/count-mean*mean)
 	return mean < nearBlackMeanLimit && math.Sqrt(variance) < nearBlackStddevLimit
-}
-
-type shotFrameKey struct {
-	mediaPath string
-	tsMs      int64
-}
-
-// shotFrameCache is a concurrency-safe, byte-bounded FIFO cache of extracted
-// JPEG frames keyed by (mediaPath, tsMs).
-type shotFrameCache struct {
-	mu        sync.Mutex
-	maxBytes  int64
-	usedBytes int64
-	entries   map[shotFrameKey][]byte
-	order     []shotFrameKey
-}
-
-func newShotFrameCache(maxBytes int64) *shotFrameCache {
-	if maxBytes <= 0 {
-		maxBytes = defaultShotFrameCacheBytes
-	}
-	return &shotFrameCache{
-		maxBytes: maxBytes,
-		entries:  make(map[shotFrameKey][]byte),
-	}
-}
-
-// GetOrExtract returns the cached JPEG for (mediaPath, tsMs), or calls extract
-// without holding the cache lock and stores the result if it fits within
-// maxBytes. A nil cache passes through directly to extract.
-func (c *shotFrameCache) GetOrExtract(ctx context.Context, mediaPath string, tsMs int64, extract frameExtractor) ([]byte, error) {
-	if c == nil {
-		return extract(ctx, mediaPath, tsMs)
-	}
-	key := shotFrameKey{mediaPath: mediaPath, tsMs: tsMs}
-	c.mu.Lock()
-	if cached, ok := c.entries[key]; ok {
-		out := bytes.Clone(cached)
-		c.mu.Unlock()
-		return out, nil
-	}
-	c.mu.Unlock()
-
-	data, err := extract(ctx, mediaPath, tsMs)
-	if err != nil {
-		return nil, err
-	}
-	stored := bytes.Clone(data)
-	size := int64(len(stored))
-	if size <= c.maxBytes {
-		c.mu.Lock()
-		if existing, ok := c.entries[key]; ok {
-			out := bytes.Clone(existing)
-			c.mu.Unlock()
-			return out, nil
-		}
-		for c.usedBytes+size > c.maxBytes && len(c.order) > 0 {
-			oldest := c.order[0]
-			c.order[0] = shotFrameKey{}
-			c.order = c.order[1:]
-			if old, ok := c.entries[oldest]; ok {
-				c.usedBytes -= int64(len(old))
-				delete(c.entries, oldest)
-			}
-		}
-		if len(c.entries) == 0 {
-			c.order = nil
-		} else if cap(c.order) > 4*len(c.order) && len(c.order) > 64 {
-			c.order = append([]shotFrameKey(nil), c.order...)
-		}
-		c.entries[key] = stored
-		c.order = append(c.order, key)
-		c.usedBytes += size
-		c.mu.Unlock()
-	}
-	return bytes.Clone(stored), nil
 }

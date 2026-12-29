@@ -44,9 +44,6 @@ const (
 	describeModeFrames = "frames"
 	describeModeVideo  = "video"
 
-	describeEscalationOff     = "off"
-	describeEscalationFlagged = "flagged"
-
 	defaultDescribeChunkSize = 10
 	maxChunkScriptRunes      = 6000
 	maxShotSpokenRunes       = 240
@@ -127,17 +124,36 @@ func normalizeDescribeMode(mode string) (string, error) {
 	}
 }
 
-func normalizeDescribeEscalation(mode string) (string, error) {
-	if mode == "" {
-		return describeEscalationOff, nil
+type resolvedShotDescribeConfig struct {
+	mode            string
+	framesMode      string
+	mediaResolution genai.MediaResolution
+	thinkingLevel   genai.ThinkingLevel
+}
+
+func validateShotDescribeConfig(shotsCfg cloud.Shots) (resolvedShotDescribeConfig, error) {
+	mode, err := normalizeDescribeMode(shotsCfg.DescribeMode)
+	if err != nil {
+		return resolvedShotDescribeConfig{}, err
 	}
-	switch mode {
-	case describeEscalationOff, describeEscalationFlagged:
-		return mode, nil
-	default:
-		return "", fmt.Errorf("invalid shots.describe_escalation %q: must be %q or %q",
-			mode, describeEscalationOff, describeEscalationFlagged)
+	framesMode, err := normalizeDescribeFrames(shotsCfg.DescribeFrames)
+	if err != nil {
+		return resolvedShotDescribeConfig{}, err
 	}
+	mediaRes, err := resolveDescribeMediaResolution(shotsCfg.DescribeMediaResolution)
+	if err != nil {
+		return resolvedShotDescribeConfig{}, err
+	}
+	thinkingLevel, err := resolveDescribeThinkingLevel(shotsCfg.DescribeThinkingLevel)
+	if err != nil {
+		return resolvedShotDescribeConfig{}, err
+	}
+	return resolvedShotDescribeConfig{
+		mode:            mode,
+		framesMode:      framesMode,
+		mediaResolution: mediaRes,
+		thinkingLevel:   thinkingLevel,
+	}, nil
 }
 
 func resolveDescribeMediaResolution(v string) (genai.MediaResolution, error) {
@@ -269,7 +285,7 @@ func formatShotListPromptBlock(shots []Shot, originMs int64) string {
 	b.WriteString("- people: the people visible in that shot. Strict names rule: use a name ONLY if it is shown on screen or spoken in the audio of this shot; otherwise describe them by role and appearance (for example, \"a woman in a coat\"). Apply the same rule to `description` inside `shots`, even when the media summary or cast list provides names.\n")
 	b.WriteString("- shot_size, camera_angle, camera_movement: choose from the schema's allowed MovieLabs Creative Vocabulary values, or null if none fits.\n")
 	b.WriteString("- on_screen_text: any text visible in the frame, verbatim, or an empty string.\n")
-	b.WriteString("- inferred_names: names known from background knowledge, the summary, or cast context (cast, character, narrator, place) that are NOT shown on screen or spoken in this shot. Never put them in `description` or `people`.\n")
+	b.WriteString("- inferred_names: names from the supplied context (media summary, transcript, cast list, or credits) that are NOT shown on screen or spoken in this shot. Do not guess or identify people from appearance or outside background knowledge. Never put them in `description` or `people`.\n")
 	b.WriteString("- same_shot_as_previous: true if there is no real transition between this shot and the previous one (the detector split one continuous shot); always false for shot 1.\n")
 	b.WriteString("- missed_transitions: any cut, dissolve, fade, or wipe INSIDE the shot that the detector missed, with `offset_s` in seconds relative to the start of the provided media (the same time origin as the shot list above), `type` (CUT, DISSOLVE, FADE, WIPE, or OTHER), and optional `note`; empty array if none.\n")
 	b.WriteString("Ground each shot in the frames and audio of that shot only. Dialogue can be off-screen: do not assume the person on screen is speaking unless you see it.\n")
@@ -452,7 +468,6 @@ type shotDescribeOptions struct {
 
 type segmentShotModeConfig struct {
 	seq              int
-	startMs          int64
 	startLabel       string
 	endLabel         string
 	originMs         int64
@@ -471,24 +486,11 @@ type segmentShotModeConfig struct {
 // shots.describe_mode ("frames" by default, or "video" for the legacy
 // single-call prompt).
 func runSegmentShotDescription(ctx context.Context, cfg segmentShotModeConfig) (string, *SegmentShotDescriptions, error) {
-	mode, err := normalizeDescribeMode(cfg.shotsCfg.DescribeMode)
+	resolved, err := validateShotDescribeConfig(cfg.shotsCfg)
 	if err != nil {
 		return "", nil, err
 	}
-	framesMode, err := normalizeDescribeFrames(cfg.shotsCfg.DescribeFrames)
-	if err != nil {
-		return "", nil, err
-	}
-	if _, err := normalizeDescribeEscalation(cfg.shotsCfg.DescribeEscalation); err != nil {
-		return "", nil, err
-	}
-	if _, err := resolveDescribeMediaResolution(cfg.shotsCfg.DescribeMediaResolution); err != nil {
-		return "", nil, err
-	}
-	if _, err := resolveDescribeThinkingLevel(cfg.shotsCfg.DescribeThinkingLevel); err != nil {
-		return "", nil, err
-	}
-	if mode == describeModeVideo {
+	if resolved.mode == describeModeVideo {
 		promptWithShots := cfg.basePrompt + formatShotListPromptBlock(cfg.segShots.Shots, cfg.originMs)
 		return generateSegmentWithShots(cfg.seq, promptWithShots, cfg.segShots, cfg.originMs, cfg.stats, func(p string) (string, error) {
 			return cfg.generateVideo(p, true)
@@ -520,31 +522,27 @@ func runSegmentShotDescription(ctx context.Context, cfg segmentShotModeConfig) (
 		return compact, nil, nil
 	}
 
-	// Pass 2: frame-anchored chunked shot descriptions.
-	desc := describeSegmentShots(ctx, cfg.segShots.Shots, shotDescribeOptions{
+	// Pass 2: frame-anchored chunked shot descriptions. Shot headers state
+	// absolute media times, so originMs is 0 (matching MissedTransition.MediaMs).
+	desc, err := describeSegmentShots(ctx, cfg.segShots.Shots, shotDescribeOptions{
 		seq:           cfg.seq,
 		startLabel:    cfg.startLabel,
 		endLabel:      cfg.endLabel,
-		originMs:      cfg.startMs,
-		segmentScript: extractSegmentScript(compact),
+		originMs:      0,
+		segmentScript: seg.Script,
 		utts:          cfg.utts,
 		mediaPath:     localPath,
-		framesMode:    framesMode,
+		framesMode:    resolved.framesMode,
 		chunkSize:     cfg.shotsCfg.DescribeChunkSize,
 		maxFrames:     cfg.shotsCfg.DescribeMaxFrames,
 		extractFrame:  cfg.extractFrame,
 		stats:         cfg.stats,
 		generate:      cfg.generateChunk,
 	})
-	return compact, desc, nil
-}
-
-func extractSegmentScript(raw string) string {
-	var seg compactSegment
-	if err := json.Unmarshal([]byte(raw), &seg); err != nil {
-		return ""
+	if err != nil {
+		return "", nil, err
 	}
-	return seg.Script
+	return compact, desc, nil
 }
 
 func truncateRunes(s string, maxRunes int) string {
@@ -604,6 +602,12 @@ func frameLabels(n int) []string {
 	}
 }
 
+// shotSpokenExcerpt returns transcript utterances whose midpoint falls inside
+// [startMs, endMs), capped at maxShotSpokenRunes, as prompt context for
+// frame-anchored shot descriptions. Matching on midpoints rather than full
+// overlap avoids repeating a long utterance across every rapid cut and
+// attributing spoken names to shots where they were not said; exact word-level
+// per-shot dialogue is handled separately downstream.
 func shotSpokenExcerpt(utts []Utterance, startMs, endMs int64) string {
 	if len(utts) == 0 || endMs <= startMs {
 		return ""
@@ -649,7 +653,7 @@ func formatShotChunkPreamble(chunk []Shot, opts shotDescribeOptions) string {
 	b.WriteString("- people: visible people in that shot. Strict names rule: use a proper name (person, character, creature, or franchise) ONLY if shown on screen or spoken in that shot; otherwise describe visually by role, kind, and appearance (e.g. \"a giant reptilian monster\"). Keep inferred names in `inferred_names` only, never in `description` or `people`.\n")
 	b.WriteString("- shot_size, camera_angle, camera_movement: choose from the schema's allowed MovieLabs Creative Vocabulary values, or null if none fits (infer camera movement conservatively from frame progression).\n")
 	b.WriteString("- on_screen_text: verbatim text visible in the shot's frames, or an empty string.\n")
-	b.WriteString("- inferred_names: names known from background knowledge or the segment script that are NOT shown on screen or spoken in this shot. Never put them in `description` or `people`.\n")
+	b.WriteString("- inferred_names: names from the supplied context (segment script, transcript, cast list, or credits) that are NOT shown on screen or spoken in this shot. Do not guess or identify people from appearance or outside background knowledge. Never put them in `description` or `people`.\n")
 	b.WriteString("- same_shot_as_previous: true if this shot continues the previous shot without a real cut (detector over-split); always false for shot 1.\n")
 	b.WriteString("- missed_transitions: any cut, dissolve, fade, or wipe evident INSIDE the shot, with `offset_s` in seconds (media time matching the shot headers), `type` (CUT, DISSOLVE, FADE, WIPE, or OTHER), and optional `note`; empty array if none.\n")
 	b.WriteString("- needs_closer_look: set to true ONLY when all extracted frames are too blurry, dark, or ambiguous, no frame could be extracted, or tiny on-screen text is unreadable; otherwise false.\n")
@@ -659,7 +663,8 @@ func formatShotChunkPreamble(chunk []Shot, opts shotDescribeOptions) string {
 // buildShotChunkParts constructs the interleaved multimodal parts for one chunk
 // of shots, returning the parts slice, the set of shot indices whose extracted
 // frames are all near-black, and the expected shot indices in chunk order.
-func buildShotChunkParts(ctx context.Context, chunk []Shot, opts shotDescribeOptions) ([]*genai.Part, map[int]bool, []int) {
+// Returns ctx.Err() if ctx is cancelled before extraction completes.
+func buildShotChunkParts(ctx context.Context, chunk []Shot, opts shotDescribeOptions) ([]*genai.Part, map[int]bool, []int, error) {
 	extract := opts.extractFrame
 	if extract == nil {
 		extract = extractFrameJPEG
@@ -677,25 +682,30 @@ func buildShotChunkParts(ctx context.Context, chunk []Shot, opts shotDescribeOpt
 	parts = append(parts, genai.NewPartFromText(formatShotChunkPreamble(chunk, opts)))
 	nearBlack := make(map[int]bool)
 	expected := make([]int, len(chunk))
+	for i, sh := range chunk {
+		expected[i] = sh.Index
+	}
 
 	type labeledFrame struct {
 		label string
 		data  []byte
 	}
-	for i, sh := range chunk {
+	for _, sh := range chunk {
 		if ctx != nil && ctx.Err() != nil {
-			break
+			return nil, nil, nil, ctx.Err()
 		}
-		expected[i] = sh.Index
 		tsList := adaptiveFrameTimestampsMs(sh.StartMs, sh.EndMs, framesMode, maxFrames)
 		labels := frameLabels(len(tsList))
 		extracted := make([]labeledFrame, 0, len(tsList))
 		for j, ts := range tsList {
 			if ctx != nil && ctx.Err() != nil {
-				break
+				return nil, nil, nil, ctx.Err()
 			}
 			data, err := extract(ctx, opts.mediaPath, ts)
 			if err != nil {
+				if ctx != nil && ctx.Err() != nil {
+					return nil, nil, nil, ctx.Err()
+				}
 				log.Printf("Warning: segment %d shot %d: extract frame at %d ms failed: %v; skipping frame", opts.seq, sh.Index, ts, err)
 				continue
 			}
@@ -739,7 +749,7 @@ func buildShotChunkParts(ctx context.Context, chunk []Shot, opts shotDescribeOpt
 			)
 		}
 	}
-	return parts, nearBlack, expected
+	return parts, nearBlack, expected, nil
 }
 
 func validateShotChunk(shots []ShotDescription, expectedIndices []int, originMs int64) ([]ShotDescription, int, error) {
@@ -792,10 +802,12 @@ func shotChunkMismatchRetryNote(expected []int, reason error) string {
 // describeSegmentShots describes a segment's shots in frame-anchored chunks.
 // Each chunk is retried at most once (on malformed JSON with the original parts,
 // or on index/count mismatch with an appended retry note). If a chunk still
-// fails, only that chunk is dropped and stats.mismatch is incremented.
-func describeSegmentShots(ctx context.Context, shots []Shot, opts shotDescribeOptions) *SegmentShotDescriptions {
+// fails, only that chunk is dropped and stats.mismatch is incremented. If ctx
+// is cancelled at any point, it returns ctx.Err() with nil descriptions so a
+// truncated segment is never saved and marked complete.
+func describeSegmentShots(ctx context.Context, shots []Shot, opts shotDescribeOptions) (*SegmentShotDescriptions, error) {
 	if len(shots) == 0 {
-		return nil
+		return nil, nil
 	}
 	chunkSize := describeChunkSize(opts.chunkSize)
 	var allShots []ShotDescription
@@ -803,19 +815,22 @@ func describeSegmentShots(ctx context.Context, shots []Shot, opts shotDescribeOp
 	for start := 0; start < len(shots); start += chunkSize {
 		if ctx != nil && ctx.Err() != nil {
 			log.Printf("Warning: segment %d shot descriptions stopped: %v", opts.seq, ctx.Err())
-			break
+			return nil, ctx.Err()
 		}
 		end := min(start+chunkSize, len(shots))
 		chunk := shots[start:end]
-		parts, nearBlack, expected := buildShotChunkParts(ctx, chunk, opts)
-		if ctx != nil && ctx.Err() != nil {
-			log.Printf("Warning: segment %d shot descriptions stopped after frame extraction: %v", opts.seq, ctx.Err())
-			break
+		parts, nearBlack, expected, err := buildShotChunkParts(ctx, chunk, opts)
+		if err != nil {
+			log.Printf("Warning: segment %d shot descriptions stopped during frame extraction: %v", opts.seq, err)
+			return nil, err
 		}
 		label := formatIndexList(expected)
 
 		raw, err := opts.generate(parts)
 		if err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			log.Printf("Warning: segment %d shot chunk [%s] failed (%v); dropping chunk", opts.seq, label, err)
 			opts.stats.incMismatch()
 			continue
@@ -829,6 +844,9 @@ func describeSegmentShots(ctx context.Context, shots []Shot, opts shotDescribeOp
 			retried = true
 			raw, err = opts.generate(parts)
 			if err != nil {
+				if ctx != nil && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				log.Printf("Warning: segment %d shot chunk [%s] retry failed (%v); dropping chunk", opts.seq, label, err)
 				opts.stats.incMismatch()
 				continue
@@ -841,9 +859,8 @@ func describeSegmentShots(ctx context.Context, shots []Shot, opts shotDescribeOp
 			}
 		}
 
-		// Shot headers state absolute media times, so missed_transitions.offset_s
-		// is already anchored at media time 0 (while TimeOriginMs records startMs).
-		validated, rejected, valErr := validateShotChunk(parsed.Shots, expected, 0)
+		// Shot headers state absolute media times (opts.originMs == 0 in frames mode).
+		validated, rejected, valErr := validateShotChunk(parsed.Shots, expected, opts.originMs)
 		if valErr != nil {
 			if retried {
 				log.Printf("Warning: segment %d shot chunk [%s] mismatch after retry (%v); dropping chunk", opts.seq, label, valErr)
@@ -854,11 +871,14 @@ func describeSegmentShots(ctx context.Context, shots []Shot, opts shotDescribeOp
 			retryParts := append(slices.Clone(parts), genai.NewPartFromText(shotChunkMismatchRetryNote(expected, valErr)))
 			raw2, err2 := opts.generate(retryParts)
 			if err2 != nil {
+				if ctx != nil && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				log.Printf("Warning: segment %d shot chunk [%s] mismatch retry failed (%v); dropping chunk", opts.seq, label, err2)
 				opts.stats.incMismatch()
 				continue
 			}
-			validated, rejected, valErr = parseAndValidateShotChunk(raw2, expected, 0)
+			validated, rejected, valErr = parseAndValidateShotChunk(raw2, expected, opts.originMs)
 			if valErr != nil {
 				log.Printf("Warning: segment %d shot chunk [%s] mismatch after retry (%v); dropping chunk", opts.seq, label, valErr)
 				opts.stats.incMismatch()
@@ -874,7 +894,7 @@ func describeSegmentShots(ctx context.Context, shots []Shot, opts shotDescribeOp
 	}
 
 	if len(allShots) == 0 {
-		return nil
+		return nil, nil
 	}
 	sort.Slice(allShots, func(i, j int) bool { return allShots[i].Index < allShots[j].Index })
 	return &SegmentShotDescriptions{
@@ -882,7 +902,7 @@ func describeSegmentShots(ctx context.Context, shots []Shot, opts shotDescribeOp
 		VocabVersion: model.ShotGrammarVocabVersion,
 		TimeOriginMs: opts.originMs,
 		Shots:        allShots,
-	}
+	}, nil
 }
 
 // saveSegmentShotDescriptions invokes write when desc is non-nil and records
@@ -981,6 +1001,7 @@ func applySegmentShots(
 		}
 		merged := mergeSegmentShots(segShots.Shots, desc)
 		if len(merged) == 0 {
+			log.Printf("Warning: segment %d shot descriptions did not match shot list; skipping shots", seg.SequenceNumber)
 			continue
 		}
 		seg.Shots = merged

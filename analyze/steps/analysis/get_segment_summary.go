@@ -19,7 +19,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -35,13 +34,13 @@ const (
 	SEGMENT_SUMMARY_STEP_MODEL = "creative-flash"
 )
 
-func get_segment_summary(genaiRunConfig *common.GenaiRunConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats, segShots *SegmentShots, shotStats *shotDescStats, frameCache *shotFrameCache) (string, error) {
+func get_segment_summary(genaiRunConfig *common.GenaiRunConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats, segShots *SegmentShots, shotStats *shotDescStats) (string, error) {
 	stepConfig, err := common.NewGenaiStepConfig(getSegmentSummaryStepKey(segmentSequenceNumber), genaiRunConfig, nil)
 	if err != nil {
 		return "", err
 	}
 
-	stepConfig.StepLogic = getSegmentSummaryLogicFunc(stepConfig, mediaSummary, contentType, segmentSequenceNumber, utts, clipUse, segShots, shotStats, frameCache)
+	stepConfig.StepLogic = getSegmentSummaryLogicFunc(stepConfig, mediaSummary, contentType, segmentSequenceNumber, utts, clipUse, segShots, shotStats)
 	return stepConfig.StepLogic()
 }
 
@@ -49,7 +48,7 @@ func get_segment_summary(genaiRunConfig *common.GenaiRunConfig, mediaSummary *mo
 // segment's request was sent. When segShots is non-empty, the model also
 // describes each shot; shot descriptions are written under
 // _derived/shot_descriptions/ before returning the compact segment JSON.
-func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats, segShots *SegmentShots, shotStats *shotDescStats, frameCache *shotFrameCache) func() (string, error) {
+func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats, segShots *SegmentShots, shotStats *shotDescStats) func() (string, error) {
 
 	return func() (string, error) {
 		prompt, err := generateSegmentSummaryPrompt(config, mediaSummary, contentType, segmentSequenceNumber)
@@ -86,10 +85,10 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 		generateContentConfig.TimeOriginMs = startMs
 		// Send the segment as its own clip, named after its sequence number, when
 		// the clip starts at most maxSegmentLeadInMs before it. When shot
-		// descriptions are enabled, trim any preceding keyframe lead-in so the
-		// model starts at startMs (matching TimeOriginMs and relative prompt
-		// timestamps) rather than the tail of the previous segment; otherwise keep
-		// the untrimmed clip behavior unchanged.
+		// descriptions are enabled, advance StartOffsetMs past any preceding
+		// keyframe lead-in so the model does not see the tail of the previous
+		// segment, while leaving TimeOriginMs at the clip's keyframe (Gemini
+		// counts clip timestamps from file start 0; see clips.go).
 		clipName := strconv.Itoa(segmentSequenceNumber + 1)
 		outcome := useClip(config.GenaiRunConfig, generateContentConfig, clipName, startMs, endMs, maxSegmentLeadInMs)
 		defer cleanupClip(&config.GenaiRunConfig.BasicRunConfig, clipName, outcome)
@@ -102,23 +101,12 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 		if segShots != nil && len(segShots.Shots) > 0 {
 			seq := segmentSequenceNumber + 1
 			shotsCfg := config.GenaiRunConfig.CloudConfig.Shots
-			mediaRes, err := resolveDescribeMediaResolution(shotsCfg.DescribeMediaResolution)
+			resolved, err := validateShotDescribeConfig(shotsCfg)
 			if err != nil {
 				return "", err
-			}
-			thinkingLevel, err := resolveDescribeThinkingLevel(shotsCfg.DescribeThinkingLevel)
-			if err != nil {
-				return "", err
-			}
-			extract := extractFrameJPEG
-			if frameCache != nil {
-				extract = func(ctx context.Context, mediaPath string, tsMs int64) ([]byte, error) {
-					return frameCache.GetOrExtract(ctx, mediaPath, tsMs, extractFrameJPEG)
-				}
 			}
 			compact, desc, err := runSegmentShotDescription(config.BasicRunConfig.Ctx, segmentShotModeConfig{
 				seq:        seq,
-				startMs:    startMs,
 				startLabel: segmentTimeSpan.Start,
 				endLabel:   segmentTimeSpan.End,
 				originMs:   generateContentConfig.TimeOriginMs,
@@ -138,14 +126,14 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 				resolveMediaPath: func() (string, error) {
 					return inputPath(config.BasicRunConfig)
 				},
-				extractFrame: extract,
+				extractFrame: extractFrameJPEG,
 				generateChunk: func(parts []*genai.Part) (string, error) {
 					chunkCfg := &common.GenerateContentConfig{
 						ModelName:         SEGMENT_SUMMARY_STEP_MODEL,
 						SystemInstruction: generateContentConfig.SystemInstruction,
 						Schema:            model.NewShotDescriptionsChunkSchema(),
-						MediaResolution:   mediaRes,
-						ThinkingLevel:     thinkingLevel,
+						MediaResolution:   resolved.mediaResolution,
+						ThinkingLevel:     resolved.thinkingLevel,
 					}
 					return config.GenerateContentWithParts(chunkCfg, parts)
 				},
@@ -176,12 +164,14 @@ func trimClipLeadInIfEnabled(req *common.GenerateContentConfig, startMs int64, c
 	trimClipLeadIn(req, startMs)
 }
 
-// trimClipLeadIn advances a segment clip request's StartOffsetMs and
-// TimeOriginMs past any preceding keyframe lead-in so the model begins at
-// startMs rather than the tail of the prior segment. It leaves EndOffsetMs
-// relative to the clip start untouched and is a no-op for whole-file requests,
-// clips whose keyframe already sits at or after startMs, or clips whose
-// EndOffsetMs would not remain strictly greater than the shifted StartOffsetMs.
+// trimClipLeadIn advances a segment clip request's StartOffsetMs past any
+// preceding keyframe lead-in so the model skips the tail of the prior segment.
+// TimeOriginMs stays at the clip's keyframe because Gemini counts clip
+// timestamps from the start of the clip file even when StartOffset > 0 (see
+// clips.go). Leaves EndOffsetMs relative to the clip start untouched, and is a
+// no-op for whole-file requests, clips whose keyframe already sits at or after
+// startMs, or clips whose EndOffsetMs would not remain strictly greater than
+// the shifted StartOffsetMs.
 func trimClipLeadIn(req *common.GenerateContentConfig, startMs int64) {
 	if req == nil || req.FileURI == "" || req.TimeOriginMs >= startMs {
 		return
@@ -191,7 +181,6 @@ func trimClipLeadIn(req *common.GenerateContentConfig, startMs int64) {
 		return
 	}
 	req.StartOffsetMs += leadInMs
-	req.TimeOriginMs = startMs
 }
 
 func getTimeDurationFrom(timestamp string) (int, error) {

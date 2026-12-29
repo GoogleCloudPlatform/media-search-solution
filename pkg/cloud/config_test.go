@@ -179,7 +179,7 @@ func TestShotsDescribeOptions(t *testing.T) {
 		s := cfg.Shots
 		if s.DescribeMode != "" || s.DescribeFrames != "" || s.DescribeChunkSize != 0 ||
 			s.DescribeMaxFrames != 0 || s.DescribeMediaResolution != "" ||
-			s.DescribeThinkingLevel != "" || s.DescribeEscalation != "" {
+			s.DescribeThinkingLevel != "" || s.ExposeInferredNames {
 			t.Errorf("unexpected non-zero defaults: %+v", s)
 		}
 	})
@@ -189,9 +189,9 @@ func TestShotsDescribeOptions(t *testing.T) {
 		if _, err := toml.DecodeFile(filepath.Join("..", "..", "configs", ".env.toml"), cfg); err != nil {
 			t.Fatal(err)
 		}
-		if cfg.Shots.DescribeMediaResolution != "low" || cfg.Shots.DescribeThinkingLevel != "low" {
-			t.Errorf("repo defaults = (media_resolution=%q, thinking_level=%q), want (low, low)",
-				cfg.Shots.DescribeMediaResolution, cfg.Shots.DescribeThinkingLevel)
+		if cfg.Shots.DescribeMediaResolution != "low" || cfg.Shots.DescribeThinkingLevel != "low" || cfg.Shots.ExposeInferredNames {
+			t.Errorf("repo defaults = (media_resolution=%q, thinking_level=%q, expose_inferred_names=%v), want (low, low, false)",
+				cfg.Shots.DescribeMediaResolution, cfg.Shots.DescribeThinkingLevel, cfg.Shots.ExposeInferredNames)
 		}
 	})
 
@@ -205,7 +205,7 @@ describe_chunk_size = 10
 describe_max_frames = 6
 describe_media_resolution = "low"
 describe_thinking_level = "low"
-describe_escalation = "off"
+expose_inferred_names = false
 `
 		overlay := `
 [shots]
@@ -215,7 +215,7 @@ describe_chunk_size = 8
 describe_max_frames = 4
 describe_media_resolution = "high"
 describe_thinking_level = "default"
-describe_escalation = "flagged"
+expose_inferred_names = true
 `
 		if _, err := toml.Decode(base, cfg); err != nil {
 			t.Fatal(err)
@@ -223,7 +223,7 @@ describe_escalation = "flagged"
 		if cfg.Shots.DescribeMode != "frames" || cfg.Shots.DescribeFrames != "adaptive" ||
 			cfg.Shots.DescribeChunkSize != 10 || cfg.Shots.DescribeMaxFrames != 6 ||
 			cfg.Shots.DescribeMediaResolution != "low" || cfg.Shots.DescribeThinkingLevel != "low" ||
-			cfg.Shots.DescribeEscalation != "off" {
+			cfg.Shots.ExposeInferredNames {
 			t.Fatalf("base mismatch: %+v", cfg.Shots)
 		}
 		if _, err := toml.Decode(overlay, cfg); err != nil {
@@ -232,7 +232,7 @@ describe_escalation = "flagged"
 		if cfg.Shots.DescribeMode != "video" || cfg.Shots.DescribeFrames != "tri" ||
 			cfg.Shots.DescribeChunkSize != 8 || cfg.Shots.DescribeMaxFrames != 4 ||
 			cfg.Shots.DescribeMediaResolution != "high" || cfg.Shots.DescribeThinkingLevel != "default" ||
-			cfg.Shots.DescribeEscalation != "flagged" {
+			!cfg.Shots.ExposeInferredNames {
 			t.Errorf("overlay mismatch: %+v", cfg.Shots)
 		}
 	})

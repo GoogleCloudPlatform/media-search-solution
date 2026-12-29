@@ -41,10 +41,10 @@ func TestTrimClipLeadIn(t *testing.T) {
 		want    common.GenerateContentConfig
 	}{
 		{
-			name:    "trims keyframe lead-in on segment clip",
+			name:    "advances StartOffsetMs past keyframe lead-in while preserving TimeOriginMs",
 			req:     common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 0, EndOffsetMs: 5501, TimeOriginMs: 9499},
 			startMs: 10000,
-			want:    common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 501, EndOffsetMs: 5501, TimeOriginMs: 10000},
+			want:    common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 501, EndOffsetMs: 5501, TimeOriginMs: 9499},
 		},
 		{
 			name:    "no-op when clip starts exactly on segment start",
@@ -89,17 +89,18 @@ func TestTrimClipLeadIn(t *testing.T) {
 	// Nil receiver must not panic.
 	trimClipLeadIn(nil, 10000)
 
-	// After trimming, relative shot-list timestamps start at 0.00 s.
+	// After trimming, TimeOriginMs stays at the clip's keyframe (9499 ms) so
+	// clip-relative shot times match Gemini's file-start clock (clips.go).
 	req := common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 0, EndOffsetMs: 5501, TimeOriginMs: 9499}
 	trimClipLeadIn(&req, 10000)
 	block := formatShotListPromptBlock([]Shot{{Index: 1, StartMs: 10000, EndMs: 12450}}, req.TimeOriginMs)
-	if !strings.Contains(block, "shot 1: 0.00-2.45 s") {
-		t.Errorf("expected trimmed shot list to start at 0.00 s, got:\n%s", block)
+	if !strings.Contains(block, "shot 1: 0.50-2.95 s") {
+		t.Errorf("expected shot list to stay anchored at clip keyframe (0.50-2.95 s), got:\n%s", block)
 	}
 
 	t.Run("trimClipLeadInIfEnabled gates on shotDescribeEnabled", func(t *testing.T) {
 		base := common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 0, EndOffsetMs: 5501, TimeOriginMs: 9499}
-		trimmed := common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 501, EndOffsetMs: 5501, TimeOriginMs: 10000}
+		trimmed := common.GenerateContentConfig{FileURI: clipURI, StartOffsetMs: 501, EndOffsetMs: 5501, TimeOriginMs: 9499}
 		cases := []struct {
 			name string
 			cfg  *cloud.Config
@@ -177,6 +178,8 @@ func TestFormatShotListPromptBlock(t *testing.T) {
 		"EXACTLY 2 entries",
 		"1 through 2",
 		"inferred_names",
+		"supplied context",
+		"outside background knowledge",
 		"Strict names rule",
 		"off-screen",
 		"missed_transitions",
@@ -693,7 +696,7 @@ func TestMergeAndApplySegmentShots(t *testing.T) {
 	}
 }
 
-func TestNormalizeDescribeModeAndEscalation(t *testing.T) {
+func TestNormalizeDescribeMode(t *testing.T) {
 	for _, tc := range []struct {
 		in      string
 		want    string
@@ -709,23 +712,31 @@ func TestNormalizeDescribeModeAndEscalation(t *testing.T) {
 			t.Errorf("normalizeDescribeMode(%q) = (%q, %v), want (%q, err=%v)", tc.in, got, err, tc.want, tc.wantErr)
 		}
 	}
-	for _, tc := range []struct {
-		in      string
-		want    string
-		wantErr bool
-	}{
-		{"", "off", false},
-		{"off", "off", false},
-		{"flagged", "flagged", false},
-		{"all", "", true},
-	} {
-		got, err := normalizeDescribeEscalation(tc.in)
-		if (err != nil) != tc.wantErr || got != tc.want {
-			t.Errorf("normalizeDescribeEscalation(%q) = (%q, %v), want (%q, err=%v)", tc.in, got, err, tc.want, tc.wantErr)
-		}
-	}
 	if describeChunkSize(0) != 10 || describeChunkSize(-3) != 10 || describeChunkSize(7) != 7 {
 		t.Errorf("describeChunkSize defaults mismatch")
+	}
+}
+
+func TestShotSpokenExcerpt(t *testing.T) {
+	// Long utterance spanning three 2-second shots attaches only to the middle shot (midpoint 3000 ms).
+	utts := []Utterance{
+		{StartMs: 0, EndMs: 6000, Text: "Long narration across rapid cuts."},
+		{StartMs: 2200, EndMs: 2600, Text: "   "}, // whitespace skipped
+	}
+	if got := shotSpokenExcerpt(utts, 0, 2000); got != "" {
+		t.Errorf("shot 1 got %q, want empty", got)
+	}
+	if got := shotSpokenExcerpt(utts, 2000, 4000); got != "Long narration across rapid cuts." {
+		t.Errorf("shot 2 got %q, want full utterance", got)
+	}
+	if got := shotSpokenExcerpt(utts, 4000, 6000); got != "" {
+		t.Errorf("shot 3 got %q, want empty", got)
+	}
+	// Multi-byte UTF-8 rune truncation stays valid UTF-8 and ends with "...".
+	longText := strings.Repeat("é", maxShotSpokenRunes+10)
+	got := shotSpokenExcerpt([]Utterance{{StartMs: 100, EndMs: 500, Text: longText}}, 0, 1000)
+	if !strings.HasSuffix(got, "...") || len([]rune(got)) != maxShotSpokenRunes+3 {
+		t.Errorf("truncated len(runes) = %d, suffix ok = %v", len([]rune(got)), strings.HasSuffix(got, "..."))
 	}
 }
 
@@ -788,7 +799,7 @@ func TestBuildShotChunkParts(t *testing.T) {
 			return nil, errors.New("eof")
 		}
 	}
-	parts, nearBlack, expected := buildShotChunkParts(context.Background(), chunk, shotDescribeOptions{
+	parts, nearBlack, expected, err := buildShotChunkParts(context.Background(), chunk, shotDescribeOptions{
 		seq:           3,
 		startLabel:    "00:00:00",
 		endLabel:      "00:00:02",
@@ -799,6 +810,9 @@ func TestBuildShotChunkParts(t *testing.T) {
 		maxFrames:     6,
 		extractFrame:  extract,
 	})
+	if err != nil {
+		t.Fatalf("buildShotChunkParts: %v", err)
+	}
 	if !slices.Equal(expected, []int{1, 2, 3}) {
 		t.Fatalf("expected = %v, want [1 2 3]", expected)
 	}
@@ -818,6 +832,8 @@ func TestBuildShotChunkParts(t *testing.T) {
 	if !strings.Contains(parts[0].Text, "segment 3") ||
 		!strings.Contains(parts[0].Text, "A brief confrontation.") ||
 		!strings.Contains(parts[0].Text, "inferred_names") ||
+		!strings.Contains(parts[0].Text, "supplied context") ||
+		!strings.Contains(parts[0].Text, "outside background knowledge") ||
 		!strings.Contains(parts[0].Text, "needs_closer_look") ||
 		!strings.Contains(parts[0].Text, "person, character, creature, or franchise") ||
 		!strings.Contains(parts[0].Text, "a giant reptilian monster") {
@@ -907,9 +923,9 @@ func TestDescribeSegmentShots(t *testing.T) {
 		}
 		var stats shotDescStats
 		var chunkSizes []int
-		desc := describeSegmentShots(context.Background(), shots, shotDescribeOptions{
+		desc, err := describeSegmentShots(context.Background(), shots, shotDescribeOptions{
 			seq:       2,
-			originMs:  5000,
+			originMs:  0,
 			mediaPath: "/mnt/b/v.mp4",
 			chunkSize: 10,
 			stats:     &stats,
@@ -936,11 +952,14 @@ func TestDescribeSegmentShots(t *testing.T) {
 				return makeChunkJSON(idxs, "Shot", `,"near_black":true`), nil
 			},
 		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if !slices.Equal(chunkSizes, []int{10, 10, 5}) {
 			t.Fatalf("chunkSizes = %v, want [10 10 5]", chunkSizes)
 		}
-		if desc == nil || len(desc.Shots) != 25 || desc.TimeOriginMs != 5000 {
-			t.Fatalf("desc = %+v, want 25 shots with origin 5000", desc)
+		if desc == nil || len(desc.Shots) != 25 || desc.TimeOriginMs != 0 {
+			t.Fatalf("desc = %+v, want 25 shots with origin 0", desc)
 		}
 		if !desc.Shots[0].NearBlack || desc.Shots[1].NearBlack {
 			t.Errorf("NearBlack not set deterministically: shot1=%v shot2=%v", desc.Shots[0].NearBlack, desc.Shots[1].NearBlack)
@@ -954,7 +973,7 @@ func TestDescribeSegmentShots(t *testing.T) {
 		shots := []Shot{{Index: 1, StartMs: 0, EndMs: 200}}
 		var stats shotDescStats
 		calls := 0
-		desc := describeSegmentShots(context.Background(), shots, shotDescribeOptions{
+		desc, err := describeSegmentShots(context.Background(), shots, shotDescribeOptions{
 			seq:       1,
 			mediaPath: "/mnt/b/v.mp4",
 			stats:     &stats,
@@ -969,8 +988,8 @@ func TestDescribeSegmentShots(t *testing.T) {
 				return makeChunkJSON([]int{1}, "Recovered", ""), nil
 			},
 		})
-		if calls != 2 || desc == nil || len(desc.Shots) != 1 || desc.Shots[0].Description != "Recovered 1" {
-			t.Fatalf("calls=%d desc=%+v", calls, desc)
+		if err != nil || calls != 2 || desc == nil || len(desc.Shots) != 1 || desc.Shots[0].Description != "Recovered 1" {
+			t.Fatalf("err=%v calls=%d desc=%+v", err, calls, desc)
 		}
 		if stats.retried.Load() != 1 || stats.mismatch.Load() != 0 {
 			t.Errorf("stats = %s", &stats)
@@ -981,7 +1000,7 @@ func TestDescribeSegmentShots(t *testing.T) {
 		shots := []Shot{{Index: 11, StartMs: 0, EndMs: 200}, {Index: 12, StartMs: 200, EndMs: 400}}
 		var stats shotDescStats
 		calls := 0
-		desc := describeSegmentShots(context.Background(), shots, shotDescribeOptions{
+		desc, err := describeSegmentShots(context.Background(), shots, shotDescribeOptions{
 			seq:       1,
 			mediaPath: "/mnt/b/v.mp4",
 			stats:     &stats,
@@ -1000,8 +1019,8 @@ func TestDescribeSegmentShots(t *testing.T) {
 				return makeChunkJSON([]int{11, 12}, "Fixed", ""), nil
 			},
 		})
-		if calls != 2 || desc == nil || len(desc.Shots) != 2 {
-			t.Fatalf("calls=%d desc=%+v", calls, desc)
+		if err != nil || calls != 2 || desc == nil || len(desc.Shots) != 2 {
+			t.Fatalf("err=%v calls=%d desc=%+v", err, calls, desc)
 		}
 		if stats.retried.Load() != 1 || stats.mismatch.Load() != 0 {
 			t.Errorf("stats = %s", &stats)
@@ -1015,7 +1034,7 @@ func TestDescribeSegmentShots(t *testing.T) {
 			{Index: 3, StartMs: 400, EndMs: 600},
 		}
 		var stats shotDescStats
-		desc := describeSegmentShots(context.Background(), shots, shotDescribeOptions{
+		desc, err := describeSegmentShots(context.Background(), shots, shotDescribeOptions{
 			seq:       1,
 			mediaPath: "/mnt/b/v.mp4",
 			chunkSize: 1,
@@ -1035,8 +1054,8 @@ func TestDescribeSegmentShots(t *testing.T) {
 				}
 			},
 		})
-		if desc == nil || len(desc.Shots) != 2 || desc.Shots[0].Index != 1 || desc.Shots[1].Index != 3 {
-			t.Fatalf("desc = %+v, want shots 1 and 3", desc)
+		if err != nil || desc == nil || len(desc.Shots) != 2 || desc.Shots[0].Index != 1 || desc.Shots[1].Index != 3 {
+			t.Fatalf("err=%v desc = %+v, want shots 1 and 3", err, desc)
 		}
 		if stats.mismatch.Load() != 1 || stats.retried.Load() != 1 {
 			t.Errorf("stats = %s, want 1 mismatch and 1 retry", &stats)
@@ -1049,7 +1068,7 @@ func TestDescribeSegmentShots(t *testing.T) {
 		extractCalls := 0
 		genCalls := 0
 		shots := []Shot{{Index: 1, StartMs: 0, EndMs: 500}, {Index: 2, StartMs: 500, EndMs: 1000}}
-		desc := describeSegmentShots(ctx, shots, shotDescribeOptions{
+		desc, err := describeSegmentShots(ctx, shots, shotDescribeOptions{
 			seq:       1,
 			mediaPath: "/mnt/b/v.mp4",
 			chunkSize: 1,
@@ -1062,20 +1081,20 @@ func TestDescribeSegmentShots(t *testing.T) {
 				return "", nil
 			},
 		})
-		if desc != nil || extractCalls != 0 || genCalls != 0 {
-			t.Errorf("got desc=%v extractCalls=%d genCalls=%d; want nil, 0, 0", desc, extractCalls, genCalls)
+		if !errors.Is(err, context.Canceled) || desc != nil || extractCalls != 0 || genCalls != 0 {
+			t.Errorf("got desc=%v err=%v extractCalls=%d genCalls=%d; want nil, Canceled, 0, 0", desc, err, extractCalls, genCalls)
 		}
 	})
 
-	t.Run("context cancelled mid-chunk stops remaining frame extractions and model calls", func(t *testing.T) {
+	t.Run("context cancelled mid-chunk stops remaining frame extractions and returns error", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		extractCalls := 0
 		genCalls := 0
 		shots := []Shot{{Index: 1, StartMs: 0, EndMs: 500}, {Index: 2, StartMs: 500, EndMs: 1000}, {Index: 3, StartMs: 1000, EndMs: 1500}}
-		desc := describeSegmentShots(ctx, shots, shotDescribeOptions{
+		desc, err := describeSegmentShots(ctx, shots, shotDescribeOptions{
 			seq:        1,
 			mediaPath:  "/mnt/b/v.mp4",
-			framesMode: "mid",
+			framesMode: describeFramesMiddle,
 			chunkSize:  2,
 			extractFrame: func(context.Context, string, int64) ([]byte, error) {
 				extractCalls++
@@ -1087,8 +1106,31 @@ func TestDescribeSegmentShots(t *testing.T) {
 				return makeChunkJSON([]int{1, 2}, "OK", ""), nil
 			},
 		})
-		if desc != nil || extractCalls != 1 || genCalls != 0 {
-			t.Errorf("got desc=%v extractCalls=%d genCalls=%d; want nil, 1, 0", desc, extractCalls, genCalls)
+		if !errors.Is(err, context.Canceled) || desc != nil || extractCalls != 1 || genCalls != 0 {
+			t.Errorf("got desc=%v err=%v extractCalls=%d genCalls=%d; want nil, Canceled, 1, 0", desc, err, extractCalls, genCalls)
+		}
+	})
+
+	t.Run("context cancelled after first chunk succeeds returns error without partial result", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		genCalls := 0
+		shots := []Shot{{Index: 1, StartMs: 0, EndMs: 200}, {Index: 2, StartMs: 200, EndMs: 400}}
+		desc, err := describeSegmentShots(ctx, shots, shotDescribeOptions{
+			seq:        1,
+			mediaPath:  "/mnt/b/v.mp4",
+			framesMode: describeFramesMiddle,
+			chunkSize:  1,
+			extractFrame: func(context.Context, string, int64) ([]byte, error) {
+				return brightJPEG, nil
+			},
+			generate: func([]*genai.Part) (string, error) {
+				genCalls++
+				cancel()
+				return makeChunkJSON([]int{1}, "OK", ""), nil
+			},
+		})
+		if !errors.Is(err, context.Canceled) || desc != nil || genCalls != 1 {
+			t.Errorf("got desc=%v err=%v genCalls=%d; want nil, Canceled, 1", desc, err, genCalls)
 		}
 	})
 }
@@ -1106,7 +1148,6 @@ func TestRunSegmentShotDescriptionModes(t *testing.T) {
 		chunkCalled := false
 		compact, desc, err := runSegmentShotDescription(context.Background(), segmentShotModeConfig{
 			seq:        1,
-			startMs:    1000,
 			originMs:   1000,
 			basePrompt: "BASE",
 			segShots:   segShots,
@@ -1132,13 +1173,12 @@ func TestRunSegmentShotDescriptionModes(t *testing.T) {
 		}
 	})
 
-	t.Run("default frames mode decouples Pass 1 and Pass 2", func(t *testing.T) {
+	t.Run("default frames mode decouples Pass 1 and Pass 2 with TimeOriginMs=0", func(t *testing.T) {
 		var pass1WithShots bool
 		var pass1Prompt string
 		var pass2Preamble string
 		compact, desc, err := runSegmentShotDescription(context.Background(), segmentShotModeConfig{
 			seq:        1,
-			startMs:    1000,
 			startLabel: "00:00:01",
 			endLabel:   "00:00:02",
 			originMs:   1000,
@@ -1166,8 +1206,28 @@ func TestRunSegmentShotDescriptionModes(t *testing.T) {
 		if !strings.Contains(pass2Preamble, "Pass 1 script") {
 			t.Errorf("Pass 2 preamble missing Pass 1 script:\n%s", pass2Preamble)
 		}
-		if !strings.Contains(compact, "Pass 1 script") || desc == nil || desc.Shots[0].Description != "From frame 1" {
+		if !strings.Contains(compact, "Pass 1 script") || desc == nil || desc.TimeOriginMs != 0 || desc.Shots[0].Description != "From frame 1" {
 			t.Errorf("compact=%s desc=%+v", compact, desc)
+		}
+	})
+
+	t.Run("frames mode returns error when Pass 2 context is cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		compact, desc, err := runSegmentShotDescription(ctx, segmentShotModeConfig{
+			seq:        1,
+			basePrompt: "BASE",
+			segShots:   segShots,
+			shotsCfg:   cloud.Shots{DescribeMode: "frames"},
+			generateVideo: func(string, bool) (string, error) {
+				cancel()
+				return `{"sequence":1,"start":"00:00:01","end":"00:00:02","script":"OK"}`, nil
+			},
+			resolveMediaPath: func() (string, error) { return "/mnt/b/v.mp4", nil },
+			extractFrame:     func(context.Context, string, int64) ([]byte, error) { return brightJPEG, nil },
+			generateChunk:    func([]*genai.Part) (string, error) { return makeChunkJSON([]int{1}, "From frame", ""), nil },
+		})
+		if !errors.Is(err, context.Canceled) || compact != "" || desc != nil {
+			t.Errorf("got (%q, %v, %v), want (\"\", nil, Canceled)", compact, desc, err)
 		}
 	})
 
@@ -1177,7 +1237,6 @@ func TestRunSegmentShotDescriptionModes(t *testing.T) {
 		var pass2Preamble string
 		compact, desc, err := runSegmentShotDescription(context.Background(), segmentShotModeConfig{
 			seq:        1,
-			startMs:    1000,
 			basePrompt: "BASE",
 			segShots:   segShots,
 			shotsCfg:   cloud.Shots{DescribeMode: "frames"},
@@ -1249,7 +1308,6 @@ func TestRunSegmentShotDescriptionModes(t *testing.T) {
 		for _, cfg := range []cloud.Shots{
 			{DescribeMode: "bogus"},
 			{DescribeFrames: "bogus"},
-			{DescribeEscalation: "bogus"},
 			{DescribeMediaResolution: "bogus"},
 			{DescribeThinkingLevel: "minimal"},
 		} {

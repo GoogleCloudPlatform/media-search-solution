@@ -207,9 +207,10 @@ type Shots struct {
 	// frame-anchored shot description calls: "low" (default when empty),
 	// "medium", "high", or "default" (leaves the configured model default unset).
 	DescribeThinkingLevel string `toml:"describe_thinking_level"`
-	// DescribeEscalation controls optional follow-up escalation of flagged
-	// shots: "off" (default when empty) or "flagged".
-	DescribeEscalation string `toml:"describe_escalation"`
+	// ExposeInferredNames controls whether the API returns Shot.InferredNames
+	// in media and segment responses. Defaults to false (omitted from API
+	// responses unless explicitly enabled).
+	ExposeInferredNames bool `toml:"expose_inferred_names"`
 	// DropRepeatedFrames has the cut pass also score the frames left after
 	// dropping single repeated frames (24 fps film in 29.97 fps video repeats
 	// one frame in five), and cuts shots on those scores. Unset means true.

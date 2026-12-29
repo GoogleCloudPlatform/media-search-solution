@@ -224,11 +224,12 @@ func TestApplyGenerateContentOptionsDoesNotMutateBase(t *testing.T) {
 	}
 	if got.ThinkingConfig.ThinkingLevel != genai.ThinkingLevelLow ||
 		got.ThinkingConfig.IncludeThoughts ||
-		got.ThinkingConfig.ThinkingBudget == nil || *got.ThinkingConfig.ThinkingBudget != 256 {
-		t.Errorf("got.ThinkingConfig = %+v", got.ThinkingConfig)
+		got.ThinkingConfig.ThinkingBudget != nil {
+		t.Errorf("got.ThinkingConfig = %+v, want ThinkingLevelLow with nil ThinkingBudget", got.ThinkingConfig)
 	}
-	if base.MediaResolution != genai.MediaResolutionHigh || baseTC.ThinkingLevel != genai.ThinkingLevelHigh {
-		t.Errorf("base mutated: media=%q thinking=%q", base.MediaResolution, baseTC.ThinkingLevel)
+	if base.MediaResolution != genai.MediaResolutionHigh || baseTC.ThinkingLevel != genai.ThinkingLevelHigh ||
+		baseTC.ThinkingBudget == nil || *baseTC.ThinkingBudget != 256 {
+		t.Errorf("base mutated: media=%q thinking=%+v", base.MediaResolution, baseTC)
 	}
 
 	// Nil base ThinkingConfig allocates a fresh one without setting IncludeThoughts.
@@ -277,11 +278,15 @@ func TestGenerateMultiModalResponseDeterministicBlocksNotRetried(t *testing.T) {
 		{"prompt SAFETY", &genai.GenerateContentResponse{PromptFeedback: &genai.GenerateContentResponsePromptFeedback{BlockReason: genai.BlockedReasonSafety}}},
 		{"prompt BLOCKLIST", &genai.GenerateContentResponse{PromptFeedback: &genai.GenerateContentResponsePromptFeedback{BlockReason: genai.BlockedReasonBlocklist}}},
 		{"prompt SPII", &genai.GenerateContentResponse{PromptFeedback: &genai.GenerateContentResponsePromptFeedback{BlockReason: genai.BlockedReason("SPII")}}},
+		{"prompt IMAGE_SAFETY", &genai.GenerateContentResponse{PromptFeedback: &genai.GenerateContentResponsePromptFeedback{BlockReason: genai.BlockedReason("IMAGE_SAFETY")}}},
 		{"candidate SAFETY", &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{FinishReason: genai.FinishReasonSafety}}}},
 		{"candidate RECITATION", &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{FinishReason: genai.FinishReasonRecitation}}}},
 		{"candidate BLOCKLIST", &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{FinishReason: genai.FinishReasonBlocklist}}}},
 		{"candidate PROHIBITED_CONTENT", &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{FinishReason: genai.FinishReasonProhibitedContent}}}},
 		{"candidate SPII", &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{FinishReason: genai.FinishReasonSPII}}}},
+		{"candidate IMAGE_SAFETY", &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{FinishReason: genai.FinishReason("IMAGE_SAFETY")}}}},
+		{"candidate IMAGE_PROHIBITED_CONTENT", &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{FinishReason: genai.FinishReason("IMAGE_PROHIBITED_CONTENT")}}}},
+		{"candidate IMAGE_RECITATION", &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{FinishReason: genai.FinishReason("IMAGE_RECITATION")}}}},
 		{"all candidates blocked", &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{FinishReason: genai.FinishReasonSafety}, {FinishReason: genai.FinishReasonRecitation}}}},
 	}
 	for _, tc := range blockCases {

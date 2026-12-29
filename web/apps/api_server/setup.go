@@ -96,9 +96,10 @@ func InitState(ctx context.Context) {
 	}
 
 	state.mediaService = &services.MediaService{
-		BigqueryClient: cloudClients.BiqQueryClient,
-		DatasetName:    datasetName,
-		MediaTable:     mediaTableName,
+		BigqueryClient:      cloudClients.BiqQueryClient,
+		DatasetName:         datasetName,
+		MediaTable:          mediaTableName,
+		ExposeInferredNames: config.Shots.ExposeInferredNames,
 	}
 
 	SetupListeners(config, cloudClients, cloud.NewTemplateService(config), ctx)

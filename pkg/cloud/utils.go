@@ -212,7 +212,8 @@ func isDeterministicBlock(resp *genai.GenerateContentResponse) bool {
 		case genai.BlockedReasonProhibitedContent,
 			genai.BlockedReasonSafety,
 			genai.BlockedReasonBlocklist,
-			genai.BlockedReason("SPII"):
+			genai.BlockedReason("SPII"),
+			genai.BlockedReason("IMAGE_SAFETY"):
 			return true
 		}
 	}
@@ -233,7 +234,10 @@ func isDeterministicBlockFinishReason(reason genai.FinishReason) bool {
 		genai.FinishReasonRecitation,
 		genai.FinishReasonBlocklist,
 		genai.FinishReasonProhibitedContent,
-		genai.FinishReasonSPII:
+		genai.FinishReasonSPII,
+		genai.FinishReason("IMAGE_SAFETY"),
+		genai.FinishReason("IMAGE_PROHIBITED_CONTENT"),
+		genai.FinishReason("IMAGE_RECITATION"):
 		return true
 	default:
 		return false

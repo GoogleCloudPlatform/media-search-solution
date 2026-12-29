@@ -70,6 +70,8 @@ func applyGenerateContentOptions(base *genai.GenerateContentConfig, opts *Genera
 			tc = *config.ThinkingConfig
 		}
 		tc.ThinkingLevel = opts.ThinkingLevel
+		// Vertex AI rejects requests that set both ThinkingLevel and ThinkingBudget.
+		tc.ThinkingBudget = nil
 		config.ThinkingConfig = &tc
 	}
 	return config
