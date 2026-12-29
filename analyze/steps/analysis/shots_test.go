@@ -106,6 +106,19 @@ func TestParseCutScores(t *testing.T) {
 	if got := parseCutScores(""); got == nil || len(got) != 0 {
 		t.Errorf("parseCutScores(empty file) = %#v, want an empty, non-nil list", got)
 	}
+	// Scientific notation, negative pre-roll PTS, and N/A headers.
+	edge := strings.Join([]string{
+		"frame:0 pts:1 pts_time:1e-05",
+		"lavfi.scene_score=0.25",
+		"frame:1 pts:-1 pts_time:-0.033367",
+		"lavfi.scene_score=0.40",
+		"frame:2 pts:2 pts_time:2.0",
+		"frame:3 pts:N/A pts_time:N/A",
+		"lavfi.scene_score=0.90",
+	}, "\n")
+	if got, want := parseCutScores(edge), []CutScore{{0, 0.25}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("parseCutScores(edge) = %v, want %v", got, want)
+	}
 }
 
 func TestCutArgs(t *testing.T) {
@@ -165,6 +178,14 @@ func TestShotsDefaults(t *testing.T) {
 	got = shotsDefaults(cloud.Shots{ScoreFloor: 0.5, CutThreshold: 0.2, MotionScore: 0.05}, cloud.Segmentation{SceneThreshold: "0.3"})
 	if got.ScoreFloor != 0.2 || got.MotionScore != 0.2 {
 		t.Errorf("shotsDefaults(floor 0.5, cut 0.2, motion 0.05): floor %v, motion %v; want 0.2, 0.2", got.ScoreFloor, got.MotionScore)
+	}
+	// Non-positive scene_threshold must not clamp ScoreFloor <= 0, and NewConfig defaults MotionGuard to true.
+	got = shotsDefaults(cloud.Shots{}, cloud.Segmentation{SceneThreshold: "0"})
+	if got.ScoreFloor != 0.08 {
+		t.Errorf("shotsDefaults(scene_threshold=0): ScoreFloor %v, want 0.08", got.ScoreFloor)
+	}
+	if !cloud.NewConfig().Shots.MotionGuard {
+		t.Errorf("NewConfig().Shots.MotionGuard = false, want true")
 	}
 }
 
@@ -314,27 +335,51 @@ var charadeTheatreDedup = []CutScore{
 
 func TestShotCutsKeepsSoftCuts(t *testing.T) {
 	fps25 := FrameRate{25, 1}
-	// Nothing else scores near the soft cuts, so the guard keeps them.
-	if got, want := shotCuts(charadeTheatreDedup, testShots(true), 0.3, fps25), []int64{6439760, 6441520, 6444680, 6447920}; !slices.Equal(got, want) {
-		t.Errorf("shotCuts(Charade theatre) = %v, want %v", got, want)
+	want := []int64{6439760, 6441520, 6444680, 6447920}
+	// Nothing else scores near the soft cuts, so the guard keeps them — and on
+	// raw scores where 6441480 scores 0.120025 before 6441520 (0.242686), the
+	// stronger peak within motionNearMs still wins.
+	if got := shotCuts(charadeTheatreDedup, testShots(true), 0.3, fps25); !slices.Equal(got, want) {
+		t.Errorf("shotCuts(Charade theatre dedup) = %v, want %v", got, want)
+	}
+	if got := shotCuts(charadeTheatre, testShots(true), 0.3, fps25); !slices.Equal(got, want) {
+		t.Errorf("shotCuts(Charade theatre raw) = %v, want %v", got, want)
 	}
 	// The snapping cuts (above 0.3) miss them.
-	if got, want := cutsAbove(charadeTheatre, 0.3), []int64{6439760, 6447920}; !slices.Equal(got, want) {
-		t.Errorf("cutsAbove(Charade theatre, 0.3) = %v, want %v", got, want)
+	if got, wantSnap := cutsAbove(charadeTheatre, 0.3), []int64{6439760, 6447920}; !slices.Equal(got, wantSnap) {
+		t.Errorf("cutsAbove(Charade theatre, 0.3) = %v, want %v", got, wantSnap)
 	}
 }
 
 func TestShotCutsRules(t *testing.T) {
 	frames := []CutScore{
-		{700000, 0.200}, {700040, 0.160}, // two frames of one cut: counted once
+		{700000, 0.200}, {700040, 0.160}, // two frames of one cut: stronger first frame kept
 		{705000, 0.110},                  // below the cut threshold
-		{709000, 0.350}, {709200, 0.180}, // a strong cut, then a frame 0.2 s later: one cut
+		{708700, 0.125}, {709000, 0.350}, {709200, 0.180}, // strong cut supersedes earlier weak cut within MinShotMs
 		{712000, 0.130}, {712100, 0.160}, {712200, 0.130}, {712300, 0.125}, // weak frames in motion: dropped
 		{715000, 0.125}, // a weak frame on its own: a cut
+		// Strong cut surrounded by >= 3 busy neighbours still survives the motion guard.
+		{720000, 0.150}, {720150, 0.150}, {720300, 0.350}, {720450, 0.150}, {720600, 0.150},
+		// Two-frame neighbouring cut (40 ms apart) counts as 1 event, not 2, so 730300 has only 2 neighbours (< 3) and stays.
+		{729800, 0.150}, {729840, 0.150}, {730300, 0.200}, {730800, 0.150},
 	}
 	got := shotCuts(frames, testShots(true), 0.3, FrameRate{})
-	if want := []int64{700000, 709000, 715000}; !slices.Equal(got, want) {
+	if want := []int64{700000, 709000, 715000, 720300, 729800, 730300, 730800}; !slices.Equal(got, want) {
 		t.Errorf("shotCuts() = %v, want %v", got, want)
+	}
+	// Exact motionNearMs (70 ms) and MotionWindowMs (500 ms) boundaries in busyFrame.
+	s := testShots(true)
+	near := []CutScore{{1000, 0.15}, {1070, 0.15}, {1200, 0.15}, {1500, 0.15}} // 1070 is <= 70 ms from 1000 (ignored) -> 2 neighbours
+	if busyFrame(near, 0, s) {
+		t.Errorf("busyFrame(70 ms neighbour) = true, want false")
+	}
+	far := []CutScore{{1000, 0.15}, {1071, 0.15}, {1200, 0.15}, {1501, 0.15}} // 1501 is > 500 ms away (ignored) -> 2 neighbours
+	if busyFrame(far, 0, s) {
+		t.Errorf("busyFrame(501 ms neighbour) = true, want false")
+	}
+	exact := []CutScore{{1000, 0.15}, {1071, 0.15}, {1200, 0.15}, {1500, 0.15}} // 1071, 1200, 1500 are 3 distinct events within 500 ms
+	if !busyFrame(exact, 0, s) {
+		t.Errorf("busyFrame(3 distinct events at 71/200/500 ms) = false, want true")
 	}
 }
 
@@ -379,6 +424,18 @@ func TestBuildShotList(t *testing.T) {
 				t.Errorf("segment %d: gap or overlap before shot %d", s.Sequence, s.Shots[i].Index)
 			}
 		}
+	}
+	// Short segment (< minShotMs), KindCutGap transition, and assembleShotList metadata.
+	short := buildShotList([]*model.TimeSpan{{StartMs: 0, EndMs: 300, Source: KindStart}, {StartMs: 300, EndMs: 2_000, Source: KindCutGap}}, []int64{150}, 500)
+	if len(short) != 2 || len(short[0].Shots) != 1 || short[0].Shots[0].TransitionOut != TransitionCut || short[1].Shots[0].TransitionIn != TransitionCut {
+		t.Errorf("buildShotList(short + KindCutGap) = %+v", short)
+	}
+	if len(buildShotList(nil, cuts, 500)) != 0 {
+		t.Errorf("buildShotList(nil) should be empty")
+	}
+	assembled := assembleShotList(CandidateData{CutsMs: []int64{3_000}}, spans[:1], FrameRate{25, 1}, cloud.Segmentation{SceneThreshold: "0.3"}, testShots(true))
+	if assembled.Settings.Frames != FramesSnapping || assembled.Settings.Scored || len(assembled.Segments[0].Shots) != 2 {
+		t.Errorf("assembleShotList(snapping fallback) = %+v", assembled)
 	}
 }
 
@@ -445,15 +502,19 @@ func TestDetectCutsDropsRepeatedFrames(t *testing.T) {
 }
 
 // cutTestFFmpeg points FFMPEG_PATH at an ffmpeg binary for the cut-pass test: the
-// environment's, then the repository's third_party build, then the PATH. It skips
-// the test when there is none, and returns the binary.
+// environment's, Bazel's copy_ffmpeg runfiles, the repository's third_party build,
+// then PATH. Under Bazel (TEST_SRCDIR set) a missing binary fails instead of skipping.
 func cutTestFFmpeg(t *testing.T) string {
 	t.Helper()
 	arch := runtime.GOARCH
 	if arch == "amd64" {
 		arch = "x86_64"
 	}
-	candidates := []string{os.Getenv("FFMPEG_PATH"), filepath.Join("..", "..", "..", "third_party", "ffmpeg", runtime.GOOS+"_"+arch, "ffmpeg")}
+	candidates := []string{
+		os.Getenv("FFMPEG_PATH"),
+		filepath.Join("..", "..", "..", "bin", "ffmpeg"),
+		filepath.Join("..", "..", "..", "third_party", "ffmpeg", runtime.GOOS+"_"+arch, "ffmpeg"),
+	}
 	if p, err := exec.LookPath("ffmpeg"); err == nil {
 		candidates = append(candidates, p)
 	}
@@ -470,6 +531,9 @@ func cutTestFFmpeg(t *testing.T) string {
 		}
 		t.Setenv("FFMPEG_PATH", p)
 		return p
+	}
+	if os.Getenv("TEST_SRCDIR") != "" {
+		t.Fatal("ffmpeg not found in Bazel runfiles (missing //:copy_ffmpeg data?)")
 	}
 	t.Skip("ffmpeg not found; set FFMPEG_PATH to run this test")
 	return ""

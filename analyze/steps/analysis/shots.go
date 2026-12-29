@@ -84,15 +84,11 @@ func shotsDefaults(s cloud.Shots, seg cloud.Segmentation) cloud.Shots {
 	if s.MotionScore <= 0 {
 		s.MotionScore = 0.12
 	}
-	if t, err := strconv.ParseFloat(seg.SceneThreshold, 64); err == nil && s.ScoreFloor > t {
-		s.ScoreFloor = t
+	if t, err := strconv.ParseFloat(seg.SceneThreshold, 64); err == nil && t > 0 {
+		s.ScoreFloor = min(s.ScoreFloor, t)
 	}
-	if s.ScoreFloor > s.CutThreshold {
-		s.ScoreFloor = s.CutThreshold
-	}
-	if s.MotionScore < s.ScoreFloor {
-		s.MotionScore = s.ScoreFloor // frames below the floor aren't stored, so the guard can't count them
-	}
+	s.ScoreFloor = min(s.ScoreFloor, s.CutThreshold)
+	s.MotionScore = max(s.MotionScore, s.ScoreFloor) // frames below the floor aren't stored, so the guard can't count them
 	return s
 }
 
@@ -144,13 +140,17 @@ func parseCutScores(text string) []CutScore {
 	out := []CutScore{}
 	t, haveT := 0.0, false
 	for _, line := range strings.Split(text, "\n") {
-		if m := ptsRe.FindStringSubmatch(line); m != nil {
-			v, err := strconv.ParseFloat(m[1], 64)
-			t, haveT = v, err == nil
+		if strings.Contains(line, "pts_time:") {
+			haveT = false
+			if m := ptsRe.FindStringSubmatch(line); m != nil {
+				if v, err := strconv.ParseFloat(m[1], 64); err == nil && v >= 0 {
+					t, haveT = v, true
+				}
+			}
 			continue
 		}
-		if i := strings.Index(line, "lavfi.scene_score="); i >= 0 && haveT {
-			if v, err := strconv.ParseFloat(strings.TrimSpace(line[i+len("lavfi.scene_score="):]), 64); err == nil {
+		if _, after, ok := strings.Cut(line, "lavfi.scene_score="); ok && haveT {
+			if v, err := strconv.ParseFloat(strings.TrimSpace(after), 64); err == nil {
 				out = append(out, CutScore{Ms: int64(math.Round(t * 1000)), Score: v})
 			}
 			haveT = false
@@ -174,39 +174,45 @@ func cutsAbove(frames []CutScore, threshold float64) []int64 {
 
 // shotCuts picks the shot cuts from the scored frames: every frame scoring at
 // least s.CutThreshold, minus the weak ones the motion guard drops, with a cut
-// less than s.MinShotMs after the previous one counted as the same cut. Frames
-// scoring at least strong (segmentation.scene_threshold) are always cuts.
-// Times are quantized to frame starts, like segment boundaries.
+// less than s.MinShotMs after the previous one counted as the same cut (preferring
+// the stronger frame within motionNearMs, or letting a strong cut supersede an
+// earlier weak one). Frames scoring at least strong (segmentation.scene_threshold)
+// are always cuts. Times are quantized to frame starts, like segment boundaries.
 func shotCuts(frames []CutScore, s cloud.Shots, strong float64, fps FrameRate) []int64 {
 	sorted := append([]CutScore(nil), frames...)
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Ms < sorted[j].Ms })
 	var out []int64
+	var lastScore float64
 	for i, f := range sorted {
-		if f.Score < s.CutThreshold {
-			continue
-		}
-		if f.Score < strong && s.MotionGuard && busyFrame(sorted, i, s) {
+		if f.Score < s.CutThreshold || (f.Score < strong && s.MotionGuard && busyFrame(sorted, i, s)) {
 			continue
 		}
 		ms := fps.quantize(f.Ms)
 		if n := len(out); n > 0 && ms-out[n-1] < int64(s.MinShotMs) {
+			if (ms-out[n-1] <= motionNearMs && f.Score > lastScore) || (lastScore < strong && f.Score >= strong) {
+				out[n-1], lastScore = ms, f.Score
+			}
 			continue
 		}
-		out = append(out, ms)
+		out, lastScore = append(out, ms), f.Score
 	}
 	return out
 }
 
-// busyFrame reports whether frame i has s.MotionNeighbours or more other frames
-// within s.MotionWindowMs either side scoring s.MotionScore or more, ignoring
-// frames within motionNearMs (the same cut). frames must be sorted by time.
+// busyFrame reports whether frame i has s.MotionNeighbours or more distinct
+// neighbouring events (separated by > motionNearMs) within s.MotionWindowMs
+// either side scoring s.MotionScore or more, ignoring frames within motionNearMs
+// of frame i (the same cut). frames must be sorted by time.
 func busyFrame(frames []CutScore, i int, s cloud.Shots) bool {
 	t, w := frames[i].Ms, int64(s.MotionWindowMs)
 	lo := sort.Search(len(frames), func(k int) bool { return frames[k].Ms >= t-w })
-	n := 0
+	n, lastMs := 0, int64(math.MinInt64)
 	for k := lo; k < len(frames) && frames[k].Ms <= t+w; k++ {
 		if k != i && abs64(frames[k].Ms-t) > motionNearMs && frames[k].Score >= s.MotionScore {
-			n++
+			if lastMs == math.MinInt64 || frames[k].Ms-lastMs > motionNearMs {
+				n++
+				lastMs = frames[k].Ms
+			}
 		}
 	}
 	return n >= s.MotionNeighbours

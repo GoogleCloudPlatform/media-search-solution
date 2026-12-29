@@ -56,19 +56,35 @@ type ShotSettings struct {
 
 func get_shot_list(genaiRunConfig *common.GenaiRunConfig) {
 	cfg := &genaiRunConfig.BasicRunConfig
+	step := common.NewBasicStepConfig(cfg, common.SHOT_LIST_STEP, nil)
+	if step.StepCompleted() {
+		log.Printf("Step %s already completed for %s/%s, skipping step", common.SHOT_LIST_STEP, cfg.InputBucket, cfg.InputFile)
+		return
+	}
 	seg := segmentationDefaults(genaiRunConfig.CloudConfig.Segmentation)
 	shots := shotsDefaults(genaiRunConfig.CloudConfig.Shots, seg)
-	step := common.NewBasicStepConfig(cfg, common.SHOT_LIST_STEP, func() (string, error) {
-		out, err := buildAndWriteShotList(cfg, seg, shots)
-		if err != nil {
-			// Nothing depends on the shot list yet, so a failure must not stop the analysis.
-			log.Printf("Warning: shot list for %s: %v", cfg.InputFile, err)
-			b, _ := json.Marshal(map[string]string{"error": err.Error()})
-			return string(b), nil
-		}
-		return out, nil
-	})
+	out, err := buildAndWriteShotList(cfg, seg, shots)
+	if err != nil {
+		// Nothing depends on the shot list yet: log and continue without marking
+		// the step completed so a task retry can try again.
+		log.Printf("Warning: shot list for %s: %v", cfg.InputFile, err)
+		return
+	}
+	step.StepLogic = func() (string, error) { return out, nil }
 	step.RunStep()
+}
+
+func assembleShotList(cand CandidateData, spans []*model.TimeSpan, fps FrameRate, seg cloud.Segmentation, shots cloud.Shots) ShotList {
+	strong, _ := strconv.ParseFloat(seg.SceneThreshold, 64)
+	frames, source := shotFrames(cand, dropRepeatedFrames(shots))
+	return ShotList{
+		Settings: ShotSettings{
+			Frames: source, CutThreshold: shots.CutThreshold, StrongThreshold: strong, MinShotMs: shots.MinShotMs,
+			MotionGuard: shots.MotionGuard, MotionNeighbours: shots.MotionNeighbours,
+			MotionWindowMs: shots.MotionWindowMs, MotionScore: shots.MotionScore, Scored: source != FramesSnapping,
+		},
+		Segments: buildShotList(spans, shotCuts(frames, shots, strong, fps), int64(shots.MinShotMs)),
+	}
 }
 
 func buildAndWriteShotList(cfg *common.BasicRunConfig, seg cloud.Segmentation, shots cloud.Shots) (string, error) {
@@ -84,21 +100,14 @@ func buildAndWriteShotList(cfg *common.BasicRunConfig, seg cloud.Segmentation, s
 	if err := json.Unmarshal([]byte(raw), &summary); err != nil {
 		return "", fmt.Errorf("read %s output: %w", common.CONTENT_SUMMARY_STEP, err)
 	}
+	if len(summary.SegmentTimeStamps) > 0 && summary.SegmentTimeStamps[0].EndMs <= 0 {
+		return `{"skipped":"segments have no millisecond times"}`, nil
+	}
 	var cand CandidateData
 	if err := readDerived(cfg, derivedObject("boundaries", cfg), &cand); err != nil {
 		return "", fmt.Errorf("read boundary candidates: %w", err)
 	}
-	strong, _ := strconv.ParseFloat(seg.SceneThreshold, 64)
-	frames, source := shotFrames(cand, dropRepeatedFrames(shots))
-	cuts := shotCuts(frames, shots, strong, probe.fps())
-	list := ShotList{
-		Settings: ShotSettings{
-			Frames: source, CutThreshold: shots.CutThreshold, StrongThreshold: strong, MinShotMs: shots.MinShotMs,
-			MotionGuard: shots.MotionGuard, MotionNeighbours: shots.MotionNeighbours,
-			MotionWindowMs: shots.MotionWindowMs, MotionScore: shots.MotionScore, Scored: source != FramesSnapping,
-		},
-		Segments: buildShotList(summary.SegmentTimeStamps, cuts, int64(shots.MinShotMs)),
-	}
+	list := assembleShotList(cand, summary.SegmentTimeStamps, probe.fps(), seg, shots)
 	uri, err := writeDerived(cfg, derivedObject("shots", cfg), list)
 	if err != nil {
 		return "", err
@@ -107,7 +116,7 @@ func buildAndWriteShotList(cfg *common.BasicRunConfig, seg cloud.Segmentation, s
 	for _, s := range list.Segments {
 		n += len(s.Shots)
 	}
-	log.Printf("Shot list: %d shots in %d segments (%s scores, cut threshold %g, motion guard %v)", n, len(list.Segments), source, shots.CutThreshold, shots.MotionGuard)
-	b, _ := json.Marshal(map[string]any{"uri": uri, "segments": len(list.Segments), "shots": n, "frames": source})
+	log.Printf("Shot list: %d shots in %d segments (%s scores, cut threshold %g, motion guard %v)", n, len(list.Segments), list.Settings.Frames, shots.CutThreshold, shots.MotionGuard)
+	b, _ := json.Marshal(map[string]any{"uri": uri, "segments": len(list.Segments), "shots": n, "frames": list.Settings.Frames})
 	return string(b), nil
 }

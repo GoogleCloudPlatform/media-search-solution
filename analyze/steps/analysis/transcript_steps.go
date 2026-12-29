@@ -116,8 +116,8 @@ const (
 const dedupFilter = "mpdecimate=max=1"
 
 // filterSafePath matches paths that can be written into a filter graph as they
-// are: : , ; [ ] ' \ and spaces are filter graph syntax.
-var filterSafePath = regexp.MustCompile(`^/[A-Za-z0-9/._-]+$`)
+// are: : , ; [ ] ' \ = and spaces are filter graph syntax.
+var filterSafePath = regexp.MustCompile(`^/[A-Za-z0-9/._+-]+$`)
 
 func ffprobePath() string { return common.Getenv("FFPROBE_PATH", "bin/ffprobe") }
 func ffmpegPath() string  { return common.Getenv("FFMPEG_PATH", "bin/ffmpeg") }
@@ -241,7 +241,7 @@ func loadProbe(cfg *common.BasicRunConfig) (MediaProbe, error) {
 // ---- ims_boundary_candidates ----
 
 var (
-	ptsRe          = regexp.MustCompile(`pts_time:([0-9.]+)`)
+	ptsRe          = regexp.MustCompile(`pts_time:(-?[0-9.eE+-]+)`)
 	silenceStartRe = regexp.MustCompile(`silence_start: (-?[0-9.eE+-]+)`)
 	silenceEndRe   = regexp.MustCompile(`silence_end: (-?[0-9.eE+-]+)`)
 )

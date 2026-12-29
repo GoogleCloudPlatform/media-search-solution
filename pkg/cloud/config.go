@@ -171,7 +171,8 @@ type Shots struct {
 	MinShotMs    int     `toml:"min_shot_ms"`   // A cut closer than this to the previous one (or a segment edge) is dropped.
 	// MotionGuard drops a cut scoring below segmentation.scene_threshold when
 	// MotionNeighbours or more other frames within MotionWindowMs either side
-	// score MotionScore or more: fast camera movement, not a cut.
+	// score MotionScore or more: fast camera movement, not a cut. NewConfig
+	// defaults it to true.
 	MotionGuard      bool    `toml:"motion_guard"`
 	MotionNeighbours int     `toml:"motion_neighbours"`
 	MotionWindowMs   int     `toml:"motion_window_ms"`
@@ -214,12 +215,13 @@ func (c *Config) Replace(newConfig *Config) {
 	c.Shots = newConfig.Shots
 }
 
-// NewConfig creates a new Config instance with initialized maps.
+// NewConfig creates a new Config instance with initialized maps and defaults.
 func NewConfig() *Config {
 	return &Config{
 		TopicSubscriptions: make(map[string]TopicSubscription),
 		EmbeddingModels:    make(map[string]VertexAiEmbeddingModel),
 		AgentModels:        make(map[string]VertexAiLLMModel),
 		Categories:         make(map[string]Category),
+		Shots:              Shots{MotionGuard: true},
 	}
 }
