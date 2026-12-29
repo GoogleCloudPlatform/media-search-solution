@@ -144,12 +144,12 @@ func TestCutArgs(t *testing.T) {
 		},
 		{
 			"raw + thumbs", false, true,
-			`[0:v]scale=320:-2,split=2[r][t];[r]select=gte(scene\,0.08),metadata=print:file=/tmp/cuts-1/raw.txt[raw];[t]fps=8,scale=32:24,format=gray[thb]`,
+			`[0:v]scale=320:-2,split=2[r][t];[r]select=gte(scene\,0.08),metadata=print:file=/tmp/cuts-1/raw.txt[raw];[t]fps=8:start_time=0,scale=32:24,format=gray[thb]`,
 			[]string{"-v", "error", "-i", media, "-filter_complex", "", "-map", "[raw]", "-f", "null", "-", "-map", "[thb]", "-f", "rawvideo", thumb},
 		},
 		{
 			"dedup + thumbs", true, true,
-			`[0:v]scale=320:-2,split=3[r][d][t];[r]select=gte(scene\,0.08),metadata=print:file=/tmp/cuts-1/raw.txt[raw];[d]mpdecimate=max=1,select=gte(scene\,0.08),metadata=print:file=/tmp/cuts-1/dedup.txt[dedup];[t]fps=8,scale=32:24,format=gray[thb]`,
+			`[0:v]scale=320:-2,split=3[r][d][t];[r]select=gte(scene\,0.08),metadata=print:file=/tmp/cuts-1/raw.txt[raw];[d]mpdecimate=max=1,select=gte(scene\,0.08),metadata=print:file=/tmp/cuts-1/dedup.txt[dedup];[t]fps=8:start_time=0,scale=32:24,format=gray[thb]`,
 			[]string{"-v", "error", "-i", media, "-filter_complex", "", "-map", "[raw]", "-f", "null", "-", "-map", "[dedup]", "-f", "null", "-", "-map", "[thb]", "-f", "rawvideo", thumb},
 		},
 	}

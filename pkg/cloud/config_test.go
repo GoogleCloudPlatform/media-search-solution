@@ -83,4 +83,28 @@ func TestSegmentationSnapInsideSpeech(t *testing.T) {
 			t.Errorf("SnapInsideSpeech = %v, want false after LoadConfig overlay", cfg.Segmentation.SnapInsideSpeech)
 		}
 	})
+
+	t.Run("all transition snapping fields decode from TOML", func(t *testing.T) {
+		raw := `[segmentation]
+snap_transitions = true
+transition_snap_window_ms = 4500
+snap_inside_speech = true
+soft_cut_threshold = 0
+fade_min_ms = 250
+dissolve_residual_max = 0.22
+dissolve_across_min = 18.5
+`
+		cfg := NewConfig()
+		if _, err := toml.Decode(raw, cfg); err != nil {
+			t.Fatal(err)
+		}
+		s := cfg.Segmentation
+		if !s.SnapTransitions || s.TransitionSnapWindowMs != 4500 || s.SnapInsideSpeech == nil || !*s.SnapInsideSpeech ||
+			s.SoftCutThreshold != 0 || s.FadeMinMs != 250 || s.DissolveResidualMax != 0.22 || s.DissolveAcrossMin != 18.5 {
+			t.Errorf("decoded Segmentation = %+v", s)
+		}
+		if !cfg.Shots.MotionGuard {
+			t.Error("NewConfig().Shots.MotionGuard = false, want true")
+		}
+	})
 }

@@ -424,13 +424,10 @@ func detectCuts(path string, floor float64, dedup bool, trans *transitionOptions
 // exclusionCuts returns the timestamps of guarded strong and soft cuts used to
 // suppress duplicate gradual-transition hits within blendExcludeMs.
 func exclusionCuts(raw, dedup []CutScore, trans transitionOptions) []int64 {
-	cuts := cutsAbove(raw, trans.sceneThreshold)
-	frames, useDedup := raw, false
-	if dedup != nil {
-		frames, useDedup = dedup, true
-	}
-	minScore := max(softCutThreshold(trans.seg, useDedup), trans.shots.ScoreFloor)
-	for _, f := range guardedCuts(frames, minScore, trans.shots, trans.sceneThreshold) {
+	var cand CandidateData
+	cand.setCuts(raw, dedup, trans.sceneThreshold)
+	cuts := append([]int64(nil), cand.CutsMs...)
+	for _, f := range guardedSoftCuts(cand, trans.seg, trans.shots) {
 		cuts = append(cuts, f.Ms)
 	}
 	return cuts
@@ -441,11 +438,11 @@ func exclusionCuts(raw, dedup []CutScore, trans transitionOptions) []int64 {
 // rawFile in metadata=print's format. When dedupFile isn't empty, a [dedup]
 // branch does the same after dedupFilter, so each frame it keeps is scored
 // against the previous frame kept. When snapTransitions is true, a [thb] branch
-// emits 8 fps 32x24 grayscale frames for fade and gradual-transition detection.
-// The files must match filterSafePath.
+// emits 8 fps 32x24 grayscale frames anchored at start_time=0 for fade and
+// gradual-transition detection. The files must match filterSafePath.
 func cutGraph(floor float64, rawFile, dedupFile string, snapTransitions bool) string {
 	sel := fmt.Sprintf(`select=gte(scene\,%s)`, strconv.FormatFloat(floor, 'f', -1, 64))
-	thumb := fmt.Sprintf("fps=%d,scale=%d:%d,format=gray[thb]", thumbFPS, thumbWidth, thumbHeight)
+	thumb := fmt.Sprintf("fps=%d:start_time=0,scale=%d:%d,format=gray[thb]", thumbFPS, thumbWidth, thumbHeight)
 	switch {
 	case dedupFile == "" && !snapTransitions:
 		return fmt.Sprintf("[0:v]scale=320:-2,%s,metadata=print:file=%s[raw]", sel, rawFile)

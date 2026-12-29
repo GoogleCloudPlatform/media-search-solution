@@ -67,15 +67,15 @@ func isTransitionKind(kind string) bool { return tierPriority(kind) == 0 }
 
 // tiePriority ranks candidates within the same tier for 500 ms collapse and
 // equal-distance ties (smaller wins). The speech offset ensures +gap beats
-// plain of the same kind and any outside-speech transition beats an
-// inside-speech transition (+speech).
+// plain of the same kind, soft_cut beats fade+gap/dissolve+gap on tie, and any
+// outside-speech transition beats an inside-speech transition (+speech).
 func tiePriority(kind string) int {
 	offset := 1
 	switch {
 	case strings.HasSuffix(kind, suffixGap):
 		offset = 0
 	case strings.HasSuffix(kind, suffixSpeech):
-		offset = 5
+		offset = 10
 	}
 	switch baseKind(kind) {
 	case KindCut:
@@ -83,7 +83,7 @@ func tiePriority(kind string) int {
 	case KindSoftCut:
 		return 2 + offset
 	case KindFade, KindDissolve:
-		return 3 + offset
+		return 4 + offset
 	default:
 		return 10 + offset
 	}
@@ -121,8 +121,10 @@ func (f FrameRate) quantize(ms int64) int64 {
 // transition emit their midpoint as KindGap. Points within 500 ms of each other
 // collapse to the best kind. Candidates within 1 s of either end are dropped.
 func buildCandidates(transitions []Candidate, silences []Interval, utts []Utterance, minGapMs, durationMs int64, fps FrameRate, allowInSpeech, promoteAllInPause bool) []Candidate {
+	sortedTrans := append([]Candidate(nil), transitions...)
+	sort.SliceStable(sortedTrans, func(i, j int) bool { return sortedTrans[i].Ms < sortedTrans[j].Ms })
 	var raw []Candidate
-	for _, t := range transitions {
+	for _, t := range sortedTrans {
 		base := baseKind(t.Kind)
 		if insideUtterance(t.Ms, utts, 100) {
 			if allowInSpeech {
@@ -138,13 +140,12 @@ func buildCandidates(transitions []Candidate, silences []Interval, utts []Uttera
 			continue
 		}
 		found := false
-		for _, t := range transitions {
-			if t.Ms >= a.EndMs && t.Ms <= b.StartMs {
-				raw = append(raw, Candidate{t.Ms, kindInGap(t.Kind)})
-				found = true
-				if !promoteAllInPause {
-					break
-				}
+		lo := sort.Search(len(sortedTrans), func(k int) bool { return sortedTrans[k].Ms >= a.EndMs })
+		for k := lo; k < len(sortedTrans) && sortedTrans[k].Ms <= b.StartMs; k++ {
+			raw = append(raw, Candidate{sortedTrans[k].Ms, kindInGap(sortedTrans[k].Kind)})
+			found = true
+			if !promoteAllInPause {
+				break
 			}
 		}
 		if !found {

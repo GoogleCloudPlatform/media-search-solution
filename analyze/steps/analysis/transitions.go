@@ -130,6 +130,9 @@ func isWhiteFrame(frame []byte) bool {
 }
 
 func isExtremeFrame(frame []byte) bool {
+	if len(frame) == 0 {
+		return false
+	}
 	var black, white, sum int
 	for _, v := range frame {
 		if v <= fadeBlackMax {
@@ -257,6 +260,7 @@ func detectGradualTransitions(thumbs []byte, cutsMs []int64, fades []Fade) []Gra
 				continue
 			}
 			invDen := 1.0 / float64(den)
+			invSumAbs := 1.0 / float64(sumAbs)
 			nInner := 2*hk - 1
 			full[0] = 1.0
 			worstRel := 0.0
@@ -280,10 +284,10 @@ func detectGradualTransitions(thumbs []byte, cutsMs []int64, fades []Fade) []Gra
 				full[k] = al
 				var errSum float64
 				for p := range thumbPixels {
-					pred := al*float64(a[p]) + (1-al)*float64(b[p])
+					pred := float64(b[p]) + al*float64(ab[p])
 					errSum += math.Abs(float64(m[p]) - pred)
 				}
-				rel := (errSum / thumbPixels) / across
+				rel := errSum * invSumAbs
 				if rel > storeResidualFloor {
 					ok = false
 					break

@@ -160,12 +160,37 @@ func TestBuildCandidatesTransitions(t *testing.T) {
 		}
 	})
 
-	t.Run("promoteAllInPause=false preserves v1.2.0 single-promotion per pause", func(t *testing.T) {
+	t.Run("promoteAllInPause=false preserves v1.2.0 single-promotion per pause even if unsorted", func(t *testing.T) {
 		longPause := []Utterance{{StartMs: 2000, EndMs: 5000}, {StartMs: 10000, EndMs: 12000}}
-		got := buildCandidates(cutCandidates([]int64{6000, 8000}), nil, longPause, 300, 60_000, FrameRate{}, false, false)
+		got := buildCandidates(cutCandidates([]int64{8000, 6000}), nil, longPause, 300, 60_000, FrameRate{}, false, false)
 		want := []Candidate{{6000, KindCutGap}, {8000, KindCut}}
 		if !slices.Equal(got, want) {
 			t.Errorf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("tiePriority orders all transition kinds cleanly with soft_cut beating fade+gap", func(t *testing.T) {
+		// Each group must strictly beat the next group; kinds inside a group tie.
+		groups := [][]string{
+			{KindCutGap},
+			{KindCut},
+			{"soft_cut+gap"},
+			{KindSoftCut},
+			{"fade+gap", "dissolve+gap"},
+			{KindFade, KindDissolve},
+			{"cut+speech"},
+			{"soft_cut+speech"},
+			{"fade+speech", "dissolve+speech"},
+		}
+		for i := range groups {
+			for _, k := range groups[i][1:] {
+				if tiePriority(k) != tiePriority(groups[i][0]) {
+					t.Errorf("tiePriority(%q)=%d != tiePriority(%q)=%d", k, tiePriority(k), groups[i][0], tiePriority(groups[i][0]))
+				}
+			}
+			if i > 0 && tiePriority(groups[i-1][0]) >= tiePriority(groups[i][0]) {
+				t.Errorf("tiePriority(%q)=%d should be < tiePriority(%q)=%d", groups[i-1][0], tiePriority(groups[i-1][0]), groups[i][0], tiePriority(groups[i][0]))
+			}
 		}
 	})
 
@@ -245,6 +270,11 @@ func TestSnapBoundaryTransitions(t *testing.T) {
 			"equal distance: cut beats cut+speech",
 			10_000, []Candidate{{9_000, "cut+speech"}, {11_000, KindCut}}, 5000, 1500,
 			11_000, KindCut, 1000,
+		},
+		{
+			"equal distance: soft_cut beats fade+gap",
+			10_000, []Candidate{{9_000, "fade+gap"}, {11_000, KindSoftCut}}, 5000, 1500,
+			11_000, KindSoftCut, 1000,
 		},
 		{
 			"equal distance: fade beats cut+speech",

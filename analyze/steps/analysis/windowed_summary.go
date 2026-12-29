@@ -121,6 +121,15 @@ func cutCandidates(cutsMs []int64) []Candidate {
 	return out
 }
 
+// guardedSoftCuts returns the motion-guarded frames meeting the soft-cut
+// threshold (shared by transitionCandidates and gradual-transition exclusion).
+func guardedSoftCuts(cand CandidateData, seg cloud.Segmentation, shots cloud.Shots) []CutScore {
+	strong, _ := strconv.ParseFloat(seg.SceneThreshold, 64)
+	frames, source := shotFrames(cand, dropRepeatedFrames(shots))
+	minScore := max(softCutThreshold(seg, source == FramesDedup), shots.ScoreFloor)
+	return guardedCuts(frames, minScore, shots, strong)
+}
+
 // transitionCandidates collects the Tier 0 snapping candidates from cand. When
 // seg.SnapTransitions is false it returns only cand.CutsMs (raw cuts above
 // scene_threshold). Otherwise it combines strong cuts, guarded soft cuts,
@@ -135,10 +144,7 @@ func transitionCandidates(cand CandidateData, seg cloud.Segmentation, shots clou
 		strongSet[ms] = true
 		out = append(out, Candidate{Ms: ms, Kind: KindCut})
 	}
-	strong, _ := strconv.ParseFloat(seg.SceneThreshold, 64)
-	frames, source := shotFrames(cand, dropRepeatedFrames(shots))
-	minScore := max(softCutThreshold(seg, source == FramesDedup), shots.ScoreFloor)
-	for _, f := range guardedCuts(frames, minScore, shots, strong) {
+	for _, f := range guardedSoftCuts(cand, seg, shots) {
 		if strongSet[f.Ms] {
 			continue
 		}

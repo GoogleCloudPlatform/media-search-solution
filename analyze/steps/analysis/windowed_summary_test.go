@@ -175,4 +175,18 @@ func TestTransitionSnappingToggleAndCandidates(t *testing.T) {
 	if transitionSnappingEnabled(cloud.Segmentation{SnapTransitions: true, Mode: "chunked"}) {
 		t.Error("transitionSnappingEnabled(chunked) = true, want false")
 	}
+
+	// Legacy v1.2.0 boundary data (CutsMs only; Cuts, CutsDedup, Fades, Transitions all nil) falls back safely.
+	legacy := CandidateData{CutsMs: []int64{10_000, 25_000}}
+	if got, want := transitionCandidates(legacy, segOn, shots), []Candidate{{10_000, KindCut}, {25_000, KindCut}}; !slices.Equal(got, want) {
+		t.Errorf("legacy v1.2.0 candidates = %v, want %v", got, want)
+	}
+
+	// soft_cut_threshold below shots.ScoreFloor is clamped to ScoreFloor.
+	segLow := segmentationDefaults(cloud.Segmentation{Mode: SegmentationModeWindowed, SnapTransitions: true, SoftCutThreshold: 0.05})
+	shotsFloor := cloud.Shots{Enabled: true, ScoreFloor: 0.10, MotionGuard: false}
+	candFloor := CandidateData{CutsDedup: []CutScore{{10_000, 0.08}, {15_000, 0.11}}}
+	if got, want := transitionCandidates(candFloor, segLow, shotsFloor), []Candidate{{15_000, KindSoftCut}}; !slices.Equal(got, want) {
+		t.Errorf("score_floor clamp candidates = %v, want %v", got, want)
+	}
 }

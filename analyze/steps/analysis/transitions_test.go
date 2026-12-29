@@ -101,9 +101,25 @@ func TestDetectFades(t *testing.T) {
 		t.Errorf("detectFades() =\n%+v\nwant\n%+v", got, want)
 	}
 
-	// Empty stream yields non-nil empty slice.
+	// Empty, truncated, default fadeMinMs<=0, and near-edge side-offset out-of-bounds cases.
 	if empty := detectFades(nil, 200); empty == nil || len(empty) != 0 {
 		t.Errorf("detectFades(nil) = %#v, want empty non-nil slice", empty)
+	}
+	if isExtremeFrame(nil) {
+		t.Error("isExtremeFrame(nil) = true, want false")
+	}
+	if got := detectFades(makeStream(seq...), 0); !reflect.DeepEqual(got, want) {
+		t.Errorf("detectFades(fadeMinMs=0) = %+v, want default 200 ms result %+v", got, want)
+	}
+	// Run whose 500 ms side offset (4 frames) falls before index 0 or at/after len is dropped.
+	var nearEdge [][]byte
+	nearEdge = append(nearEdge, repeatFrames(solidFrame(180), 2)...) // only 2 frames before run -> before < 0
+	nearEdge = append(nearEdge, repeatFrames(solidFrame(0), 3)...)
+	nearEdge = append(nearEdge, repeatFrames(solidFrame(80), 8)...)
+	nearEdge = append(nearEdge, repeatFrames(solidFrame(0), 3)...)
+	nearEdge = append(nearEdge, repeatFrames(solidFrame(180), 2)...) // only 2 frames after run -> after >= n
+	if got := detectFades(append(makeStream(nearEdge...), 1, 2, 3), 200); len(got) != 0 {
+		t.Errorf("detectFades(near-edge + trailing partial bytes) = %+v, want empty", got)
 	}
 }
 
@@ -241,6 +257,13 @@ func TestDetectGradualTransitions(t *testing.T) {
 		}
 		if k := classifyGradual(mid, []float64{1, 0.85, 0.7, 0.5, 0.3, 0.15, 0}); k != GradualDissolve {
 			t.Errorf("gradual = %q, want %q", k, GradualDissolve)
+		}
+	})
+
+	t.Run("short stream returns empty non-nil slice", func(t *testing.T) {
+		short := makeStream(repeatFrames(solidFrame(100), 6)...) // n4 = 3 < 7
+		if got := detectGradualTransitions(short, nil, nil); got == nil || len(got) != 0 {
+			t.Errorf("detectGradualTransitions(short) = %#v, want empty non-nil slice", got)
 		}
 	})
 }
