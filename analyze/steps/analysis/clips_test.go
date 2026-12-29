@@ -44,8 +44,10 @@ func TestKeyframeTimeMicros(t *testing.T) {
 		{keyframeTime{100100, 1, 24000}, 4_170_834}, // 4.17083333… s, rounded up
 		{keyframeTime{0, 1, 12800}, 0},              // first frame
 		{keyframeTime{30, 1001, 30000}, 1_001_000},  // time base with a numerator
-		{keyframeTime{-1024, 1, 12800}, -80_000},    // negative times round up too
-		{keyframeTime{-1, 1, 12800}, -78},           // -78.125 µs
+		{keyframeTime{-1024, 1, 12800}, -80_000},               // negative times round up too
+		{keyframeTime{-1, 1, 12800}, -78},                      // -78.125 µs
+		{keyframeTime{10_800_000_000_000, 1, 1_000_000_000}, 10_800_000_000},   // 3 h at 1 ns time base (would overflow int64)
+		{keyframeTime{10_000_000_000, 1001, 30000}, 333_666_666_666_667},       // large pts*num (would overflow int64)
 	}
 	for _, tc := range tests {
 		if got := tc.k.micros(); got != tc.want {
@@ -143,6 +145,7 @@ func TestClipEndOffsetAndCovers(t *testing.T) {
 		{name: "end rounds past the clip", c: clip{OriginMicros: 4_000_000, DurationMicros: 7_999_600}, startMs: 5_000, endMs: 12_000, wantEndMs: 7_999},
 		{name: "clip starts after the span", c: clip{OriginMicros: 6_000_000, DurationMicros: 3_000_000}, startMs: 5_990, endMs: 8_000, wantEndMs: 2_000, wantCoverErr: true},
 		{name: "clip ends before the span", c: clip{OriginMicros: 0, DurationMicros: 5_000_000}, startMs: 6_000, endMs: 8_000, wantEndMs: 5_000, wantCoverErr: true},
+		{name: "zero effective interval (1 ms span with +1 ms keyframe slack)", c: clip{OriginMicros: 2_001_000, DurationMicros: 2_000_000}, startMs: 2_000, endMs: 2_001, wantEndMs: 0, wantCoverErr: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -254,8 +257,12 @@ func TestChunkMediaSpans(t *testing.T) {
 		// the next segment starts at the chunk start, where the previous chunk ends.
 		{"clip from a keyframe 3.5 s before the chunk", 296_500, spans("00:00:00", "00:00:02", "00:00:45", "00:05:03"),
 			[]string{"00:05:00", "00:05:42", "00:05:42", "00:10:00"}},
+		// Model end 1-2 s over videoLength (permitted by validation tolerance) is clamped to chunk end.
+		{"model end past chunk end is clamped", 296_500, spans("00:00:00", "00:05:05"),
+			[]string{"00:05:00", "00:10:00"}},
 	}
 	for _, tc := range tests {
+		origFirst := tc.model[0].Start
 		var got []string
 		for _, s := range chunk.mediaSpans(tc.model, tc.originMs) {
 			got = append(got, s.Start, s.End)
@@ -263,11 +270,14 @@ func TestChunkMediaSpans(t *testing.T) {
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("%s: mediaSpans(origin %d) = %v, want %v", tc.name, tc.originMs, got, tc.want)
 		}
+		if tc.model[0].Start != origFirst {
+			t.Errorf("%s: mediaSpans mutated input span Start from %q to %q", tc.name, origFirst, tc.model[0].Start)
+		}
 	}
 }
 
 func TestFormatMicros(t *testing.T) {
-	for us, want := range map[int64]string{0: "0.000000", 2_085_417: "2.085417", 4_000_000: "4.000000", 3_725_001_000: "3725.001000"} {
+	for us, want := range map[int64]string{-1_500_000: "0.000000", 0: "0.000000", 2_085_417: "2.085417", 4_000_000: "4.000000", 3_725_001_000: "3725.001000"} {
 		if got := formatMicros(us); got != want {
 			t.Errorf("formatMicros(%d) = %q, want %q", us, got, want)
 		}
@@ -303,15 +313,40 @@ func TestClipSegments(t *testing.T) {
 }
 
 // TestFromClipStart checks the request for a clip: sent from its first frame
-// (start offset 0) to the span end, timed from the clip's keyframe.
+// (start offset 0) to the span end, timed from the clip's keyframe, with stale
+// whole-file second offsets cleared.
 func TestFromClipStart(t *testing.T) {
 	// The measured probe: S = 2901.68 s, keyframe K = 2893.72 s, a 14 s span.
-	req := common.GenerateContentConfig{StartOffsetMs: 2_901_680, EndOffsetMs: 2_915_680, TimeOriginMs: 2_901_680}
+	req := common.GenerateContentConfig{StartOffset: 2901, EndOffset: 2916, StartOffsetMs: 2_901_680, EndOffsetMs: 2_915_680, TimeOriginMs: 2_901_680}
 	c := clip{URI: "gs://low-res/_derived/clips/charade.mp4/41.mp4", OriginMicros: 2_893_720_000, DurationMicros: 22_960_000}
 	fromClipStart(&req, c, 2_915_680)
 	want := common.GenerateContentConfig{FileURI: c.URI, StartOffsetMs: 0, EndOffsetMs: 21_960, TimeOriginMs: 2_893_720}
 	if req != want {
 		t.Errorf("fromClipStart(...) = %+v, want %+v", req, want)
+	}
+}
+
+func TestCleanupClipNoOpWhenNotSent(t *testing.T) {
+	// Must not touch the storage client (nil here) when no clip was uploaded.
+	cfg := &common.BasicRunConfig{}
+	for _, o := range []clipOutcome{clipOff, clipLongLeadIn, clipFailed} {
+		cleanupClip(cfg, "1", o)
+	}
+}
+
+func TestCutClipAtRejectsInvalidSpan(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		origin, s, e   int64
+	}{
+		{"end == start", 0, 5_000, 5_000},
+		{"end < start", 0, 5_000, 4_000},
+		{"negative origin", -1, 0, 5_000},
+		{"origin after start", 6_000_000, 5_000, 8_000},
+	} {
+		if _, err := cutClipAt(context.Background(), "/no/such/file.mp4", "/no/out.mp4", tc.origin, tc.s, tc.e); err == nil {
+			t.Errorf("%s: cutClipAt(%d, %d, %d) = nil, want error", tc.name, tc.origin, tc.s, tc.e)
+		}
 	}
 }
 
@@ -359,12 +394,20 @@ func TestCutClipToTempRemovesFileOnError(t *testing.T) {
 	t.Setenv("TMPDIR", dir)
 	t.Setenv("FFMPEG_PATH", filepath.Join(dir, "no-ffmpeg"))
 	t.Setenv("FFPROBE_PATH", filepath.Join(dir, "no-ffprobe"))
-	if path, _, err := cutClipToTemp(filepath.Join(dir, "missing.mp4"), 0, 0, 1_000); err == nil {
+	if path, _, err := cutClipToTemp(context.Background(), filepath.Join(dir, "missing.mp4"), 0, 0, 1_000); err == nil {
 		t.Fatalf("cutClipToTemp(missing file) = %q, nil; want error", path)
 	}
 	if left, _ := os.ReadDir(dir); len(left) != 0 {
 		t.Errorf("cutClipToTemp(missing file) left %v in the temp dir, want nothing", left)
 	}
+}
+
+func cutClip(src, dst string, startMs, endMs int64) (clip, error) {
+	origin, err := keyframeBefore(context.Background(), src, startMs)
+	if err != nil {
+		return clip{}, err
+	}
+	return cutClipAt(context.Background(), src, dst, origin, startMs, endMs)
 }
 
 // TestCutClipFrameAccurate cuts clips from generated videos with a known GOP
@@ -466,20 +509,52 @@ func TestCutClipFrameAccurate(t *testing.T) {
 			t.Errorf("useClip(segment with a 1.3 s lead-in) = %v with request %+v, want %v with %+v", got, req, clipLongLeadIn, whole)
 		}
 	})
+
+	t.Run("no-audio video cuts cleanly", func(t *testing.T) {
+		src := filepath.Join(t.TempDir(), "silent.mp4")
+		if out, err := exec.Command(ffmpeg, "-v", "error", "-y",
+			"-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=6",
+			"-c:v", "libx264", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-pix_fmt", "yuv420p",
+			"-movflags", "+faststart", src).CombinedOutput(); err != nil {
+			t.Fatalf("encode silent fixture: %v: %s", err, out)
+		}
+		dst := filepath.Join(t.TempDir(), "clip.mp4")
+		c, err := cutClip(src, dst, 2_000, 4_000)
+		if err != nil {
+			t.Fatalf("cutClip(no-audio) error: %v", err)
+		}
+		if c.OriginMicros != 2_000_000 || c.endOffsetMs(4_000) != 2_000 {
+			t.Errorf("cutClip(no-audio) = %+v, want origin 2s and endOffset 2000ms", c)
+		}
+	})
+
+	t.Run("audio-only media returns errNoVideo", func(t *testing.T) {
+		src := filepath.Join(t.TempDir(), "audio.mp4")
+		if out, err := exec.Command(ffmpeg, "-v", "error", "-y",
+			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
+			"-c:a", "aac", src).CombinedOutput(); err != nil {
+			t.Fatalf("encode audio fixture: %v: %s", err, out)
+		}
+		if _, err := cutClip(src, filepath.Join(t.TempDir(), "clip.mp4"), 0, 2_000); !errors.Is(err, errNoVideo) {
+			t.Errorf("cutClip(audio-only) error = %v, want errNoVideo", err)
+		}
+	})
 }
 
 // fixtureFFmpeg points FFMPEG_PATH and FFPROBE_PATH at ffmpeg binaries for the
-// fixture test: the environment's, then the repository's third_party build,
-// then the PATH. It skips the test when there are none, and returns ffmpeg.
+// fixture test: the environment's, then Bazel's copy_ffmpeg runfiles (bin/),
+// then third_party/ffmpeg, then PATH. It skips the test when there are none.
 func fixtureFFmpeg(t *testing.T) string {
 	t.Helper()
 	arch := runtime.GOARCH
 	if arch == "amd64" {
 		arch = "x86_64"
 	}
+	bazelBin := filepath.Join("..", "..", "..", "bin")
 	vendored := filepath.Join("..", "..", "..", "third_party", "ffmpeg", runtime.GOOS+"_"+arch)
 	candidates := [][2]string{
 		{os.Getenv("FFMPEG_PATH"), os.Getenv("FFPROBE_PATH")},
+		{filepath.Join(bazelBin, "ffmpeg"), filepath.Join(bazelBin, "ffprobe")},
 		{filepath.Join(vendored, "ffmpeg"), filepath.Join(vendored, "ffprobe")},
 	}
 	if ff, err := exec.LookPath("ffmpeg"); err == nil {

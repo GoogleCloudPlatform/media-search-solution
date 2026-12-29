@@ -39,7 +39,8 @@ package main
 // when its lead-in is at most maxSegmentLeadInMs.
 //
 // Clips are stored under _derived/clips/<file>/ in the analyzed media's bucket,
-// so the analysis workflow never analyzes them, and deleted when the job ends.
+// so the analysis workflow never analyzes them, deleted immediately after each
+// request completes (cleanupClip), and swept again when the job ends (delete_clips).
 
 import (
 	"context"
@@ -49,10 +50,13 @@ import (
 	"io"
 	"log"
 	"math"
+	"math/big"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"cloud.google.com/go/storage"
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
@@ -81,6 +85,11 @@ const (
 	// anyLeadIn sends a clip whatever its lead-in (windows and chunks, whose
 	// merge ignores the lead-in).
 	anyLeadIn = -1
+	// clipFFTimeout bounds each ffprobe/ffmpeg invocation so a stalled FUSE read
+	// cannot block a worker until the 3-hour Cloud Run task timeout.
+	clipFFTimeout = 2 * time.Minute
+	// clipDeleteTimeout bounds best-effort per-request clip cleanup in GCS.
+	clipDeleteTimeout = 15 * time.Second
 
 	// The first video packet after seeking to a time: the keyframe at or before it.
 	keyframeProbeArgs = "-v error -select_streams v:0 -read_intervals %s -show_entries packet=pts,flags:stream=time_base -of json %s"
@@ -132,6 +141,8 @@ const (
 // become 0 to the span end and the time origin is the clip's keyframe. If the
 // keyframe is more than maxLeadInMs before startMs (anyLeadIn: no limit), or
 // the clip can't be made, req keeps the whole file.
+// Callers should defer cleanupClip(&genaiRunConfig.BasicRunConfig, name, outcome)
+// so each clip is removed from GCS as soon as its request finishes.
 func useClip(genaiRunConfig *common.GenaiRunConfig, req *common.GenerateContentConfig, name string, startMs, endMs, maxLeadInMs int64) clipOutcome {
 	if !clipSegments(genaiRunConfig.CloudConfig.Segmentation) {
 		return clipOff
@@ -149,10 +160,31 @@ func useClip(genaiRunConfig *common.GenaiRunConfig, req *common.GenerateContentC
 	return clipSent
 }
 
+// cleanupClip deletes clip name from GCS when outcome is clipSent. Call via
+// defer right after useClip so clips are freed as soon as each request ends,
+// even if the request fails or the context is cancelled.
+func cleanupClip(cfg *common.BasicRunConfig, name string, outcome clipOutcome) {
+	if outcome != clipSent {
+		return
+	}
+	base := cfg.Ctx
+	if base == nil {
+		base = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(base), clipDeleteTimeout)
+	defer cancel()
+	object := clipObject(cfg, name)
+	if err := cfg.GetStorageClient().Bucket(cfg.InputBucket).Object(object).Delete(ctx); err != nil && !errors.Is(err, storage.ErrObjectNotExist) {
+		log.Printf("Warning: could not delete clip %s: %v", object, err)
+	}
+}
+
 // fromClipStart points req at clip c, sent from its first frame: offsets from 0
-// to the span end endMs, and the clip's keyframe as the time origin.
+// to the span end endMs, and the clip's keyframe as the time origin. Whole-file
+// second offsets are cleared so clipInterval can never fall back to them.
 func fromClipStart(req *common.GenerateContentConfig, c clip, endMs int64) {
 	req.FileURI = c.URI
+	req.StartOffset, req.EndOffset = 0, 0
 	req.StartOffsetMs, req.EndOffsetMs = 0, c.endOffsetMs(endMs)
 	req.TimeOriginMs = c.originMs()
 }
@@ -223,13 +255,13 @@ func (c clip) endOffsetMs(endMs int64) int64 {
 }
 
 // covers checks that the clip holds the media span [startMs, endMs): it starts
-// at or before the span (within keyframeSlackMs) and runs past the span start.
-// The clip may end before endMs only at the end of the media.
+// at or before the span (within keyframeSlackMs), runs past the span start, and
+// produces a positive clipping interval endOffsetMs.
 func (c clip) covers(startMs, endMs int64) error {
 	if c.OriginMicros > (startMs+keyframeSlackMs)*1000 {
 		return fmt.Errorf("clip starts at %d µs, after the span start %d ms", c.OriginMicros, startMs)
 	}
-	if endMs <= startMs || startMs*1000-c.OriginMicros >= c.DurationMicros {
+	if endMs <= startMs || startMs*1000-c.OriginMicros >= c.DurationMicros || c.endOffsetMs(endMs) <= 0 {
 		return fmt.Errorf("clip of %d µs from %d µs doesn't reach the span %d-%d ms", c.DurationMicros, c.OriginMicros, startMs, endMs)
 	}
 	return nil
@@ -241,6 +273,9 @@ func microsToMs(us int64) int64 {
 
 // formatMicros renders a non-negative time in microseconds as seconds for ffmpeg.
 func formatMicros(us int64) string {
+	if us < 0 {
+		us = 0
+	}
 	return fmt.Sprintf("%d.%06d", us/1_000_000, us%1_000_000)
 }
 
@@ -250,14 +285,16 @@ type keyframeTime struct {
 }
 
 // micros returns the time in microseconds, rounded up, so that seeking to it
-// lands on this keyframe and never on the one before.
+// lands on this keyframe and never on the one before. Uses big.Int so large
+// PTS values or nanosecond time bases cannot overflow int64.
 func (k keyframeTime) micros() int64 {
-	n := k.pts * k.num * 1_000_000
-	q := n / k.den // truncates toward zero: the ceiling for negative n
-	if n%k.den > 0 {
-		q++
+	n := new(big.Int).Mul(big.NewInt(k.pts), big.NewInt(k.num))
+	n.Mul(n, big.NewInt(1_000_000))
+	q, r := new(big.Int).QuoRem(n, big.NewInt(k.den), new(big.Int)) // truncates toward zero: ceiling for negative n
+	if r.Sign() > 0 {
+		q.Add(q, big.NewInt(1))
 	}
-	return q
+	return q.Int64()
 }
 
 // parseRational parses a time base such as "1/12800".
@@ -354,12 +391,32 @@ func (p clipProbe) check() error {
 	return nil
 }
 
+func runFFCtx(ctx context.Context, bin, template string, values ...string) (stdout, stderr string, err error) {
+	args, err := common.BuildCommandArgs(template, values...)
+	if err != nil {
+		return "", "", err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, clipFFTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	var so, se strings.Builder
+	cmd.Stdout, cmd.Stderr = &so, &se
+	err = cmd.Run()
+	return so.String(), se.String(), err
+}
+
 // keyframeBefore returns the media time, in microseconds, of the keyframe at
 // or before startMs in src (within keyframeSlackMs after it): where a clip of
 // a span starting at startMs starts.
-func keyframeBefore(src string, startMs int64) (int64, error) {
+func keyframeBefore(ctx context.Context, src string, startMs int64) (int64, error) {
+	if startMs < 0 {
+		return 0, fmt.Errorf("invalid span start %d ms", startMs)
+	}
 	interval := formatMicros((startMs+keyframeSlackMs)*1000) + "%+#1"
-	out, se, err := runFF(ffprobePath(), keyframeProbeArgs, interval, src)
+	out, se, err := runFFCtx(ctx, ffprobePath(), keyframeProbeArgs, interval, src)
 	if err != nil {
 		return 0, fmt.Errorf("find keyframe: %w: %s", err, tail(se, maxStoredErrorBytes))
 	}
@@ -370,26 +427,25 @@ func keyframeBefore(src string, startMs int64) (int64, error) {
 	return max(kf.micros(), 0), nil
 }
 
-// cutClip copies the media span [startMs, endMs) of src into dst without
-// re-encoding, starting on the keyframe at or before startMs, and returns the
-// clip with its origin and duration (URI unset). Both paths are local; src is
-// usually on the GCS mount.
-func cutClip(src, dst string, startMs, endMs int64) (clip, error) {
-	origin, err := keyframeBefore(src, startMs)
-	if err != nil {
-		return clip{}, err
+// cutClipAt cuts the span [startMs, endMs) from src into dst starting at
+// originMicros (found with keyframeBefore), verifying the clip starts cleanly
+// on its keyframe and covers the span.
+func cutClipAt(ctx context.Context, src, dst string, originMicros, startMs, endMs int64) (clip, error) {
+	if endMs <= startMs {
+		return clip{}, fmt.Errorf("invalid span %d-%d ms", startMs, endMs)
 	}
-	return cutClipAt(src, dst, origin, startMs, endMs)
-}
-
-// cutClipAt is cutClip from a keyframe found with keyframeBefore.
-func cutClipAt(src, dst string, originMicros, startMs, endMs int64) (clip, error) {
+	if originMicros < 0 || originMicros > (startMs+keyframeSlackMs)*1000 {
+		return clip{}, fmt.Errorf("clip origin %d µs out of range for span start %d ms", originMicros, startMs)
+	}
 	c := clip{OriginMicros: originMicros}
 	length := (endMs+clipTailMs)*1000 - c.OriginMicros
-	if _, se, err := runFF(ffmpegPath(), clipCutArgs, formatMicros(c.OriginMicros), src, formatMicros(length), dst); err != nil {
+	if length <= 0 {
+		return clip{}, fmt.Errorf("non-positive clip length %d µs for span %d-%d ms from %d µs", length, startMs, endMs, c.OriginMicros)
+	}
+	if _, se, err := runFFCtx(ctx, ffmpegPath(), clipCutArgs, formatMicros(c.OriginMicros), src, formatMicros(length), dst); err != nil {
 		return clip{}, fmt.Errorf("cut: %w: %s", err, tail(se, maxStoredErrorBytes))
 	}
-	out, se, err := runFF(ffprobePath(), clipProbeArgs, dst)
+	out, se, err := runFFCtx(ctx, ffprobePath(), clipProbeArgs, dst)
 	if err != nil {
 		return clip{}, fmt.Errorf("probe clip: %w: %s", err, tail(se, maxStoredErrorBytes))
 	}
@@ -410,14 +466,14 @@ func cutClipAt(src, dst string, originMicros, startMs, endMs int64) (clip, error
 // cutClipToTemp cuts the span from the keyframe at originMicros into a new
 // local temporary file. The caller removes the file; on error there is no
 // file left.
-func cutClipToTemp(src string, originMicros, startMs, endMs int64) (string, clip, error) {
+func cutClipToTemp(ctx context.Context, src string, originMicros, startMs, endMs int64) (string, clip, error) {
 	tmp, err := os.CreateTemp("", "clip-*.mp4")
 	if err != nil {
 		return "", clip{}, err
 	}
 	path := tmp.Name()
 	tmp.Close()
-	c, err := cutClipAt(src, path, originMicros, startMs, endMs)
+	c, err := cutClipAt(ctx, src, path, originMicros, startMs, endMs)
 	if err != nil {
 		os.Remove(path)
 		return "", clip{}, err
@@ -427,6 +483,14 @@ func cutClipToTemp(src string, originMicros, startMs, endMs int64) (string, clip
 
 // clipPrefix is the object prefix of the analyzed media's clips. It ends with a
 // slash, so it never matches another file's clips.
+//
+// NOTE (Eventarc / Workflows fan-out): Clips currently live under _derived/clips/
+// in InputBucket so no Terraform changes are required (analyze-workflow skips
+// ^_derived/ objects on step 2). Each clip upload still triggers one skipped
+// workflow execution (~170 per feature film). If that workflow noise or step
+// volume ever becomes an issue, move temporary clips to a dedicated untriggered
+// scratch GCS bucket (with a 1-day lifecycle Delete rule) and point makeClip,
+// cleanupClip and delete_clips at that bucket (e.g. via a CLIP_BUCKET env var).
 func clipPrefix(cfg *common.BasicRunConfig) string {
 	return common.DerivedPrefix + "clips/" + cfg.InputFile + "/"
 }
@@ -444,14 +508,14 @@ func makeClip(cfg *common.BasicRunConfig, name string, startMs, endMs, maxLeadIn
 	if err != nil {
 		return clip{}, err
 	}
-	origin, err := keyframeBefore(src, startMs)
+	origin, err := keyframeBefore(cfg.Ctx, src, startMs)
 	if err != nil {
 		return clip{}, err
 	}
 	if err := checkLeadIn(origin, startMs, maxLeadInMs); err != nil {
 		return clip{}, err
 	}
-	local, c, err := cutClipToTemp(src, origin, startMs, endMs)
+	local, c, err := cutClipToTemp(cfg.Ctx, src, origin, startMs, endMs)
 	if err != nil {
 		return clip{}, err
 	}
@@ -470,18 +534,23 @@ func uploadFile(cfg *common.BasicRunConfig, path, object, contentType string) er
 		return err
 	}
 	defer f.Close()
-	w := cfg.GetStorageClient().Bucket(cfg.InputBucket).Object(object).NewWriter(cfg.Ctx)
+	// Cancel a child context on copy error so GCS aborts the upload instead of
+	// finalizing a truncated object when w.Close() is called.
+	ctx, cancel := context.WithCancel(cfg.Ctx)
+	defer cancel()
+	w := cfg.GetStorageClient().Bucket(cfg.InputBucket).Object(object).NewWriter(ctx)
 	w.ContentType = contentType
 	if _, err := io.Copy(w, f); err != nil {
-		w.Close()
+		cancel()
+		_ = w.Close()
 		return err
 	}
 	return w.Close()
 }
 
-// delete_clips removes the analyzed media's clips when the job ends. A failure
-// is only logged: the results are saved by then, and leftover clips can be
-// removed with scripts/cleanup_media_file.sh or a lifecycle rule (README).
+// delete_clips sweeps any remaining clips for the analyzed media when the job
+// ends (e.g. leftovers from a prior crashed attempt). Normal runs delete each
+// clip right after its request via cleanupClip.
 func delete_clips(cfg *common.BasicRunConfig) {
 	prefix := clipPrefix(cfg)
 	bucket := cfg.GetStorageClient().Bucket(cfg.InputBucket)
@@ -510,7 +579,7 @@ func delete_clips(cfg *common.BasicRunConfig) {
 		return
 	}
 	if n > 0 {
-		log.Printf("Deleted %d clips under %s", n, prefix)
+		log.Printf("Deleted %d leftover clips under %s", n, prefix)
 	}
 }
 

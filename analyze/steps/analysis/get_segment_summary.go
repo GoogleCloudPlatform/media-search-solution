@@ -82,7 +82,10 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 		// Send the segment as its own clip, named after its sequence number, when
 		// the clip starts at most maxSegmentLeadInMs before it; the model then
 		// counts time from the clip's keyframe.
-		clipUse.add(useClip(config.GenaiRunConfig, generateContentConfig, strconv.Itoa(segmentSequenceNumber+1), startMs, endMs, maxSegmentLeadInMs))
+		clipName := strconv.Itoa(segmentSequenceNumber + 1)
+		outcome := useClip(config.GenaiRunConfig, generateContentConfig, clipName, startMs, endMs, maxSegmentLeadInMs)
+		defer cleanupClip(&config.GenaiRunConfig.BasicRunConfig, clipName, outcome)
+		clipUse.add(outcome)
 		if utts != nil {
 			generateContentConfig.Prompt += transcriptPromptBlock(utts, generateContentConfig.TimeOriginMs, startMs, endMs, true)
 		}

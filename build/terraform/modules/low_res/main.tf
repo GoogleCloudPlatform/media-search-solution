@@ -37,4 +37,13 @@ resource "google_storage_bucket" "media_low_res_resources" {
     log_bucket        = "media_logs"
     log_object_prefix = "media-logs"
   }
+  lifecycle_rule {
+    condition {
+      age            = 1
+      matches_prefix = ["_derived/clips/"]
+    }
+    action {
+      type = "Delete"
+    }
+  }
 }

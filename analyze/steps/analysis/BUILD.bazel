@@ -63,6 +63,9 @@ go_test(
         "transcript_test.go",
         "windowed_summary_test.go",
     ],
+    data = [
+        "//:copy_ffmpeg",
+    ],
     embed = [":analyze_workflow_lib"],
     deps = [
         "//analyze/common",

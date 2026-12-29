@@ -127,8 +127,9 @@ func (c ChunkConfig) getClipName() string {
 
 // mediaSpans converts the chunk's segment times, model times counted from
 // originMs, into media times in whole seconds. Segments inside a clip's
-// lead-in (before the chunk start) are dropped, and the first one kept starts
-// at the chunk start, so consecutive chunks still meet.
+// lead-in (before the chunk start) are dropped, the first one kept starts at
+// the chunk start, and ends are clamped to the chunk end so consecutive chunks
+// meet without overlapping or running past EOF.
 func (c ChunkConfig) mediaSpans(spans []*model.TimeSpan, originMs int64) []*model.TimeSpan {
 	var out []*model.TimeSpan
 	for _, s := range spans {
@@ -138,12 +139,13 @@ func (c ChunkConfig) mediaSpans(spans []*model.TimeSpan, originMs int64) []*mode
 			continue
 		}
 		startSec := max(msToSeconds(mediaTimeMs(originMs, int64(start)*1000)), c.StartOffsetSec)
-		endSec := msToSeconds(mediaTimeMs(originMs, int64(end)*1000))
+		endSec := min(msToSeconds(mediaTimeMs(originMs, int64(end)*1000)), c.EndOffsetSec)
 		if endSec <= startSec {
 			continue
 		}
-		s.Start, s.End = convertIntSecondsToHHMMSS(startSec), convertIntSecondsToHHMMSS(endSec)
-		out = append(out, s)
+		cp := *s
+		cp.Start, cp.End = convertIntSecondsToHHMMSS(startSec), convertIntSecondsToHHMMSS(endSec)
+		out = append(out, &cp)
 	}
 	return out
 }
@@ -337,10 +339,14 @@ func doSummaryGeneration(config *common.GenaiStepConfig, summaryConfig ContentSu
 		generateContentConfig.EndOffset = summaryConfig.getEndOffsetSec()
 		generateContentConfig.TimeOriginMs = startMs
 		// Cut the window or chunk once; the validation retries below reuse the
-		// clip. The model is shown the clip from its keyframe, so the prompt's
-		// length (and transcript) run from there.
-		if useClip(config.GenaiRunConfig, generateContentConfig, summaryConfig.getClipName(), startMs, endMs, anyLeadIn) == clipSent {
-			videoLength = strconv.FormatInt((generateContentConfig.EndOffsetMs+999)/1000, 10)
+		// clip, and defer cleans it up as soon as this step finishes. The model
+		// is shown the clip from its keyframe, so the prompt's length (and
+		// transcript) run from there, rounded to the nearest second.
+		clipName := summaryConfig.getClipName()
+		outcome := useClip(config.GenaiRunConfig, generateContentConfig, clipName, startMs, endMs, anyLeadIn)
+		defer cleanupClip(&config.GenaiRunConfig.BasicRunConfig, clipName, outcome)
+		if outcome == clipSent {
+			videoLength = strconv.FormatInt(max((generateContentConfig.EndOffsetMs+500)/1000, 1), 10)
 		}
 	}
 
