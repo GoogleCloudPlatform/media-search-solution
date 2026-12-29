@@ -323,6 +323,8 @@ type chunkStepOutput struct {
 	Words        int        `json:"words"`
 	FinishReason string     `json:"finish_reason,omitempty"`
 	Rerequests   int        `json:"rerequests"`
+	Duplicates   int        `json:"duplicates,omitempty"`
+	Repetitions  int        `json:"repetitions,omitempty"`
 	InputTokens  int32      `json:"input_tokens"`
 	OutputTokens int32      `json:"output_tokens"`
 	NonSpeech    []Interval `json:"non_speech,omitempty"`
@@ -455,7 +457,7 @@ func runChunk(cfg *common.BasicRunConfig, tr transcriber, c Interval, silences [
 	}
 	b, _ := json.Marshal(chunkStepOutput{
 		Status: chunkOK, URI: uri, Words: len(res.Words), FinishReason: res.FinishReason, Rerequests: res.Rerequests,
-		InputTokens: res.InputTokens, OutputTokens: res.OutputTokens, NonSpeech: res.NonSpeech, Unchecked: res.Unchecked,
+		Duplicates: res.Duplicates, Repetitions: res.Repetitions, InputTokens: res.InputTokens, OutputTokens: res.OutputTokens, NonSpeech: res.NonSpeech, Unchecked: res.Unchecked,
 	})
 	return string(b), nil
 }
@@ -480,7 +482,7 @@ func assembleAndSave(cfg *common.BasicRunConfig, model string, durationMs int64,
 		if err := readDerived(cfg, chunkObject(cfg, c), &res); err != nil {
 			return TranscriptSummary{}, fmt.Errorf("read chunk %d-%d ms: %w", c.StartMs, c.EndMs, err)
 		}
-		outcomes[i] = applyRechecks(chunkOutcome{Interval: c, Words: res.Words, NonSpeech: res.NonSpeech, Unchecked: res.Unchecked}, rechecks)
+		outcomes[i] = applyRechecks(chunkOutcome{Interval: c, Words: res.Words, Duplicates: res.Duplicates, Repetitions: res.Repetitions, NonSpeech: res.NonSpeech, Unchecked: res.Unchecked}, rechecks)
 	}
 	a := assembleTranscript(outcomes, durationMs)
 	t := Transcript{
@@ -573,6 +575,8 @@ type recheckStepOutput struct {
 	Status       string `json:"status"` // recheckOK, recheckNonSpeech or recheckUnchecked
 	URI          string `json:"uri,omitempty"`
 	Words        int    `json:"words"`
+	Duplicates   int    `json:"duplicates,omitempty"`
+	Repetitions  int    `json:"repetitions,omitempty"`
 	InputTokens  int32  `json:"input_tokens"`
 	OutputTokens int32  `json:"output_tokens"`
 	Error        string `json:"error,omitempty"`
@@ -585,6 +589,9 @@ const recheckCutoff = 2 * time.Hour
 
 // jobStart is when this task attempt started.
 var jobStart = time.Now()
+
+// writeRecheckDerived is overridden in unit tests to avoid GCS writes.
+var writeRecheckDerived = writeDerived
 
 // runRecheck re-requests one unchecked span with the full retry window. On
 // failure it returns the error (the task retry resumes here), unless this is the
@@ -605,12 +612,20 @@ func runRecheck(cfg *common.BasicRunConfig, tr transcriber, span Interval, last 
 		return string(b), nil
 	}
 	out := recheckStepOutput{Status: recheckNonSpeech, InputTokens: res.InputTokens, OutputTokens: res.OutputTokens}
-	if n := wordsIn(res.Words, span); n > 0 {
-		uri, err := writeDerived(cfg, recheckObject(cfg, span), res)
+	inSpan := wordsInSpan(res.Words, span)
+	sortWordsByStart(inSpan)
+	inSpan, out.Duplicates = dedupOverlappingWords(inSpan)
+	if _, dropped, _ := dropRepetitions(inSpan); dropped > 0 {
+		log.Printf("Warning: re-request %d-%d ms still looped (%d repeated words dropped), leaving it unchecked", span.StartMs, span.EndMs, dropped)
+		out.Status, out.Repetitions, out.Error = recheckUnchecked, dropped, "repetition loop"
+	} else if len(inSpan) > 0 {
+		res.Words = inSpan
+		res.Duplicates += out.Duplicates
+		uri, err := writeRecheckDerived(cfg, recheckObject(cfg, span), res)
 		if err != nil {
 			return "", err
 		}
-		out.Status, out.URI, out.Words = recheckOK, uri, n
+		out.Status, out.URI, out.Words = recheckOK, uri, len(inSpan)
 	}
 	b, _ := json.Marshal(out)
 	return string(b), nil
@@ -647,7 +662,7 @@ func readRechecks(cfg *common.BasicRunConfig, spans []Interval) (map[Interval]re
 		if err != nil {
 			return nil, fmt.Errorf("re-request %d-%d ms: %w", s.StartMs, s.EndMs, err)
 		}
-		r := recheckOutcome{Status: o.Status}
+		r := recheckOutcome{Status: o.Status, Duplicates: o.Duplicates, Repetitions: o.Repetitions}
 		if o.Status == recheckOK {
 			var res ChunkResult
 			if err := readDerived(cfg, recheckObject(cfg, s), &res); err != nil {
