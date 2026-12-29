@@ -34,6 +34,8 @@ go_binary(
 go_test(
     name = "proxy_test",
     srcs = ["generate_proxy_test.go"],
+    data = [
+        "//:copy_ffmpeg",
+    ],
     embed = [":proxy_lib"],
-    deps = ["//analyze/common"],
 )
