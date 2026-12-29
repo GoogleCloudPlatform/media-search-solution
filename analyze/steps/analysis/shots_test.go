@@ -122,34 +122,60 @@ func TestParseCutScores(t *testing.T) {
 }
 
 func TestCutArgs(t *testing.T) {
-	// The filter graph is one argument however the file is named, and the
-	// score files sit inside it.
+	// All four combinations of (dedup, snapTransitions).
 	media := "/mnt/bucket/My Film.mp4"
-	graph := cutGraph(0.08, "/tmp/cuts-1/raw.txt", "/tmp/cuts-1/dedup.txt")
-	if want := `[0:v]scale=320:-2,split=2[r][d];` +
-		`[r]select=gte(scene\,0.08),metadata=print:file=/tmp/cuts-1/raw.txt[raw];` +
-		`[d]mpdecimate=max=1,select=gte(scene\,0.08),metadata=print:file=/tmp/cuts-1/dedup.txt[dedup]`; graph != want {
-		t.Errorf("cutGraph(dedup) =\n%s\nwant\n%s", graph, want)
+	thumb := "/tmp/cuts-1/thumbs.gray"
+	cases := []struct {
+		name      string
+		dedup     bool
+		snap      bool
+		wantGraph string
+		wantArgs  []string
+	}{
+		{
+			"raw only", false, false,
+			`[0:v]scale=320:-2,select=gte(scene\,0.08),metadata=print:file=/tmp/cuts-1/raw.txt[raw]`,
+			[]string{"-v", "error", "-i", media, "-filter_complex", "", "-map", "[raw]", "-f", "null", "-"},
+		},
+		{
+			"dedup only", true, false,
+			`[0:v]scale=320:-2,split=2[r][d];[r]select=gte(scene\,0.08),metadata=print:file=/tmp/cuts-1/raw.txt[raw];[d]mpdecimate=max=1,select=gte(scene\,0.08),metadata=print:file=/tmp/cuts-1/dedup.txt[dedup]`,
+			[]string{"-v", "error", "-i", media, "-filter_complex", "", "-map", "[raw]", "-f", "null", "-", "-map", "[dedup]", "-f", "null", "-"},
+		},
+		{
+			"raw + thumbs", false, true,
+			`[0:v]scale=320:-2,split=2[r][t];[r]select=gte(scene\,0.08),metadata=print:file=/tmp/cuts-1/raw.txt[raw];[t]fps=8:start_time=0,scale=32:24,format=gray[thb]`,
+			[]string{"-v", "error", "-i", media, "-filter_complex", "", "-map", "[raw]", "-f", "null", "-", "-map", "[thb]", "-f", "rawvideo", thumb},
+		},
+		{
+			"dedup + thumbs", true, true,
+			`[0:v]scale=320:-2,split=3[r][d][t];[r]select=gte(scene\,0.08),metadata=print:file=/tmp/cuts-1/raw.txt[raw];[d]mpdecimate=max=1,select=gte(scene\,0.08),metadata=print:file=/tmp/cuts-1/dedup.txt[dedup];[t]fps=8:start_time=0,scale=32:24,format=gray[thb]`,
+			[]string{"-v", "error", "-i", media, "-filter_complex", "", "-map", "[raw]", "-f", "null", "-", "-map", "[dedup]", "-f", "null", "-", "-map", "[thb]", "-f", "rawvideo", thumb},
+		},
 	}
-	args, err := common.BuildCommandArgs(cutDedupArgs, media, graph)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []string{"-v", "error", "-i", media, "-filter_complex", graph, "-map", "[raw]", "-f", "null", "-", "-map", "[dedup]", "-f", "null", "-"}
-	if !slices.Equal(args, want) {
-		t.Errorf("cut pass arguments = %q, want %q", args, want)
-	}
-	// Without the de-duplicated list: one branch, one output.
-	single := cutGraph(0.08, "/tmp/cuts-1/raw.txt", "")
-	if want := `[0:v]scale=320:-2,select=gte(scene\,0.08),metadata=print:file=/tmp/cuts-1/raw.txt[raw]`; single != want {
-		t.Errorf("cutGraph(raw only) = %s, want %s", single, want)
-	}
-	args, err = common.BuildCommandArgs(cutArgs, media, single)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"-v", "error", "-i", media, "-filter_complex", single, "-map", "[raw]", "-f", "null", "-"}; !slices.Equal(args, want) {
-		t.Errorf("raw-only cut pass arguments = %q, want %q", args, want)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dedupFile := ""
+			if tc.dedup {
+				dedupFile = "/tmp/cuts-1/dedup.txt"
+			}
+			graph := cutGraph(0.08, "/tmp/cuts-1/raw.txt", dedupFile, tc.snap)
+			if graph != tc.wantGraph {
+				t.Errorf("cutGraph(%v, %v) =\n%s\nwant\n%s", tc.dedup, tc.snap, graph, tc.wantGraph)
+			}
+			vals := []string{media, graph}
+			if tc.snap {
+				vals = append(vals, thumb)
+			}
+			args, err := common.BuildCommandArgs(cutPassArgs(tc.dedup, tc.snap), vals...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.wantArgs[5] = tc.wantGraph
+			if !slices.Equal(args, tc.wantArgs) {
+				t.Errorf("cutPassArgs(%v, %v) = %q, want %q", tc.dedup, tc.snap, args, tc.wantArgs)
+			}
+		})
 	}
 }
 
@@ -162,7 +188,7 @@ func TestDetectCutsRejectsUnsafeTempDir(t *testing.T) {
 	}
 	t.Setenv("TMPDIR", dir)
 	t.Setenv("FFMPEG_PATH", filepath.Join(dir, "no-ffmpeg"))
-	if _, _, err := detectCuts("/mnt/bucket/video.mp4", 0.08, true); err == nil || !strings.Contains(err.Error(), "filter graph") {
+	if _, err := detectCuts("/mnt/bucket/video.mp4", 0.08, true, nil); err == nil || !strings.Contains(err.Error(), "filter graph") {
 		t.Errorf("detectCuts with TMPDIR %q: error %v, want one about the filter graph", dir, err)
 	}
 }
@@ -186,6 +212,11 @@ func TestShotsDefaults(t *testing.T) {
 	}
 	if !cloud.NewConfig().Shots.MotionGuard {
 		t.Errorf("NewConfig().Shots.MotionGuard = false, want true")
+	}
+	// With snap_transitions enabled, score_floor also stays at or below soft_cut_threshold.
+	got = shotsDefaults(cloud.Shots{ScoreFloor: 0.2, CutThreshold: 0.2}, cloud.Segmentation{SceneThreshold: "0.3", SnapTransitions: true, SoftCutThreshold: 0.10})
+	if got.ScoreFloor != 0.10 {
+		t.Errorf("shotsDefaults(snap_transitions, soft 0.10): floor %v, want 0.10", got.ScoreFloor)
 	}
 }
 
@@ -393,22 +424,22 @@ func TestBuildShotList(t *testing.T) {
 	// 9_800 and 10_300 sit within 500 ms of the segment boundary at 10_000, and
 	// 20_000 is the boundary itself: none of them starts a shot.
 	cuts := []int64{3_000, 9_800, 10_300, 15_000, 20_000, 25_000}
-	got := buildShotList(spans, cuts, 500)
+	got := buildShotList(spans, cuts, 500, false)
 	want := []SegmentShots{
 		{Sequence: 1, StartMs: 0, EndMs: 10_000, Shots: []Shot{
-			{1, 0, 3_000, TransitionStart, TransitionCut},
-			{2, 3_000, 10_000, TransitionCut, TransitionCut},
+			{1, 0, 3_000, TransitionStart, TransitionCut, "", ""},
+			{2, 3_000, 10_000, TransitionCut, TransitionCut, "", ""},
 		}},
 		{Sequence: 2, StartMs: 10_000, EndMs: 20_000, Shots: []Shot{
-			{1, 10_000, 15_000, TransitionCut, TransitionCut},
-			{2, 15_000, 20_000, TransitionCut, TransitionSegment},
+			{1, 10_000, 15_000, TransitionCut, TransitionCut, "", ""},
+			{2, 15_000, 20_000, TransitionCut, TransitionSegment, "", ""},
 		}},
 		{Sequence: 3, StartMs: 20_000, EndMs: 30_000, Shots: []Shot{
-			{1, 20_000, 25_000, TransitionSegment, TransitionCut},
-			{2, 25_000, 30_000, TransitionCut, TransitionSegment},
+			{1, 20_000, 25_000, TransitionSegment, TransitionCut, "", ""},
+			{2, 25_000, 30_000, TransitionCut, TransitionSegment, "", ""},
 		}},
 		{Sequence: 4, StartMs: 30_000, EndMs: 31_000, Shots: []Shot{
-			{1, 30_000, 31_000, TransitionSegment, TransitionEnd},
+			{1, 30_000, 31_000, TransitionSegment, TransitionEnd, "", ""},
 		}},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -426,16 +457,76 @@ func TestBuildShotList(t *testing.T) {
 		}
 	}
 	// Short segment (< minShotMs), KindCutGap transition, and assembleShotList metadata.
-	short := buildShotList([]*model.TimeSpan{{StartMs: 0, EndMs: 300, Source: KindStart}, {StartMs: 300, EndMs: 2_000, Source: KindCutGap}}, []int64{150}, 500)
+	short := buildShotList([]*model.TimeSpan{{StartMs: 0, EndMs: 300, Source: KindStart}, {StartMs: 300, EndMs: 2_000, Source: KindCutGap}}, []int64{150}, 500, false)
 	if len(short) != 2 || len(short[0].Shots) != 1 || short[0].Shots[0].TransitionOut != TransitionCut || short[1].Shots[0].TransitionIn != TransitionCut {
 		t.Errorf("buildShotList(short + KindCutGap) = %+v", short)
 	}
-	if len(buildShotList(nil, cuts, 500)) != 0 {
+	if len(buildShotList(nil, cuts, 500, false)) != 0 {
 		t.Errorf("buildShotList(nil) should be empty")
 	}
 	assembled := assembleShotList(CandidateData{CutsMs: []int64{3_000}}, spans[:1], FrameRate{25, 1}, cloud.Segmentation{SceneThreshold: "0.3"}, testShots(true))
 	if assembled.Settings.Frames != FramesSnapping || assembled.Settings.Scored || len(assembled.Segments[0].Shots) != 2 {
 		t.Errorf("assembleShotList(snapping fallback) = %+v", assembled)
+	}
+}
+
+func TestEdgeTransition(t *testing.T) {
+	tests := []struct {
+		source     string
+		snap       bool
+		wantTr     string
+		wantReason string
+	}{
+		{KindCut, true, TransitionCut, ""},
+		{KindCutGap, true, TransitionCut, ""},
+		{"cut+speech", true, TransitionCut, ""},
+		{KindSoftCut, true, TransitionCut, ""},
+		{"soft_cut+gap", true, TransitionCut, ""},
+		{"soft_cut+speech", true, TransitionCut, ""},
+		{KindFade, true, TransitionFade, ""},
+		{"fade+gap", true, TransitionFade, ""},
+		{"fade+speech", true, TransitionFade, ""},
+		{KindDissolve, true, TransitionDissolve, ""},
+		{"dissolve+gap", true, TransitionDissolve, ""},
+		{"dissolve+speech", true, TransitionDissolve, ""},
+		{KindGap, true, TransitionSegment, ReasonNoTransition},
+		{KindSilence, true, TransitionSegment, ReasonNoTransition},
+		{KindModel, true, TransitionSegment, ReasonNoTransition},
+		{KindGap, false, TransitionSegment, ""},
+		{KindSilence, false, TransitionSegment, ""},
+		{KindModel, false, TransitionSegment, ""},
+	}
+	for _, tc := range tests {
+		tr, reason := edgeTransition(tc.source, tc.snap)
+		if tr != tc.wantTr || reason != tc.wantReason {
+			t.Errorf("edgeTransition(%q, %v) = (%q, %q), want (%q, %q)", tc.source, tc.snap, tr, reason, tc.wantTr, tc.wantReason)
+		}
+	}
+	// buildShotList omits reason on start/end and on transition edges, sets it on fallback edges when snapTransitions=true.
+	spans := []*model.TimeSpan{
+		{StartMs: 0, EndMs: 10_000, Source: KindStart},
+		{StartMs: 10_000, EndMs: 20_000, Source: "fade+speech"},
+		{StartMs: 20_000, EndMs: 30_000, Source: KindModel},
+		{StartMs: 30_000, EndMs: 40_000, Source: KindDissolve},
+	}
+	segs := buildShotList(spans, nil, 500, true)
+	if segs[0].Shots[0].TransitionIn != TransitionStart || segs[0].Shots[0].TransitionInReason != "" {
+		t.Errorf("first shot in: %+v", segs[0].Shots[0])
+	}
+	if segs[0].Shots[0].TransitionOut != TransitionFade || segs[0].Shots[0].TransitionOutReason != "" {
+		t.Errorf("first shot out: %+v", segs[0].Shots[0])
+	}
+	if segs[1].Shots[0].TransitionOut != TransitionSegment || segs[1].Shots[0].TransitionOutReason != ReasonNoTransition {
+		t.Errorf("second shot out: %+v", segs[1].Shots[0])
+	}
+	if segs[2].Shots[0].TransitionIn != TransitionSegment || segs[2].Shots[0].TransitionInReason != ReasonNoTransition {
+		t.Errorf("third shot in: %+v", segs[2].Shots[0])
+	}
+	if segs[2].Shots[0].TransitionOut != TransitionDissolve || segs[2].Shots[0].TransitionOutReason != "" {
+		t.Errorf("third shot out: %+v", segs[2].Shots[0])
+	}
+	if segs[3].Shots[0].TransitionOut != TransitionEnd || segs[3].Shots[0].TransitionOutReason != "" {
+		t.Errorf("last shot out: %+v", segs[3].Shots[0])
 	}
 }
 
@@ -454,9 +545,13 @@ func TestDetectCutsDropsRepeatedFrames(t *testing.T) {
 	if err != nil {
 		t.Skipf("can't make the test clip with %s: %v: %s", ffmpeg, err, out)
 	}
-	raw, dedup, err := detectCuts(clip, 0.08, true)
+	res, err := detectCuts(clip, 0.08, true, nil)
 	if err != nil {
 		t.Fatalf("detectCuts(dedup): %v", err)
+	}
+	raw, dedup := res.raw, res.dedup
+	if res.fades != nil || res.transitions != nil {
+		t.Errorf("detectCuts(no transitions) returned fades=%v transitions=%v, want nil", res.fades, res.transitions)
 	}
 	const cutMs = 2002 // the first frame of the bars
 	// The second frame of the clip scores against a previous difference of zero
@@ -495,9 +590,9 @@ func TestDetectCutsDropsRepeatedFrames(t *testing.T) {
 		t.Errorf("cuts_ms = %v, want [%d]", d.CutsMs, cutMs)
 	}
 	// Without the de-duplicated list the raw scores are the same.
-	rawOnly, none, err := detectCuts(clip, 0.08, false)
-	if err != nil || none != nil || !reflect.DeepEqual(rawOnly, raw) {
-		t.Errorf("detectCuts(no dedup) = %v, %v, %v; want the same raw scores, nil, nil", rawOnly, none, err)
+	rawOnly, err := detectCuts(clip, 0.08, false, nil)
+	if err != nil || rawOnly.dedup != nil || rawOnly.fades != nil || rawOnly.transitions != nil || !reflect.DeepEqual(rawOnly.raw, raw) {
+		t.Errorf("detectCuts(no dedup) = %+v, %v; want the same raw scores and nil optional slices", rawOnly, err)
 	}
 }
 

@@ -80,7 +80,95 @@ func segmentationDefaults(s cloud.Segmentation) cloud.Segmentation {
 	if _, err := strconv.ParseFloat(s.SceneThreshold, 64); err != nil {
 		s.SceneThreshold = "0.3"
 	}
+	if s.TransitionSnapWindowMs <= 0 {
+		s.TransitionSnapWindowMs = 5000
+	}
+	if s.FadeMinMs <= 0 {
+		s.FadeMinMs = 200
+	}
+	if s.DissolveResidualMax <= 0 {
+		s.DissolveResidualMax = 0.25
+	}
+	if s.DissolveAcrossMin <= 0 {
+		s.DissolveAcrossMin = 20.0
+	}
 	return s
+}
+
+func snapInsideSpeech(s cloud.Segmentation) bool {
+	return s.SnapInsideSpeech == nil || *s.SnapInsideSpeech
+}
+
+func transitionSnappingEnabled(s cloud.Segmentation) bool {
+	return s.SnapTransitions && s.Mode == SegmentationModeWindowed
+}
+
+func softCutThreshold(s cloud.Segmentation, dedup bool) float64 {
+	if s.SoftCutThreshold > 0 {
+		return s.SoftCutThreshold
+	}
+	if dedup {
+		return 0.12
+	}
+	return 0.15
+}
+
+func cutCandidates(cutsMs []int64) []Candidate {
+	out := make([]Candidate, len(cutsMs))
+	for i, ms := range cutsMs {
+		out[i] = Candidate{Ms: ms, Kind: KindCut}
+	}
+	return out
+}
+
+// guardedSoftCuts returns the motion-guarded frames meeting the soft-cut
+// threshold (shared by transitionCandidates and gradual-transition exclusion).
+func guardedSoftCuts(cand CandidateData, seg cloud.Segmentation, shots cloud.Shots) []CutScore {
+	strong, _ := strconv.ParseFloat(seg.SceneThreshold, 64)
+	frames, source := shotFrames(cand, dropRepeatedFrames(shots))
+	minScore := max(softCutThreshold(seg, source == FramesDedup), shots.ScoreFloor)
+	return guardedCuts(frames, minScore, shots, strong)
+}
+
+// transitionCandidates collects the Tier 0 snapping candidates from cand. When
+// seg.SnapTransitions is false it returns only cand.CutsMs (raw cuts above
+// scene_threshold). Otherwise it combines strong cuts, guarded soft cuts,
+// black/white fades and gradual transitions meeting the configured thresholds.
+func transitionCandidates(cand CandidateData, seg cloud.Segmentation, shots cloud.Shots) []Candidate {
+	if !seg.SnapTransitions {
+		return cutCandidates(cand.CutsMs)
+	}
+	out := make([]Candidate, 0, len(cand.CutsMs)+len(cand.Fades)+len(cand.Transitions))
+	strongSet := make(map[int64]bool, len(cand.CutsMs))
+	for _, ms := range cand.CutsMs {
+		strongSet[ms] = true
+		out = append(out, Candidate{Ms: ms, Kind: KindCut})
+	}
+	for _, f := range guardedSoftCuts(cand, seg, shots) {
+		if strongSet[f.Ms] {
+			continue
+		}
+		out = append(out, Candidate{Ms: f.Ms, Kind: KindSoftCut})
+	}
+	for _, f := range cand.Fades {
+		if f.EndMs-f.StartMs >= int64(seg.FadeMinMs) {
+			out = append(out, Candidate{Ms: f.MidMs, Kind: KindFade})
+		}
+	}
+	for _, tr := range cand.Transitions {
+		if tr.Residual > seg.DissolveResidualMax || tr.Across < seg.DissolveAcrossMin {
+			continue
+		}
+		switch tr.Kind {
+		case GradualCut:
+			out = append(out, Candidate{Ms: tr.Ms, Kind: KindSoftCut})
+		case GradualFade, GradualDip:
+			out = append(out, Candidate{Ms: tr.Ms, Kind: KindFade})
+		case GradualDissolve:
+			out = append(out, Candidate{Ms: tr.Ms, Kind: KindDissolve})
+		}
+	}
+	return out
 }
 
 // transcriptionDefaults fills in values an older config may not set.
@@ -157,7 +245,9 @@ func consolidateWindows(genaiRunConfig *common.GenaiRunConfig, configs []*Window
 	if err := readDerived(cfg, derivedObject("boundaries", cfg), &cand); err != nil {
 		log.Printf("Warning: no boundary candidates (%v); boundaries keep model times", err)
 	}
-	cands := buildCandidates(cand.CutsMs, cand.Silences, utts, int64(seg.SilenceMinMs), probe.DurationMs, fps)
+	shots := shotsDefaults(genaiRunConfig.CloudConfig.Shots, seg)
+	transitions := transitionCandidates(cand, seg, shots)
+	cands := buildCandidates(transitions, cand.Silences, utts, int64(seg.SilenceMinMs), probe.DurationMs, fps, seg.SnapTransitions && snapInsideSpeech(seg), seg.SnapTransitions)
 
 	windows := make([]Window, len(configs))
 	summaries := make([]*model.MediaSummary, len(configs))
@@ -189,6 +279,10 @@ func mergeWindowSummaries(windows []Window, summaries []*model.MediaSummary, can
 	castSeen := map[string]bool{}
 	var cast []*model.CastMember
 	var raw []Boundary
+	transitionReach := int64(seg.SnapWindowMs)
+	if seg.SnapTransitions {
+		transitionReach = int64(seg.TransitionSnapWindowMs)
+	}
 	for i, obj := range summaries {
 		w := windows[i]
 		for _, m := range obj.Cast {
@@ -210,7 +304,7 @@ func mergeWindowSummaries(windows []Window, summaries []*model.MediaSummary, can
 			if abs < w.CoreStartSec || abs >= w.CoreEndSec {
 				continue // outside this window's core: the neighbour owns it
 			}
-			ms, kind, dist := snapBoundary(int64(abs)*1000, cands, int64(seg.SnapWindowMs), fps)
+			ms, kind, dist := snapBoundary(int64(abs)*1000, cands, transitionReach, int64(seg.SnapWindowMs), fps)
 			raw = append(raw, Boundary{Ms: ms, Window: i, Kind: kind, SnapDist: dist})
 		}
 	}

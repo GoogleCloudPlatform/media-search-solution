@@ -51,7 +51,8 @@ type ShotSettings struct {
 	// Scored is false when the boundary data predates stored scores, so only
 	// the cuts above segmentation.scene_threshold were available (Frames is
 	// FramesSnapping).
-	Scored bool `json:"scored"`
+	Scored          bool `json:"scored"`
+	SnapTransitions bool `json:"snap_transitions,omitempty"`
 }
 
 func get_shot_list(genaiRunConfig *common.GenaiRunConfig) {
@@ -82,8 +83,9 @@ func assembleShotList(cand CandidateData, spans []*model.TimeSpan, fps FrameRate
 			Frames: source, CutThreshold: shots.CutThreshold, StrongThreshold: strong, MinShotMs: shots.MinShotMs,
 			MotionGuard: shots.MotionGuard, MotionNeighbours: shots.MotionNeighbours,
 			MotionWindowMs: shots.MotionWindowMs, MotionScore: shots.MotionScore, Scored: source != FramesSnapping,
+			SnapTransitions: seg.SnapTransitions,
 		},
-		Segments: buildShotList(spans, shotCuts(frames, shots, strong, fps), int64(shots.MinShotMs)),
+		Segments: buildShotList(spans, shotCuts(frames, shots, strong, fps), int64(shots.MinShotMs), seg.SnapTransitions),
 	}
 }
 

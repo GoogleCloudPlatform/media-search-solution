@@ -28,7 +28,9 @@ type MediaFormatFilter struct {
 type TimeSpan struct {
 	Start string `json:"start"`
 	End   string `json:"end"`
-	// Set by the windowed segmentation: exact boundaries and what the start was snapped to.
+	// Set by the windowed segmentation: exact boundaries and what the start was
+	// snapped to (cut, soft_cut, fade, dissolve, with optional +gap/+speech
+	// suffix; or gap, silence, model, start).
 	StartMs int64  `json:"start_ms,omitempty"`
 	EndMs   int64  `json:"end_ms,omitempty"`
 	Source  string `json:"source,omitempty"`

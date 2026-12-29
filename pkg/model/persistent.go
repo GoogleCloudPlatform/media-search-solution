@@ -86,8 +86,10 @@ type Segment struct {
 	// windowed segmentation produced them; Start/End stay HH:MM:SS for compatibility.
 	StartMs int64 `json:"start_ms,omitempty" bigquery:"start_ms"`
 	EndMs   int64 `json:"end_ms,omitempty" bigquery:"end_ms"`
-	// BoundarySource records what the segment start was snapped to: cut, cut+gap,
-	// gap, silence, model (no candidate nearby) or start.
+	// BoundarySource records what the segment start was snapped to: a visual
+	// transition (cut, soft_cut, fade, dissolve, optionally suffixed +gap when
+	// inside an inter-utterance pause or +speech when inside an utterance), a
+	// fallback (gap, silence, model), or start.
 	BoundarySource string `json:"boundary_source,omitempty" bigquery:"boundary_source"`
 	// Transcript is the speech inside the segment, if a transcript was made.
 	Transcript string `json:"transcript,omitempty" bigquery:"transcript"`

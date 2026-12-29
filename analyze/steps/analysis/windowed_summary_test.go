@@ -27,12 +27,18 @@ func TestSegmentationDefaults(t *testing.T) {
 	want := cloud.Segmentation{
 		Mode: SegmentationModeWindowed, WindowSeconds: 300, OverlapSeconds: 60, SnapWindowMs: 1500, SeamMergeMs: 4000,
 		MinSegmentMs: 2000, SceneThreshold: "0.3", SilenceNoiseDb: -35, SilenceMinMs: 300,
+		TransitionSnapWindowMs: 5000, FadeMinMs: 200, DissolveResidualMax: 0.25, DissolveAcrossMin: 20.0,
 	}
 	if got != want {
 		t.Errorf("segmentationDefaults(empty) = %+v, want %+v", got, want)
 	}
+	if !snapInsideSpeech(got) {
+		t.Error("snapInsideSpeech(nil) = false, want true")
+	}
 	custom := cloud.Segmentation{WindowSeconds: 600, OverlapSeconds: 90, SnapWindowMs: 1000, SeamMergeMs: 3000,
-		MinSegmentMs: 1000, SceneThreshold: "0.4", SilenceNoiseDb: -40, SilenceMinMs: 500}
+		MinSegmentMs: 1000, SceneThreshold: "0.4", SilenceNoiseDb: -40, SilenceMinMs: 500,
+		SnapTransitions: true, TransitionSnapWindowMs: 3000, SoftCutThreshold: 0.14, FadeMinMs: 300,
+		DissolveResidualMax: 0.30, DissolveAcrossMin: 18.0}
 	if got := segmentationDefaults(custom); got != custom {
 		t.Errorf("segmentationDefaults(%+v) = %+v, want it unchanged", custom, got)
 	}
@@ -100,5 +106,87 @@ func TestMergeWindowSummaries(t *testing.T) {
 	}
 	if stats.raw != 4 {
 		t.Errorf("mergeWindowSummaries(...) raw boundaries = %d, want 4 (100, 268, 271, 420 s)", stats.raw)
+	}
+}
+
+func TestTransitionSnappingToggleAndCandidates(t *testing.T) {
+	cand := CandidateData{
+		CutsMs: []int64{10_000},
+		Cuts:   []CutScore{{10_000, 0.5}, {20_000, 0.16}},
+		CutsDedup: []CutScore{
+			{10_000, 0.5},  // already in CutsMs -> stays KindCut
+			{20_000, 0.13}, // soft cut (>= 0.12)
+			{25_000, 0.11}, // below 0.12
+		},
+		Fades: []Fade{
+			{StartMs: 30_000, EndMs: 30_375, MidMs: 30_187, Color: FadeBlack, Across: 40},
+			{StartMs: 35_000, EndMs: 35_125, MidMs: 35_062, Color: FadeWhite, Across: 40}, // below 200 ms
+		},
+		Transitions: []GradualTransition{
+			{Ms: 40_000, HalfMs: 1000, Residual: 0.15, Across: 30, Kind: GradualDissolve},
+			{Ms: 45_000, HalfMs: 1000, Residual: 0.20, Across: 30, Kind: GradualCut},
+			{Ms: 50_000, HalfMs: 1000, Residual: 0.20, Across: 30, Kind: GradualDip},
+			{Ms: 55_000, HalfMs: 1000, Residual: 0.30, Across: 30, Kind: GradualDissolve}, // above 0.25 residual
+			{Ms: 60_000, HalfMs: 1000, Residual: 0.15, Across: 18, Kind: GradualDissolve}, // below 20 across
+		},
+	}
+	segOff := segmentationDefaults(cloud.Segmentation{Mode: SegmentationModeWindowed})
+	shots := shotsDefaults(cloud.Shots{Enabled: true, MotionGuard: true}, segOff)
+	if got, want := transitionCandidates(cand, segOff, shots), []Candidate{{10_000, KindCut}}; !slices.Equal(got, want) {
+		t.Errorf("snap_transitions=false candidates = %v, want %v", got, want)
+	}
+
+	segOn := segmentationDefaults(cloud.Segmentation{Mode: SegmentationModeWindowed, SnapTransitions: true})
+	got := transitionCandidates(cand, segOn, shots)
+	want := []Candidate{
+		{10_000, KindCut},
+		{20_000, KindSoftCut},
+		{30_187, KindFade},
+		{40_000, KindDissolve},
+		{45_000, KindSoftCut},
+		{50_000, KindFade},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("snap_transitions=true candidates = %v, want %v", got, want)
+	}
+
+	// Raw fallback uses 0.15 default when SoftCutThreshold is omitted (0).
+	off := false
+	shotsRaw := shotsDefaults(cloud.Shots{DropRepeatedFrames: &off}, segOn)
+	candRaw := CandidateData{Cuts: []CutScore{{12_000, 0.13}, {14_000, 0.16}}}
+	if got, want := transitionCandidates(candRaw, segOn, shotsRaw), []Candidate{{14_000, KindSoftCut}}; !slices.Equal(got, want) {
+		t.Errorf("raw soft-cut default = %v, want %v", got, want)
+	}
+
+	// mergeWindowSummaries with snap_transitions=false ignores a dissolve 4 s away.
+	windows := []Window{{0, 60, 0, 60}}
+	sums := []*model.MediaSummary{{SegmentTimeStamps: []*model.TimeSpan{{Start: "00:00:00", End: "00:00:20"}, {Start: "00:00:20", End: "00:01:00"}}}}
+	cands := []Candidate{{24_000, KindDissolve}}
+	outOff, _ := mergeWindowSummaries(windows, sums, cands, segOff, FrameRate{}, 60_000, 60)
+	if outOff.SegmentTimeStamps[1].StartMs != 20_000 || outOff.SegmentTimeStamps[1].Source != KindModel {
+		t.Errorf("snap_transitions=false snapped to 4 s dissolve: %+v", outOff.SegmentTimeStamps[1])
+	}
+	outOn, _ := mergeWindowSummaries(windows, sums, cands, segOn, FrameRate{}, 60_000, 60)
+	if outOn.SegmentTimeStamps[1].StartMs != 24_000 || outOn.SegmentTimeStamps[1].Source != KindDissolve {
+		t.Errorf("snap_transitions=true missed 4 s dissolve: %+v", outOn.SegmentTimeStamps[1])
+	}
+
+	// transitionSnappingEnabled requires windowed mode.
+	if transitionSnappingEnabled(cloud.Segmentation{SnapTransitions: true, Mode: "chunked"}) {
+		t.Error("transitionSnappingEnabled(chunked) = true, want false")
+	}
+
+	// Legacy v1.2.0 boundary data (CutsMs only; Cuts, CutsDedup, Fades, Transitions all nil) falls back safely.
+	legacy := CandidateData{CutsMs: []int64{10_000, 25_000}}
+	if got, want := transitionCandidates(legacy, segOn, shots), []Candidate{{10_000, KindCut}, {25_000, KindCut}}; !slices.Equal(got, want) {
+		t.Errorf("legacy v1.2.0 candidates = %v, want %v", got, want)
+	}
+
+	// soft_cut_threshold below shots.ScoreFloor is clamped to ScoreFloor.
+	segLow := segmentationDefaults(cloud.Segmentation{Mode: SegmentationModeWindowed, SnapTransitions: true, SoftCutThreshold: 0.05})
+	shotsFloor := cloud.Shots{Enabled: true, ScoreFloor: 0.10, MotionGuard: false}
+	candFloor := CandidateData{CutsDedup: []CutScore{{10_000, 0.08}, {15_000, 0.11}}}
+	if got, want := transitionCandidates(candFloor, segLow, shotsFloor), []Candidate{{15_000, KindSoftCut}}; !slices.Equal(got, want) {
+		t.Errorf("score_floor clamp candidates = %v, want %v", got, want)
 	}
 }

@@ -1,0 +1,110 @@
+// Copyright 2026 Google, LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package cloud
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/BurntSushi/toml"
+)
+
+func TestSegmentationSnapInsideSpeech(t *testing.T) {
+	t.Run("omitted leaves pointer nil", func(t *testing.T) {
+		var cfg Config
+		if _, err := toml.Decode("[segmentation]\nsnap_transitions = true\n", &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if !cfg.Segmentation.SnapTransitions {
+			t.Error("SnapTransitions = false, want true")
+		}
+		if cfg.Segmentation.SnapInsideSpeech != nil {
+			t.Errorf("SnapInsideSpeech = %v, want nil when omitted", *cfg.Segmentation.SnapInsideSpeech)
+		}
+	})
+
+	t.Run("explicit false", func(t *testing.T) {
+		var cfg Config
+		if _, err := toml.Decode("[segmentation]\nsnap_inside_speech = false\n", &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Segmentation.SnapInsideSpeech == nil || *cfg.Segmentation.SnapInsideSpeech {
+			t.Errorf("SnapInsideSpeech = %v, want pointer to false", cfg.Segmentation.SnapInsideSpeech)
+		}
+	})
+
+	t.Run("two-file overlay overrides true to false", func(t *testing.T) {
+		var cfg Config
+		if _, err := toml.Decode("[segmentation]\nsnap_inside_speech = true\n", &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Segmentation.SnapInsideSpeech == nil || !*cfg.Segmentation.SnapInsideSpeech {
+			t.Fatalf("after base: SnapInsideSpeech = %v, want true", cfg.Segmentation.SnapInsideSpeech)
+		}
+		if _, err := toml.Decode("[segmentation]\nsnap_inside_speech = false\n", &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Segmentation.SnapInsideSpeech == nil || *cfg.Segmentation.SnapInsideSpeech {
+			t.Errorf("after overlay: SnapInsideSpeech = %v, want false", cfg.Segmentation.SnapInsideSpeech)
+		}
+	})
+
+	t.Run("LoadConfig overlay overrides true to false", func(t *testing.T) {
+		dir := t.TempDir()
+		base := "[segmentation]\nsnap_transitions = true\nsnap_inside_speech = true\ntransition_snap_window_ms = 5000\n"
+		env := "[segmentation]\nsnap_inside_speech = false\n"
+		if err := os.WriteFile(filepath.Join(dir, ".env.toml"), []byte(base), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".env.prod.toml"), []byte(env), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(EnvConfigFilePrefix, dir)
+		t.Setenv(EnvConfigRuntime, "prod")
+		cfg := NewConfig()
+		LoadConfig(cfg)
+		if !cfg.Segmentation.SnapTransitions || cfg.Segmentation.TransitionSnapWindowMs != 5000 {
+			t.Errorf("base fields lost: %+v", cfg.Segmentation)
+		}
+		if cfg.Segmentation.SnapInsideSpeech == nil || *cfg.Segmentation.SnapInsideSpeech {
+			t.Errorf("SnapInsideSpeech = %v, want false after LoadConfig overlay", cfg.Segmentation.SnapInsideSpeech)
+		}
+	})
+
+	t.Run("all transition snapping fields decode from TOML", func(t *testing.T) {
+		raw := `[segmentation]
+snap_transitions = true
+transition_snap_window_ms = 4500
+snap_inside_speech = true
+soft_cut_threshold = 0
+fade_min_ms = 250
+dissolve_residual_max = 0.22
+dissolve_across_min = 18.5
+`
+		cfg := NewConfig()
+		if _, err := toml.Decode(raw, cfg); err != nil {
+			t.Fatal(err)
+		}
+		s := cfg.Segmentation
+		if !s.SnapTransitions || s.TransitionSnapWindowMs != 4500 || s.SnapInsideSpeech == nil || !*s.SnapInsideSpeech ||
+			s.SoftCutThreshold != 0 || s.FadeMinMs != 250 || s.DissolveResidualMax != 0.22 || s.DissolveAcrossMin != 18.5 {
+			t.Errorf("decoded Segmentation = %+v", s)
+		}
+		if !cfg.Shots.MotionGuard {
+			t.Error("NewConfig().Shots.MotionGuard = false, want true")
+		}
+	})
+}

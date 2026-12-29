@@ -36,19 +36,27 @@ type CutScore struct {
 
 // Shot transitions.
 const (
-	TransitionStart   = "start"   // the media starts
-	TransitionEnd     = "end"     // the media ends
-	TransitionCut     = "cut"     // a detected cut
-	TransitionSegment = "segment" // a segment boundary that isn't on a cut splits a longer shot
+	TransitionStart    = "start"    // the media starts
+	TransitionEnd      = "end"      // the media ends
+	TransitionCut      = "cut"      // a detected cut
+	TransitionFade     = "fade"     // a detected fade or dip through black/white
+	TransitionDissolve = "dissolve" // a detected gradual transition (dissolve)
+	TransitionSegment  = "segment"  // a segment boundary that isn't on a transition splits a longer shot
 )
+
+// ReasonNoTransition marks a segment edge where no visual transition was found
+// within transition_snap_window_ms while snap_transitions is enabled.
+const ReasonNoTransition = "no_transition_detected"
 
 // Shot is one shot inside a segment. Times are absolute media milliseconds.
 type Shot struct {
-	Index         int    `json:"index"` // from 1 within its segment
-	StartMs       int64  `json:"start_ms"`
-	EndMs         int64  `json:"end_ms"`
-	TransitionIn  string `json:"transition_in"`
-	TransitionOut string `json:"transition_out"`
+	Index               int    `json:"index"` // from 1 within its segment
+	StartMs             int64  `json:"start_ms"`
+	EndMs               int64  `json:"end_ms"`
+	TransitionIn        string `json:"transition_in"`
+	TransitionOut       string `json:"transition_out"`
+	TransitionInReason  string `json:"transition_in_reason,omitempty"`
+	TransitionOutReason string `json:"transition_out_reason,omitempty"`
 }
 
 // SegmentShots holds the shots of one segment, in order.
@@ -88,6 +96,9 @@ func shotsDefaults(s cloud.Shots, seg cloud.Segmentation) cloud.Shots {
 		s.ScoreFloor = min(s.ScoreFloor, t)
 	}
 	s.ScoreFloor = min(s.ScoreFloor, s.CutThreshold)
+	if seg.SnapTransitions {
+		s.ScoreFloor = min(s.ScoreFloor, softCutThreshold(seg, dropRepeatedFrames(s)))
+	}
 	s.MotionScore = max(s.MotionScore, s.ScoreFloor) // frames below the floor aren't stored, so the guard can't count them
 	return s
 }
@@ -172,6 +183,25 @@ func cutsAbove(frames []CutScore, threshold float64) []int64 {
 	return out
 }
 
+// guardedCuts returns the frames scoring at least minScore, sorted by time,
+// minus the weak ones (scoring below strong) dropped by the motion guard.
+// Unlike shotCuts, it does not quantize or collapse frames closer than MinShotMs.
+func guardedCuts(frames []CutScore, minScore float64, s cloud.Shots, strong float64) []CutScore {
+	sorted := append([]CutScore(nil), frames...)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Ms < sorted[j].Ms })
+	var out []CutScore
+	for i, f := range sorted {
+		if f.Score < minScore {
+			continue
+		}
+		if f.Score < strong && s.MotionGuard && busyFrame(sorted, i, s) {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
 // shotCuts picks the shot cuts from the scored frames: every frame scoring at
 // least s.CutThreshold, minus the weak ones the motion guard drops, with a cut
 // less than s.MinShotMs after the previous one counted as the same cut (preferring
@@ -179,14 +209,9 @@ func cutsAbove(frames []CutScore, threshold float64) []int64 {
 // earlier weak one). Frames scoring at least strong (segmentation.scene_threshold)
 // are always cuts. Times are quantized to frame starts, like segment boundaries.
 func shotCuts(frames []CutScore, s cloud.Shots, strong float64, fps FrameRate) []int64 {
-	sorted := append([]CutScore(nil), frames...)
-	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Ms < sorted[j].Ms })
 	var out []int64
 	var lastScore float64
-	for i, f := range sorted {
-		if f.Score < s.CutThreshold || (f.Score < strong && s.MotionGuard && busyFrame(sorted, i, s)) {
-			continue
-		}
+	for _, f := range guardedCuts(frames, s.CutThreshold, s, strong) {
 		ms := fps.quantize(f.Ms)
 		if n := len(out); n > 0 && ms-out[n-1] < int64(s.MinShotMs) {
 			if (ms-out[n-1] <= motionNearMs && f.Score > lastScore) || (lastScore < strong && f.Score >= strong) {
@@ -219,11 +244,22 @@ func busyFrame(frames []CutScore, i int, s cloud.Shots) bool {
 }
 
 // edgeTransition tells what a segment boundary is from what it was snapped to.
-func edgeTransition(source string) string {
-	if source == KindCut || source == KindCutGap {
-		return TransitionCut
+// When snapTransitions is true, fallback edges (gap, silence, model) return
+// TransitionSegment with ReasonNoTransition.
+func edgeTransition(source string, snapTransitions bool) (string, string) {
+	switch baseKind(source) {
+	case KindCut, KindSoftCut:
+		return TransitionCut, ""
+	case KindFade:
+		return TransitionFade, ""
+	case KindDissolve:
+		return TransitionDissolve, ""
+	default:
+		if snapTransitions {
+			return TransitionSegment, ReasonNoTransition
+		}
+		return TransitionSegment, ""
 	}
-	return TransitionSegment
 }
 
 // buildShotList splits each segment at the shot cuts inside it. A cut is kept
@@ -231,16 +267,17 @@ func edgeTransition(source string) string {
 // cut) and from the segment end, so no shot is shorter than minShotMs unless its
 // whole segment is. A shot that crosses a segment boundary becomes two shots,
 // so every shot belongs to exactly one segment. cuts must be sorted.
-func buildShotList(spans []*model.TimeSpan, cuts []int64, minShotMs int64) []SegmentShots {
+func buildShotList(spans []*model.TimeSpan, cuts []int64, minShotMs int64, snapTransitions bool) []SegmentShots {
 	out := make([]SegmentShots, 0, len(spans))
 	for i, sp := range spans {
 		a, b := sp.StartMs, sp.EndMs
 		in, last := TransitionStart, TransitionEnd
+		var inReason, outReason string
 		if i > 0 {
-			in = edgeTransition(sp.Source)
+			in, inReason = edgeTransition(sp.Source, snapTransitions)
 		}
 		if i+1 < len(spans) {
-			last = edgeTransition(spans[i+1].Source)
+			last, outReason = edgeTransition(spans[i+1].Source, snapTransitions)
 		}
 		edges := []int64{a}
 		for k := sort.Search(len(cuts), func(k int) bool { return cuts[k] > a }); k < len(cuts) && cuts[k] < b; k++ {
@@ -254,9 +291,11 @@ func buildShotList(spans []*model.TimeSpan, cuts []int64, minShotMs int64) []Seg
 			sh := Shot{Index: k + 1, StartMs: edges[k], EndMs: edges[k+1], TransitionIn: TransitionCut, TransitionOut: TransitionCut}
 			if k == 0 {
 				sh.TransitionIn = in
+				sh.TransitionInReason = inReason
 			}
 			if k+2 == len(edges) {
 				sh.TransitionOut = last
+				sh.TransitionOutReason = outReason
 			}
 			seg.Shots = append(seg.Shots, sh)
 		}

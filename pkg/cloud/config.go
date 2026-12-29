@@ -148,12 +148,27 @@ type Segmentation struct {
 	Mode           string `toml:"mode"`
 	WindowSeconds  int    `toml:"window_seconds"`   // Window length for the summary model.
 	OverlapSeconds int    `toml:"overlap_seconds"`  // Overlap between consecutive windows.
-	SnapWindowMs   int    `toml:"snap_window_ms"`   // Max distance to move a boundary to a cut, speech gap or silence.
+	SnapWindowMs   int    `toml:"snap_window_ms"`   // Max distance to move a boundary to a cut (when snap_transitions is off), speech gap or silence.
 	SeamMergeMs    int    `toml:"seam_merge_ms"`    // Boundaries from neighbouring windows closer than this are merged.
 	MinSegmentMs   int    `toml:"min_segment_ms"`   // Boundaries that would create shorter segments are dropped.
 	SceneThreshold string `toml:"scene_threshold"`  // ffmpeg scene-change score for cut detection.
 	SilenceNoiseDb int    `toml:"silence_noise_db"` // silencedetect noise floor in dB (negative).
 	SilenceMinMs   int    `toml:"silence_min_ms"`   // Minimum silence and speech-gap length used as a candidate.
+	// SnapTransitions extends boundary snapping to guarded soft cuts, black/white
+	// fades and gradual transitions (dissolves) within TransitionSnapWindowMs.
+	// Unset (false) keeps snapping to raw cuts above SceneThreshold within SnapWindowMs.
+	SnapTransitions        bool `toml:"snap_transitions"`
+	TransitionSnapWindowMs int  `toml:"transition_snap_window_ms"` // Max distance to move a boundary to a visual transition when SnapTransitions is on.
+	// SnapInsideSpeech keeps visual transitions that fall inside a spoken
+	// utterance (tagged "+speech") when SnapTransitions is on. Unset means true.
+	SnapInsideSpeech *bool `toml:"snap_inside_speech"`
+	// SoftCutThreshold is the minimum scene score for guarded soft-cut snapping
+	// (0 uses the mode default: 0.12 on de-duplicated scores, 0.15 on raw scores;
+	// clamped to at least shots.score_floor).
+	SoftCutThreshold    float64 `toml:"soft_cut_threshold"`
+	FadeMinMs           int     `toml:"fade_min_ms"`           // Minimum contiguous black/white stretch duration in ms.
+	DissolveResidualMax float64 `toml:"dissolve_residual_max"` // Max relative L1 residual for snapping to a gradual transition.
+	DissolveAcrossMin   float64 `toml:"dissolve_across_min"`   // Min endpoint MAD (0-255) for snapping to a gradual transition.
 }
 
 // Shots configures the shot list built inside each segment from the cut pass's

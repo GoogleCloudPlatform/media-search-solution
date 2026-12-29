@@ -84,11 +84,19 @@ type CandidateData struct {
 	Cuts []CutScore `json:"cuts,omitempty"`
 	// CutsDedup holds the same for the frames left after repeated frames are
 	// dropped (dedupFilter), each scored against the previous frame kept; the
-	// shot list prefers it. It is null when the cut pass didn't score them (no
-	// shot list, or shots.drop_repeated_frames off; older boundary data lacks
-	// it) and [] when it did and no frame reached the floor, so it has no
-	// omitempty.
+	// shot list and soft-cut snapping prefer it. It is null when the cut pass
+	// didn't score them (neither the shot list nor transition snapping is on,
+	// or shots.drop_repeated_frames is off; older boundary data lacks it) and
+	// [] when it did and no frame reached the floor, so it has no omitempty.
 	CutsDedup []CutScore `json:"cuts_dedup"`
+	// Fades holds contiguous black/white stretches whose two sides differ.
+	// Transitions holds monotonic linear blends stored down to loose floors
+	// (residual <= 0.35, across >= 15) so snapping thresholds can be tuned
+	// without re-decoding. Both are null when transition detection didn't run
+	// (snap_transitions off or older boundary data) and [] when it ran and
+	// found none.
+	Fades       []Fade              `json:"fades"`
+	Transitions []GradualTransition `json:"transitions"`
 }
 
 // setCuts stores the cut pass's scores. Snapping reads only the raw scores, so
@@ -102,10 +110,12 @@ const (
 	probeArgs   = "-v error -show_entries stream=codec_type,r_frame_rate:format=duration -of json %s"
 	audioArgs   = "-v error -y -ss %s -to %s -i %s -vn -ac 1 -ar 16000 -b:a 64k %s"
 	silenceArgs = "-v info -i %s -vn -af %s -f null -"
-	// The cut pass's filter graph (cutGraph) writes its scores to files; its
-	// outputs are discarded.
-	cutArgs      = "-v error -i %s -filter_complex %s -map [raw] -f null -"
-	cutDedupArgs = cutArgs + " -map [dedup] -f null -"
+	// The cut pass's filter graph (cutGraph) writes its scores to files; the
+	// optional thumbnail branch writes raw 32x24 grayscale frames to a temp file.
+	cutArgs           = "-v error -i %s -filter_complex %s -map [raw] -f null -"
+	cutDedupArgs      = cutArgs + " -map [dedup] -f null -"
+	cutThumbsArgs     = cutArgs + " -map [thb] -f rawvideo %s"
+	cutDedupThumbArgs = cutDedupArgs + " -map [thb] -f rawvideo %s"
 )
 
 // dedupFilter drops a frame that repeats the previous one, but never two frames
@@ -251,8 +261,12 @@ func get_boundary_candidates(genaiRunConfig *common.GenaiRunConfig) {
 	seg := segmentationDefaults(genaiRunConfig.CloudConfig.Segmentation)
 	shots := shotsDefaults(genaiRunConfig.CloudConfig.Shots, seg)
 	sceneThreshold, _ := strconv.ParseFloat(seg.SceneThreshold, 64) // segmentationDefaults keeps it parseable
-	// Only the shot list reads the de-duplicated scores.
-	dedup := shotListEnabled(genaiRunConfig.CloudConfig) && dropRepeatedFrames(shots)
+	wantTransitions := transitionSnappingEnabled(seg)
+	dedup := (shotListEnabled(genaiRunConfig.CloudConfig) || wantTransitions) && dropRepeatedFrames(shots)
+	var trans *transitionOptions
+	if wantTransitions {
+		trans = &transitionOptions{seg: seg, shots: shots, sceneThreshold: sceneThreshold}
+	}
 	step := common.NewBasicStepConfig(cfg, common.BOUNDARY_CANDIDATES_STEP, func() (string, error) {
 		path, err := inputPath(cfg)
 		if err != nil {
@@ -273,12 +287,14 @@ func get_boundary_candidates(genaiRunConfig *common.GenaiRunConfig) {
 				// raw cuts above scene_threshold snap segment boundaries (as before), and
 				// the shot list reads the lower scores, measured after repeated frames are
 				// dropped when drop_repeated_frames is on.
-				raw, deduped, err := detectCuts(path, shots.ScoreFloor, dedup)
+				res, err := detectCuts(path, shots.ScoreFloor, dedup, trans)
 				if err != nil {
 					cutErr = fmt.Errorf("cut detection: %w", err)
 					return
 				}
-				data.setCuts(raw, deduped, sceneThreshold)
+				data.setCuts(res.raw, res.dedup, sceneThreshold)
+				data.Fades = res.fades
+				data.Transitions = res.transitions
 			}()
 		}
 		if probe.HasAudio {
@@ -308,32 +324,76 @@ func get_boundary_candidates(genaiRunConfig *common.GenaiRunConfig) {
 		if data.CutsDedup != nil {
 			summary["scored_frames_dedup"] = len(data.CutsDedup)
 		}
+		if data.Fades != nil {
+			summary["fades"] = len(data.Fades)
+		}
+		if data.Transitions != nil {
+			summary["transitions"] = len(data.Transitions)
+		}
 		b, _ := json.Marshal(summary)
 		return string(b), nil
 	})
 	step.RunStep()
 }
 
+type transitionOptions struct {
+	seg            cloud.Segmentation
+	shots          cloud.Shots
+	sceneThreshold float64
+}
+
+type cutPassResult struct {
+	raw         []CutScore
+	dedup       []CutScore
+	fades       []Fade
+	transitions []GradualTransition
+}
+
+func cutPassArgs(dedup, snapTransitions bool) string {
+	switch {
+	case dedup && snapTransitions:
+		return cutDedupThumbArgs
+	case dedup:
+		return cutDedupArgs
+	case snapTransitions:
+		return cutThumbsArgs
+	default:
+		return cutArgs
+	}
+}
+
 // detectCuts runs the cut pass on the media at path: one decode, scaled to 320
 // px wide, with ffmpeg's scene score for every frame against the one before it.
-// raw holds every frame scoring at least floor. With dedup, deduped holds the
+// raw holds every frame scoring at least floor. With dedup, dedup holds the
 // same for the frames left after dedupFilter, scored against the previous frame
-// kept (an empty, non-nil list when none reached the floor); otherwise it is nil.
-func detectCuts(path string, floor float64, dedup bool) (raw, deduped []CutScore, err error) {
+// kept (empty, non-nil when none reached the floor); otherwise it is nil. With
+// trans != nil, an additional 8 fps 32x24 grayscale branch is written to a temp
+// file and scanned in Go for fades and gradual transitions before the temp dir
+// is removed; fades and transitions are non-nil when measured, nil otherwise.
+func detectCuts(path string, floor float64, dedup bool, trans *transitionOptions) (cutPassResult, error) {
+	var res cutPassResult
 	dir, err := os.MkdirTemp("", "cuts-")
 	if err != nil {
-		return nil, nil, err
+		return res, err
 	}
 	defer os.RemoveAll(dir)
 	if !filterSafePath.MatchString(dir) {
-		return nil, nil, fmt.Errorf("temporary directory %q can't be named in an ffmpeg filter graph", dir)
+		return res, fmt.Errorf("temporary directory %q can't be named in an ffmpeg filter graph", dir)
 	}
-	rawFile, dedupFile, args := filepath.Join(dir, "raw.txt"), "", cutArgs
+	wantThumbs := trans != nil
+	rawFile, dedupFile := filepath.Join(dir, "raw.txt"), ""
 	if dedup {
-		dedupFile, args = filepath.Join(dir, "dedup.txt"), cutDedupArgs
+		dedupFile = filepath.Join(dir, "dedup.txt")
 	}
-	if _, se, err := runFF(ffmpegPath(), args, path, cutGraph(floor, rawFile, dedupFile)); err != nil {
-		return nil, nil, fmt.Errorf("%w: %s", err, tail(se, maxStoredErrorBytes))
+	graph := cutGraph(floor, rawFile, dedupFile, wantThumbs)
+	vals := []string{path, graph}
+	thumbFile := ""
+	if wantThumbs {
+		thumbFile = filepath.Join(dir, "thumbs.gray")
+		vals = append(vals, thumbFile)
+	}
+	if _, se, err := runFF(ffmpegPath(), cutPassArgs(dedup, wantThumbs), vals...); err != nil {
+		return res, fmt.Errorf("%w: %s", err, tail(se, maxStoredErrorBytes))
 	}
 	read := func(file string) ([]CutScore, error) {
 		b, err := os.ReadFile(file)
@@ -342,29 +402,60 @@ func detectCuts(path string, floor float64, dedup bool) (raw, deduped []CutScore
 		}
 		return parseCutScores(string(b)), nil
 	}
-	if raw, err = read(rawFile); err != nil {
-		return nil, nil, err
+	if res.raw, err = read(rawFile); err != nil {
+		return res, err
 	}
 	if dedup {
-		if deduped, err = read(dedupFile); err != nil {
-			return nil, nil, err
+		if res.dedup, err = read(dedupFile); err != nil {
+			return res, err
 		}
 	}
-	return raw, deduped, nil
+	if wantThumbs {
+		thumbs, err := os.ReadFile(thumbFile)
+		if err != nil {
+			return res, fmt.Errorf("read thumbnails: %w", err)
+		}
+		res.fades = detectFades(thumbs, trans.seg.FadeMinMs)
+		res.transitions = detectGradualTransitions(thumbs, exclusionCuts(res.raw, res.dedup, *trans), res.fades)
+	}
+	return res, nil
+}
+
+// exclusionCuts returns the timestamps of guarded strong and soft cuts used to
+// suppress duplicate gradual-transition hits within blendExcludeMs.
+func exclusionCuts(raw, dedup []CutScore, trans transitionOptions) []int64 {
+	var cand CandidateData
+	cand.setCuts(raw, dedup, trans.sceneThreshold)
+	cuts := append([]int64(nil), cand.CutsMs...)
+	for _, f := range guardedSoftCuts(cand, trans.seg, trans.shots) {
+		cuts = append(cuts, f.Ms)
+	}
+	return cuts
 }
 
 // cutGraph is the cut pass's filter graph. Frames are scaled once; the [raw]
 // branch writes every frame scoring at least floor, with its scene score, to
 // rawFile in metadata=print's format. When dedupFile isn't empty, a [dedup]
 // branch does the same after dedupFilter, so each frame it keeps is scored
-// against the previous frame kept. The files must match filterSafePath.
-func cutGraph(floor float64, rawFile, dedupFile string) string {
+// against the previous frame kept. When snapTransitions is true, a [thb] branch
+// emits 8 fps 32x24 grayscale frames anchored at start_time=0 for fade and
+// gradual-transition detection. The files must match filterSafePath.
+func cutGraph(floor float64, rawFile, dedupFile string, snapTransitions bool) string {
 	sel := fmt.Sprintf(`select=gte(scene\,%s)`, strconv.FormatFloat(floor, 'f', -1, 64))
-	if dedupFile == "" {
+	thumb := fmt.Sprintf("fps=%d:start_time=0,scale=%d:%d,format=gray[thb]", thumbFPS, thumbWidth, thumbHeight)
+	switch {
+	case dedupFile == "" && !snapTransitions:
 		return fmt.Sprintf("[0:v]scale=320:-2,%s,metadata=print:file=%s[raw]", sel, rawFile)
+	case dedupFile != "" && !snapTransitions:
+		return fmt.Sprintf("[0:v]scale=320:-2,split=2[r][d];[r]%s,metadata=print:file=%s[raw];[d]%s,%s,metadata=print:file=%s[dedup]",
+			sel, rawFile, dedupFilter, sel, dedupFile)
+	case dedupFile == "":
+		return fmt.Sprintf("[0:v]scale=320:-2,split=2[r][t];[r]%s,metadata=print:file=%s[raw];[t]%s",
+			sel, rawFile, thumb)
+	default:
+		return fmt.Sprintf("[0:v]scale=320:-2,split=3[r][d][t];[r]%s,metadata=print:file=%s[raw];[d]%s,%s,metadata=print:file=%s[dedup];[t]%s",
+			sel, rawFile, dedupFilter, sel, dedupFile, thumb)
 	}
-	return fmt.Sprintf("[0:v]scale=320:-2,split=2[r][d];[r]%s,metadata=print:file=%s[raw];[d]%s,%s,metadata=print:file=%s[dedup]",
-		sel, rawFile, dedupFilter, sel, dedupFile)
 }
 
 // parseSilences pairs each silence_end line with the most recent silence_start,
