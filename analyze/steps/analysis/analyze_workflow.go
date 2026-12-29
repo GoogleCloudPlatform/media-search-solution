@@ -43,6 +43,9 @@ func main() {
 	}
 	get_content_type(genaiRunConfig)
 	get_content_summary(genaiRunConfig)
+	if shotListEnabled(genaiRunConfig.CloudConfig) {
+		get_shot_list(genaiRunConfig)
+	}
 	get_segment_summaries(genaiRunConfig)
 	persist_analysis_result(genaiRunConfig)
 	generate_embeddings(genaiRunConfig)

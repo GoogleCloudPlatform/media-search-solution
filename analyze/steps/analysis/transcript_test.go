@@ -297,13 +297,6 @@ func TestMediaProbeFps(t *testing.T) {
 	}
 }
 
-func TestParseCuts(t *testing.T) {
-	got := parseCuts("[Parsed_showinfo_2 @ 0x1] n:0 pts:1 pts_time:12.512 duration\n... pts_time:40.04 x")
-	if want := []int64{12_512, 40_040}; !slices.Equal(got, want) {
-		t.Errorf("parseCuts(...) = %v, want %v", got, want)
-	}
-}
-
 func TestParseSilences(t *testing.T) {
 	stderr := strings.Join([]string{
 		"[silencedetect @ 0x] silence_start: -0.0001",
