@@ -1,0 +1,18 @@
+{
+  "duration_ms": 1800000,
+  "status": "ok",
+  "coverage": 1.0,
+  "has_speech": true,
+  "words": [
+    {"start_ms": 10000, "end_ms": 10500, "text": "Good"},
+    {"start_ms": 10600, "end_ms": 11200, "text": "evening"},
+    {"start_ms": 950000, "end_ms": 951000, "text": "tonight"}
+  ],
+  "utterances": [
+    {"start_ms": 10000, "end_ms": 11200, "text": "Good evening"},
+    {"start_ms": 950000, "end_ms": 951000, "text": "tonight"}
+  ],
+  "unchecked": [],
+  "gaps": [],
+  "guards": {"too_little_text": false}
+}

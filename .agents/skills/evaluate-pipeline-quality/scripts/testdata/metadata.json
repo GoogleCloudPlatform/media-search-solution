@@ -1,0 +1,37 @@
+[
+  {
+    "name": "film__t1.mp4",
+    "metadata": {
+      "ims_media_probe": "{\"status\":\"completed\",\"output\":\"{\\\"duration_ms\\\":60000,\\\"frame_rate\\\":\\\"24000/1001\\\",\\\"has_audio\\\":true}\"}",
+      "ims_content_type": "{\"status\":\"completed\",\"output\":\"trailer\"}"
+    }
+  },
+  {
+    "name": "tiny_noaudio__t1.mp4",
+    "metadata": {
+      "ims_media_probe": "{\"status\":\"completed\",\"output\":\"{\\\"duration_ms\\\":3500,\\\"frame_rate\\\":\\\"25/1\\\",\\\"has_audio\\\":false}\"}",
+      "ims_content_type": "{\"status\":\"completed\",\"output\":\"trailer\"}"
+    }
+  },
+  {
+    "name": "nospeech__t1.mp4",
+    "metadata": {
+      "ims_media_probe": "{\"status\":\"completed\",\"output\":\"{\\\"duration_ms\\\":120000,\\\"frame_rate\\\":\\\"24/1\\\",\\\"has_audio\\\":true}\"}",
+      "ims_content_type": "{\"status\":\"completed\",\"output\":\"trailer\"}"
+    }
+  },
+  {
+    "name": "long_news__t1.mp4",
+    "metadata": {
+      "ims_media_probe": "{\"status\":\"completed\",\"output\":\"{\\\"duration_ms\\\":1800000,\\\"frame_rate\\\":\\\"30000/1001\\\",\\\"has_audio\\\":true}\"}",
+      "ims_content_type": "{\"status\":\"completed\",\"output\":\"trailer\"}"
+    }
+  },
+  {
+    "name": "ep_fail__t1.mp4",
+    "metadata": {
+      "ims_media_probe": "{\"status\":\"completed\",\"output\":\"{\\\"duration_ms\\\":600000,\\\"frame_rate\\\":\\\"30/1\\\",\\\"has_audio\\\":true}\"}",
+      "ims_content_type": "{\"status\":\"completed\",\"output\":\"trailer\"}"
+    }
+  }
+]

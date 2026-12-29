@@ -28,14 +28,22 @@ python3 scripts/compare_rounds.py results_open1.json results_open2.json
 ```
 
 **Passes when** the scorer's checks and per-file numbers match the published report of that round: 24 transcripts `ok`
-and 4 `no_audio`, all at coverage 1.0, with no integrity errors; two failing checks, cut snapping on 1 of the 2
-many-shot clips (`gbikes_dinosaur`) and content type on 18 of 28 files; and USD 20.86 at list price (0.0309 per media
-minute). The comparison with the previous round should show the transcript check moving from fail to pass, and no
-other regressions. (Checked on Dec 17: the draft scorer reproduces the original round scorer on all 252 per-file
-fields.)
+and 4 `no_audio`, all at coverage 1.0, with no integrity errors; cut snapping failing on 1 of the 2 many-shot clips
+(`gbikes_dinosaur`); content type aligned with `configs/.env.toml` `[categories]` (exact match on `movie`/`news`,
+valid `.env.toml` category on `short`/`tv_episode` until `.env.toml` adds them in a future version); and USD 20.86 at
+list price (0.0309 per media minute). The comparison with the previous round should show the transcript check moving
+from fail to pass, and no other regressions. (Checked on Dec 17: the draft scorer reproduces the original round scorer
+on all 252 per-file fields.)
 
 ## Script tests
 
-Run the scorer against saved fixtures (a BigQuery row, a transcript JSON, a low-res object's metadata and a log
-extract) without cloud access; each check must return pass, fail or no data as expected. To do: add the fixtures under
-`scripts/testdata/` with the first PR.
+Run the offline unit test suite against the saved fixtures in `scripts/testdata/` (no cloud access required):
+
+```bash
+python3 -m unittest discover -s .agents/skills/evaluate-pipeline-quality/scripts -p 'test_*.py' -v
+```
+
+This tests input validation, newest-execution selection, log counting, batch object metadata parsing, Monitoring
+pagination/lag-buffer/unpriced-model cost handling, every scorer check (`pass`, `fail`, `no data`, including total
+transcript failure and `.env.toml` category alignment), `compare_rounds.py` regression logic, `run_round.sh plan`/suffix
+guards, and corpus CSV / `get_open_corpus.sh` integrity.

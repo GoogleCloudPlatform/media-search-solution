@@ -9,7 +9,7 @@ against a pinned SHA-256, so every test bed runs on identical bytes. Nothing is 
 | `open_corpus_v2.csv` | The current list, 30 files and 11.56 h: Google Cloud sample clips; public-domain films, TV episodes and newsreels from the Internet Archive; NASA footage; the Blender open films. Per file: sets, category, source URL, size, duration, SHA-256, source page, rights basis, frame rate, audio, the hard cases it covers, tier, twin and the v1 file it replaces |
 | `get_open_corpus.sh` | Downloads a set to a local folder or into your own bucket, checking every SHA-256 |
 | `search_probes_open_v2.csv` | 19 search queries with known answers on v2. Status `confirmed` was checked by eye; `draft` still needs checking |
-| `open_corpus_v1.csv`, `search_probes_open_v1.csv` | The first version (28 files, 11.25 h, 21 probes), unchanged, because earlier published rounds used it |
+| `open_corpus_v1.csv`, `search_probes_open_v1.csv` | The first version (28 files, 11.25 h, 21 probes), kept so earlier published rounds can still be re-scored. The public download/details URLs for `ia05` (*Charade*) are removed (rights unclear), while its pinned SHA-256 and metadata remain |
 
 ## Sets
 
@@ -70,7 +70,7 @@ SET=release bash test/corpus/get_open_corpus.sh test/corpus/open_corpus_v2.csv
 ```
 
 For a bucket, each file is downloaded to a local working folder first (`WORKDIR`, default
-`${TMPDIR:-/tmp}/get_open_corpus`), checked, copied up and then deleted, because the Internet Archive often drops long
+`${TMPDIR:-/tmp}/get_open_corpus_<user>`), checked, copied up and then deleted, because the Internet Archive often drops long
 transfers part-way. The folder needs room for the largest file in the set: 4.7 GB for `release`, 0.6 GB for `pr`.
 `STREAM=1` streams straight into the bucket instead, with no local copy and no resume.
 
@@ -78,7 +78,15 @@ It's safe to re-run: verified files are skipped, and downloads resume where they
 slow; run it again if a download still fails.
 
 For v1, pass its list instead (it goes to `./open_corpus_v1` by default), and pass the v1 manifest to the skill's
-scripts (`MANIFEST=` for `run_round.sh`, `--manifest` for `score_round.py`).
+scripts (`MANIFEST=` for `run_round.sh`, `--manifest` for `score_round.py`). Because `ia05`'s public URL was removed
+from `open_corpus_v1.csv`, fetching all 28 v1 files requires either a private mirror (`SOURCE=mirror MIRROR=gs://...`)
+or a local, untracked `id<TAB>url` override file (`URL_OVERRIDES=/path/to/urls.local.tsv`); either path still checks
+the pinned SHA-256.
+
+**Categories note:** `open_corpus_v2.csv` labels files as `movie`, `news`, `short` or `tv_episode`. Because
+`configs/.env.toml` currently configures only `trailer`, `trailer_comp`, `movie`, `news` and `sports`,
+`score_round.py` aligns its content-type check with `configs/.env.toml` until `short` and `tv_episode` are added in
+future versions.
 
 ## Search probes
 

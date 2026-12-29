@@ -22,13 +22,14 @@
 #   SET=pr bash get_open_corpus.sh open_corpus_v2.csv                 # one set: smoke (1 file), pr (15) or release (30)
 #   bash get_open_corpus.sh open_corpus_v2.csv gs://YOUR_BUCKET/open_corpus_v2   # into your own bucket (Cloud Shell)
 #   SOURCE=mirror MIRROR=gs://BUCKET/open bash get_open_corpus.sh open_corpus_v2.csv   # from a copy you can read
+#   URL_OVERRIDES=/path/to/urls.tsv bash get_open_corpus.sh open_corpus_v1.csv         # local id<TAB>url overrides (untracked)
 #   bash get_open_corpus.sh open_corpus_v1.csv                        # v1 (28 files) into ./open_corpus_v1/
 #
 # Into a bucket: the Internet Archive often drops long transfers part-way, and v2 has a 4.7 GB file, so each file is
-# first downloaded to WORKDIR (default ${TMPDIR:-/tmp}/get_open_corpus), resuming after a drop (up to ATTEMPTS tries,
-# default 10), then checked against its SHA-256, copied up with gcloud storage cp and deleted locally. WORKDIR needs
-# room for the largest file in the set: 4.7 GB for release, 0.6 GB for pr. STREAM=1 streams straight into the bucket
-# instead, as earlier versions did: no local disk, but a dropped transfer starts that file over on the next run.
+# first downloaded to WORKDIR (default ${TMPDIR:-/tmp}/get_open_corpus_<user>), resuming after a drop (up to ATTEMPTS
+# tries, default 10), then checked against its SHA-256, copied up with gcloud storage cp and deleted locally. WORKDIR
+# needs room for the largest file in the set: 4.7 GB for release, 0.6 GB for pr. STREAM=1 streams straight into the
+# bucket instead, as earlier versions did: no local disk, but a dropped transfer starts that file over on the next run.
 # Downloads to a local folder resume the same way.
 #
 # Needs curl and python3 (macOS and Cloud Shell have both), plus gcloud for a gs:// destination or SOURCE=mirror.
@@ -36,31 +37,57 @@
 # Results go to get_open_corpus_log.tsv. Exits 1 if any file failed or doesn't match its SHA-256.
 set -euo pipefail
 LIST="${1:?usage: bash get_open_corpus.sh open_corpus_v2.csv [DEST]}"
+[ -f "$LIST" ] || { echo "manifest not found: $LIST" >&2; exit 2; }
 DEST="${2:-$PWD/$(basename "$LIST" .csv)}"
+DEST="${DEST%/}"
 SET="${SET:-release}"
 SOURCE="${SOURCE:-origin}"   # origin: the public url in the list; mirror: a copy in a bucket you can read
 MIRROR="${MIRROR:-}"
+MIRROR="${MIRROR%/}"
+URL_OVERRIDES="${URL_OVERRIDES:-}"   # optional local TSV (id<TAB>url) for removed/private origin URLs
 LOG="${LOG:-$PWD/get_open_corpus_log.tsv}"
 STREAM="${STREAM:-0}"        # 1: stream into a gs:// destination with no local copy (no resume)
-WORKDIR="${WORKDIR:-${TMPDIR:-/tmp}/get_open_corpus}"   # where a gs:// destination's downloads wait to be checked
+WORKDIR="${WORKDIR:-${TMPDIR:-/tmp}/get_open_corpus_${USER:-$(id -u)}}"   # local staging dir for gs:// uploads
 ATTEMPTS="${ATTEMPTS:-10}"   # download attempts per file; each one resumes the partial file
-if command -v sha256sum >/dev/null; then SHA="sha256sum"; else SHA="shasum -a 256"; fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+  SHA="sha256sum"
+elif command -v shasum >/dev/null 2>&1; then
+  SHA="shasum -a 256"
+else
+  echo "need sha256sum or shasum on PATH" >&2
+  exit 2
+fi
 case "$SET" in smoke|pr|release) ;; *) echo "SET must be smoke, pr or release" >&2; exit 2 ;; esac
 case "$SOURCE" in origin|mirror) ;; *) echo "SOURCE must be origin or mirror" >&2; exit 2 ;; esac
 case "$STREAM" in 0|1) ;; *) echo "STREAM must be 0 or 1" >&2; exit 2 ;; esac
 case "$ATTEMPTS" in ''|*[!0-9]*|0) echo "ATTEMPTS must be a positive number" >&2; exit 2 ;; esac
 if [ "$SOURCE" = mirror ] && [ -z "$MIRROR" ]; then echo "SOURCE=mirror needs MIRROR=gs://..." >&2; exit 2; fi
+if [ -n "$URL_OVERRIDES" ] && [ ! -f "$URL_OVERRIDES" ]; then echo "URL_OVERRIDES not found: $URL_OVERRIDES" >&2; exit 2; fi
 
-TSV=$(mktemp)
+ROWS=$(mktemp)
 TMP=$(mktemp -d)
-trap 'rm -rf "$TSV" "$TMP"' EXIT
-python3 - "$LIST" "$SET" > "$TSV" << 'EOF'
+trap 'rm -rf "$ROWS" "$TMP"' EXIT
+# Use ASCII Unit Separator (0x1f) so empty URL fields are never collapsed by bash IFS whitespace splitting.
+python3 - "$LIST" "$SET" "$URL_OVERRIDES" > "$ROWS" << 'EOF'
 import csv, sys
-for r in csv.DictReader(open(sys.argv[1], newline="", encoding="utf-8")):
-    if sys.argv[2] in r["sets"].split(";"):
-        print("\t".join([r["id"], r["file"], r["url"], r["sha256"].lower(), r["bytes"]]))
+overrides = {}
+if sys.argv[3]:
+    with open(sys.argv[3], encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t", 1)
+            if len(parts) == 2 and parts[0] and parts[1]:
+                overrides[parts[0].strip()] = parts[1].strip()
+with open(sys.argv[1], newline="", encoding="utf-8") as fh:
+    for r in csv.DictReader(fh):
+        if sys.argv[2] in r["sets"].split(";"):
+            url = overrides.get(r["id"], r["url"]).strip()
+            print("\x1f".join([r["id"], r["file"], r["sha256"].lower(), r["bytes"], url]))
 EOF
-n=$(wc -l < "$TSV" | tr -d ' ')
+n=$(wc -l < "$ROWS" | tr -d ' ')
 [ "$n" -gt 0 ] || { echo "no files in set $SET" >&2; exit 2; }
 echo "set $SET: $n files -> $DEST (source: $SOURCE)"
 [ -f "$LOG" ] || printf 'id\tfile\tdest\tsha256_pinned\tstatus\tsha256_got\tbytes\tat_utc\n' > "$LOG"
@@ -94,30 +121,38 @@ download() {
   done
 }
 
-while IFS=$'\t' read -r id file url want bytes <&3; do
+while IFS=$'\x1f' read -r id file want bytes url <&3; do
   src="$url"
   [ "$SOURCE" = mirror ] && src="$MIRROR/$file"
   if [[ "$DEST" == gs://* ]]; then
     dst="$DEST/$file"
-    if awk -F'\t' -v d="$dst" -v s="$want" '$3 == d && $4 == s && $5 == "ok" { f = 1 } END { exit !f }' "$LOG" &&
-       gcloud storage objects describe "$dst" --format='value(size)' > /dev/null 2>&1; then
-      echo "skip $id: already verified in $dst"; skipped=$((skipped + 1)); continue
+    if awk -F'\t' -v d="$dst" -v s="$want" '$3 == d && $4 == s && $5 == "ok" { f = 1 } END { exit !f }' "$LOG"; then
+      remote_size=$(gcloud storage objects describe "$dst" --format='value(size)' 2>/dev/null || true)
+      if [ -n "$remote_size" ] && { [ -z "$bytes" ] || [ "$remote_size" = "$bytes" ]; }; then
+        echo "skip $id: already verified in $dst"; skipped=$((skipped + 1)); continue
+      fi
+    fi
+    if [ -z "$src" ]; then
+      echo "== $id -> $dst"
+      echo "   NO_URL: no public origin URL for $id ($file); use open_corpus_v2.csv, SOURCE=mirror, or URL_OVERRIDES"
+      log "$id" "$file" "$dst" "$want" NO_URL "" ""; bad=$((bad + 1)); continue
     fi
     echo "== $id -> $dst"
     rm -f "$TMP/sha"
     if [[ "$src" == gs://* ]]; then
-      gcloud storage cp "$src" "$dst" --no-user-output-enabled || { echo "   FAILED: copy"; log "$id" "$file" "$dst" "$want" FAILED "" ""; bad=$((bad + 1)); continue; }
-      gcloud storage cat "$dst" | $SHA | cut -d' ' -f1 > "$TMP/sha"
+      gcloud storage cp "$src" "$dst" --no-user-output-enabled < /dev/null || { echo "   FAILED: copy"; log "$id" "$file" "$dst" "$want" FAILED "" ""; bad=$((bad + 1)); continue; }
+      gcloud storage cat "$dst" < /dev/null | $SHA | cut -d' ' -f1 > "$TMP/sha"
     elif [ "$STREAM" = 1 ]; then
-      if ! curl -fsSL --retry 5 --retry-delay 15 "$src" | tee >($SHA | cut -d' ' -f1 > "$TMP/sha") |
+      if ! curl -fsSL --retry 5 --retry-delay 15 "$src" < /dev/null | tee >($SHA | cut -d' ' -f1 > "$TMP/sha") |
            gcloud storage cp - "$dst" --no-user-output-enabled; then
         echo "   FAILED: download or upload"; log "$id" "$file" "$dst" "$want" FAILED "" ""; bad=$((bad + 1)); continue
       fi
       for _ in $(seq 1 60); do [ -s "$TMP/sha" ] && break; sleep 1; done
     else
       mkdir -p "$WORKDIR"
+      chmod 700 "$WORKDIR" 2>/dev/null || true
       part="$WORKDIR/$file.part"
-      free_kb=$(df -Pk "$WORKDIR" 2> /dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4 }')
+      free_kb=$(df -Pk "$WORKDIR" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4 }')
       case "$bytes" in ''|*[!0-9]*) need_kb=0 ;; *) need_kb=$(( (bytes - $(size_of "$part")) / 1024 )) ;; esac
       if [ -n "$free_kb" ] && [ "$free_kb" -lt "$need_kb" ]; then
         echo "   WARNING: $WORKDIR has $((free_kb / 1024)) MiB free and this file needs $((need_kb / 1024)) MiB more;" \
@@ -140,8 +175,8 @@ while IFS=$'\t' read -r id file url want bytes <&3; do
       fi
       rm -f "$part"
     fi
-    got=$(cat "$TMP/sha" 2> /dev/null || true)
-    size=$(gcloud storage objects describe "$dst" --format='value(size)' 2> /dev/null || true)
+    got=$(cat "$TMP/sha" 2>/dev/null || true)
+    size=$(gcloud storage objects describe "$dst" --format='value(size)' 2>/dev/null || true)
     if [ "$got" = "$want" ]; then
       echo "   ok, $size bytes"; log "$id" "$file" "$dst" "$want" ok "$got" "$size"; ok=$((ok + 1))
     else
@@ -153,9 +188,14 @@ while IFS=$'\t' read -r id file url want bytes <&3; do
     if [ -s "$out" ] && [ "$($SHA < "$out" | cut -d' ' -f1)" = "$want" ]; then
       echo "skip $id: $out already verified"; skipped=$((skipped + 1)); continue
     fi
+    if [ -z "$src" ]; then
+      echo "== $id -> $out"
+      echo "   NO_URL: no public origin URL for $id ($file); use open_corpus_v2.csv, SOURCE=mirror, or URL_OVERRIDES"
+      log "$id" "$file" "$out" "$want" NO_URL "" ""; bad=$((bad + 1)); continue
+    fi
     echo "== $id -> $out"
     if [[ "$src" == gs://* ]]; then
-      gcloud storage cp "$src" "$out.part" --no-user-output-enabled || { echo "   FAILED: copy"; log "$id" "$file" "$out" "$want" FAILED "" ""; bad=$((bad + 1)); continue; }
+      gcloud storage cp "$src" "$out.part" --no-user-output-enabled < /dev/null || { echo "   FAILED: copy"; log "$id" "$file" "$out" "$want" FAILED "" ""; bad=$((bad + 1)); continue; }
     else
       # Resumes a partial download left by a dropped transfer or an earlier run.
       if ! download "$src" "$out.part" "$bytes"; then
@@ -171,7 +211,7 @@ while IFS=$'\t' read -r id file url want bytes <&3; do
       log "$id" "$file" "$out" "$want" MISMATCH "$got" "$size"; bad=$((bad + 1))
     fi
   fi
-done 3< "$TSV"
+done 3< "$ROWS"
 
 echo "done: $ok fetched, $skipped already there, $bad failed or mismatched (log: $LOG)"
 [ "$bad" -eq 0 ]

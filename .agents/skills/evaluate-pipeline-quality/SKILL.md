@@ -16,9 +16,9 @@ report.
 
 ## Before you start
 
-- **A deployed pipeline** (see the README's deployment guide). The scripts read `project_id`, `high_res_bucket` and
-  `low_res_bucket` from `terraform -chdir=build/terraform output`, or from the `PROJECT`, `HIRES` and `LOWRES`
-  environment variables.
+- **A deployed pipeline** (see the README's deployment guide). The scripts read `project_id`, `high_res_bucket`,
+  `low_res_bucket` and `cloud_run_region` from `terraform -chdir=build/terraform output`, or from the `PROJECT`,
+  `HIRES`, `LOWRES` and `REGION` environment variables.
 - **The corpus in your own bucket.** Fetch it once with `test/corpus/get_open_corpus.sh` into
   `gs://<your-bucket>/open_corpus_v2/`. It downloads every file from its public source and checks its SHA-256, so every
   test bed runs on identical bytes. Nothing is re-hosted.
@@ -41,16 +41,18 @@ report.
 2. **Ask for approval.** Show the plan and the estimated cost to the person who asked, and wait for an explicit yes.
    A release round costs about USD 21 at list price; never start one unasked.
 3. **Check, then copy.** `run_round.sh preflight` checks that the buckets exist, the corpus files are in `SOURCE` with
-   the pinned sizes, and no object with the suffix exists yet. `run_round.sh copy` then copies the files, 45 s apart
-   for files under 20 minutes and 60 s apart for longer ones, and writes `round_<suffix>.tsv`.
-4. **Watch.** `run_round.sh status` lists the analysis job's executions for the round (running, succeeded, failed,
-   task retries). Check every 10–15 minutes until all files are done. Long films can take over an hour; a file still
-   running near the job's task timeout is itself a finding.
+   the pinned sizes, and no object with the suffix exists yet in either bucket. `run_round.sh copy` then copies the
+   files, 45 s apart after files under 20 minutes and 60 s apart after longer ones, and writes `round_<tag>.tsv`
+   (where `<tag>` is `<suffix>` without its leading `__`, for example `round_pr51.tsv`).
+4. **Watch.** `run_round.sh status` lists the analysis job's newest execution per file for the round (running,
+   succeeded, failed, task retries). Check every 10–15 minutes until all files are done. Long films can take over an
+   hour; a file still running near the job's task timeout is itself a finding.
 5. **Score.** `python3 scripts/score_round.py --suffix __pr51 --since <first copy time>` reads the BigQuery rows, the
-   stored transcripts, the low-res object metadata, the job executions, the job logs and the Vertex AI token counts,
-   and writes `results_<suffix>.json`. A check that can't be evaluated is reported as `no data`, never as a pass.
-6. **Compare.** `python3 scripts/compare_rounds.py results_<baseline>.json results_<suffix>.json` lines the two rounds
-   up per file and per check, and flags regressions.
+   stored transcripts, the low-res object metadata, the job executions, the job logs and the Vertex AI token counts
+   (adding a 5-minute trailing buffer `MONITORING_LAG_BUFFER_SECONDS` for Monitoring ingestion lag), and writes
+   `results_<tag>.json`. A check that can't be evaluated is reported as `no data`, never as a pass.
+6. **Compare.** `python3 scripts/compare_rounds.py results_<baseline>.json results_<tag>.json` lines the two rounds
+   up per file and per check on their shared files, and flags regressions.
 7. **Report.** Fill in `references/report_template.md`: the at-a-glance table first, then the regressions, per-file
    deltas, issues and cost. Quote numbers from the script output; don't estimate them.
 
@@ -62,9 +64,9 @@ report.
 | Segment integrity | millisecond times, first start at 0, no gaps or overlaps, last end at the probed duration | No integrity errors |
 | Segmentation quality | boundaries inside an utterance, snap sources, cut share on many-shot clips | Inside-speech share 10% or less, and no higher than the baseline |
 | Robustness | files without audio, very short files, unusual frame rates (frame rate stored as probed) | Job succeeds; at least one valid segment |
-| Content type | detected category against the manifest's `category` | Matches |
-| Reliability | job minutes, task retries, 429s, failed re-requests, missing chunks, exits | No lost files; no file near the task timeout |
-| Cost | input and output tokens per model from Cloud Monitoring, at list price, and cost per media minute | Within about 20% of the baseline |
+| Content type | detected category against the manifest's `category` and `configs/.env.toml` `[categories]` | Exact match for categories defined in `.env.toml` (`movie`, `news`, etc.); valid `.env.toml` category for manifest categories not yet in `.env.toml` (`short`, `tv_episode` — needs update in future versions) |
+| Reliability | job minutes, task retries, 429s (transcription and model calls), failed re-requests, missing chunks, step errors, exits | No lost files; no file near the timeout |
+| Cost | input and output tokens per model from Cloud Monitoring (with a 5-min trailing lag buffer), at list price, and cost per media minute | Within about 20% of the baseline; any unpriced models are flagged in the estimate |
 
 Search probes (`test/corpus/search_probes_open_v2.csv`) are scored by hand for now: the search API doesn't return a
 distance yet, so thresholds and negative controls can't be checked automatically.
@@ -78,14 +80,19 @@ distance yet, so thresholds and negative controls can't be checked automatically
 - **Compare like with like.** Only compare rounds of the same corpus version, set and pacing. Mention any change to
   the deployment between the two rounds (image digest, `.env.toml`).
 - **Prices change.** The cost script uses the list prices in its `PRICES` table; confirm them against the pricing page
-  or billing before quoting a cost.
+  or billing before quoting a cost. Models absent from `PRICES` are marked `usd: null` and noted in `unpriced_models` /
+  `partial_estimate` so partial totals aren't mistaken for complete ones.
+- **Categories lag the corpus.** `configs/.env.toml` currently defines `trailer`, `trailer_comp`, `movie`, `news` and
+  `sports`, not `short` or `tv_episode`. `score_round.py` reads `[categories]` from `configs/.env.toml` so unconfigured
+  manifest categories don't cause guaranteed failures; update `configs/.env.toml` in future versions when `short` and
+  `tv_episode` are added (exact matching then enables automatically).
 - **Clean up only when asked.** The round's objects and BigQuery rows stay in the deployment. Removing them uses the
   README's cleanup script and needs the person's approval.
 
 ## Output
 
 A short report for the PR or release, in the shape of `references/report_template.md`, plus the
-`results_<suffix>.json` and comparison JSON it was built from.
+`results_<tag>.json` and comparison JSON it was built from.
 
 ## Done when
 

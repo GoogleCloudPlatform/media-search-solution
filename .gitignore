@@ -9,3 +9,10 @@ app.log
 configs/.env.local.toml
 web/apps/media-search/package-lock.json
 __pycache__/
+# Local evaluation round outputs and private corpus overrides
+round_*.tsv
+results_*.json
+compare_*.json
+get_open_corpus_log.tsv
+open_corpus_v*/
+*.local.tsv
