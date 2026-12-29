@@ -99,6 +99,11 @@ func TestStitchChunks(t *testing.T) {
 			[]string{"word", "next"}, 1, 0,
 		},
 		{
+			"seam duplicate with trailing punctuation (150 ms later) is dropped",
+			[][]Word{{w("hello", 92_400)}, {w("Hello,", 92_550), w("next", 93_000)}},
+			[]string{"hello", "next"}, 1, 0,
+		},
+		{
 			"seam repeat exactly 200 ms later is kept",
 			[][]Word{{w("go", 92_400)}, {w("go", 92_600)}},
 			[]string{"go", "go"}, 0, 0,
@@ -293,9 +298,26 @@ func TestApplyGuardsRepetitions(t *testing.T) {
 			t.Errorf("2-gram x12: kept %+v, Repetitions=%d; want [before after], 24", got, r2x12.Repetitions)
 		}
 
+		// Trailing partial repeat (12.5x: "go now" x12 + trailing "go") drops all 25 words.
+		var r2x12Half GuardReport
+		in2x12Half := append(repeatPhrase([]string{"go", "now"}, 12, 1_000, 200), Word{Text: "go", StartMs: 5_800, EndMs: 5_900})
+		if got := applyGuards(in2x12Half, 60_000, &r2x12Half); len(got) != 0 || r2x12Half.Repetitions != 25 {
+			t.Errorf("2-gram x12.5: kept %+v, Repetitions=%d; want empty, 25", got, r2x12Half.Repetitions)
+		}
+
 		var r3x12 GuardReport
 		if got := applyGuards(repeatPhrase([]string{"one", "two", "three"}, 12, 0, 200), 60_000, &r3x12); len(got) != 0 || r3x12.Repetitions != 36 {
 			t.Errorf("3-gram x12: kept %d, Repetitions=%d; want 0, 36", len(got), r3x12.Repetitions)
+		}
+
+		var r5x11 GuardReport
+		if got := applyGuards(repeatPhrase([]string{"a", "b", "c", "d", "e"}, 11, 0, 200), 60_000, &r5x11); len(got) != 55 || r5x11.Repetitions != 0 {
+			t.Errorf("5-gram x11: kept %d, Repetitions=%d; want 55, 0", len(got), r5x11.Repetitions)
+		}
+
+		var r5x12 GuardReport
+		if got := applyGuards(repeatPhrase([]string{"a", "b", "c", "d", "e"}, 12, 0, 200), 60_000, &r5x12); len(got) != 0 || r5x12.Repetitions != 60 {
+			t.Errorf("5-gram x12: kept %d, Repetitions=%d; want 0, 60", len(got), r5x12.Repetitions)
 		}
 
 		// 2-gram x24 is also a 4-gram x12; each word must be counted once (48, not 96)
@@ -304,6 +326,48 @@ func TestApplyGuardsRepetitions(t *testing.T) {
 		kept, dropped, spans := dropRepetitions(in2x24)
 		if len(kept) != 0 || dropped != 48 || len(spans) != 1 {
 			t.Errorf("2-gram x24: kept %d, dropped=%d, spans=%v; want 0, 48, 1 span", len(kept), dropped, spans)
+		}
+	})
+
+	t.Run("sparse dialogue pauses and distinct speaker turns are kept", func(t *testing.T) {
+		// 15 identical words spaced > repetitionMaxGapMs apart across silences.
+		sparse1 := repeatPhrase([]string{"Hello?"}, 15, 1_000, 3_000)
+		var rSparse1 GuardReport
+		if got := applyGuards(sparse1, 120_000, &rSparse1); len(got) != 15 || rSparse1.Repetitions != 0 {
+			t.Errorf("sparse 1-gram x15: kept %d, Repetitions=%d; want 15, 0", len(got), rSparse1.Repetitions)
+		}
+
+		// 12 2-gram responses with 3 s pauses between turns.
+		var sparse2 []Word
+		for i := range 12 {
+			base := int64(1_000 + i*3_500)
+			sparse2 = append(sparse2,
+				Word{Text: "Yes,", StartMs: base, EndMs: base + 150},
+				Word{Text: "sir.", StartMs: base + 200, EndMs: base + 400},
+			)
+		}
+		var rSparse2 GuardReport
+		if got := applyGuards(sparse2, 120_000, &rSparse2); len(got) != 24 || rSparse2.Repetitions != 0 {
+			t.Errorf("sparse 2-gram x12: kept %d, Repetitions=%d; want 24, 0", len(got), rSparse2.Repetitions)
+		}
+
+		// Two labeled speakers alternating the same 2-word phrase 6 times each (12 total).
+		var alternating []Word
+		cur := int64(1_000)
+		for i := range 12 {
+			spk := "spk:0"
+			if i%2 == 1 {
+				spk = "spk:1"
+			}
+			alternating = append(alternating,
+				Word{Text: "No,", StartMs: cur, EndMs: cur + 150, Speaker: spk},
+				Word{Text: "wait", StartMs: cur + 200, EndMs: cur + 350, Speaker: spk},
+			)
+			cur += 450
+		}
+		var rAlt GuardReport
+		if got := applyGuards(alternating, 60_000, &rAlt); len(got) != 24 || rAlt.Repetitions != 0 {
+			t.Errorf("alternating speakers 2-gram x12: kept %d, Repetitions=%d; want 24, 0", len(got), rAlt.Repetitions)
 		}
 	})
 
@@ -445,6 +509,53 @@ func TestApplyGuardsOverlappingDuplicates(t *testing.T) {
 		}
 		if got, dropped := dedupOverlappingWords(broken); len(got) != 2 || dropped != 0 {
 			t.Errorf("broken: kept %d, dropped=%d; want 2, 0", len(got), dropped)
+		}
+	})
+
+	t.Run("interleaved overlapping phrases and cross-speaker overlap", func(t *testing.T) {
+		// Equal StartMs across a 2-word phrase repeated 4x (interleaved after stable sort).
+		var equalStart []Word
+		for range 4 {
+			equalStart = append(equalStart,
+				Word{Text: "I'm", StartMs: 1_000, EndMs: 1_100},
+				Word{Text: "a", StartMs: 1_000, EndMs: 1_150},
+			)
+		}
+		var rEq GuardReport
+		gotEq := applyGuards(equalStart, 60_000, &rEq)
+		wantEq := []Word{
+			{Text: "I'm", StartMs: 1_000, EndMs: 1_100},
+			{Text: "a", StartMs: 1_000, EndMs: 1_150},
+		}
+		if !slices.Equal(gotEq, wantEq) || rEq.Duplicates != 6 {
+			t.Errorf("equal-StartMs phrase x4: got=%+v, Duplicates=%d; want %+v, 6", gotEq, rEq.Duplicates, wantEq)
+		}
+
+		// Shifted StartMs that interleaves words across copies after sorting.
+		interleaved := []Word{
+			{Text: "it", StartMs: 1_000, EndMs: 1_150},
+			{Text: "gets", StartMs: 1_050, EndMs: 1_300},
+			{Text: "it", StartMs: 1_060, EndMs: 1_150},
+			{Text: "gets", StartMs: 1_100, EndMs: 1_300},
+		}
+		var rInt GuardReport
+		gotInt := applyGuards(interleaved, 60_000, &rInt)
+		wantInt := []Word{
+			{Text: "it", StartMs: 1_000, EndMs: 1_150},
+			{Text: "gets", StartMs: 1_050, EndMs: 1_300},
+		}
+		if !slices.Equal(gotInt, wantInt) || rInt.Duplicates != 2 {
+			t.Errorf("interleaved phrase: got=%+v, Duplicates=%d; want %+v, 2", gotInt, rInt.Duplicates, wantInt)
+		}
+
+		// Distinct labeled speakers saying the same word at overlapping times stay separate.
+		crossSpeaker := []Word{
+			{Text: "Yeah", StartMs: 2_000, EndMs: 2_200, Speaker: "spk:0"},
+			{Text: "Yeah", StartMs: 2_040, EndMs: 2_240, Speaker: "spk:1"},
+		}
+		var rSpk GuardReport
+		if got := applyGuards(crossSpeaker, 60_000, &rSpk); len(got) != 2 || rSpk.Duplicates != 0 {
+			t.Errorf("cross-speaker overlap: kept %d, Duplicates=%d; want 2, 0", len(got), rSpk.Duplicates)
 		}
 	})
 

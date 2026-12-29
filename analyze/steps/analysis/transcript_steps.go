@@ -31,7 +31,6 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -576,6 +575,7 @@ type recheckStepOutput struct {
 	Status       string `json:"status"` // recheckOK, recheckNonSpeech or recheckUnchecked
 	URI          string `json:"uri,omitempty"`
 	Words        int    `json:"words"`
+	Duplicates   int    `json:"duplicates,omitempty"`
 	Repetitions  int    `json:"repetitions,omitempty"`
 	InputTokens  int32  `json:"input_tokens"`
 	OutputTokens int32  `json:"output_tokens"`
@@ -613,12 +613,14 @@ func runRecheck(cfg *common.BasicRunConfig, tr transcriber, span Interval, last 
 	}
 	out := recheckStepOutput{Status: recheckNonSpeech, InputTokens: res.InputTokens, OutputTokens: res.OutputTokens}
 	inSpan := wordsInSpan(res.Words, span)
-	sort.SliceStable(inSpan, func(i, j int) bool { return inSpan[i].StartMs < inSpan[j].StartMs })
-	inSpan, _ = dedupOverlappingWords(inSpan)
+	sortWordsByStart(inSpan)
+	inSpan, out.Duplicates = dedupOverlappingWords(inSpan)
 	if _, dropped, _ := dropRepetitions(inSpan); dropped > 0 {
 		log.Printf("Warning: re-request %d-%d ms still looped (%d repeated words dropped), leaving it unchecked", span.StartMs, span.EndMs, dropped)
 		out.Status, out.Repetitions, out.Error = recheckUnchecked, dropped, "repetition loop"
 	} else if len(inSpan) > 0 {
+		res.Words = inSpan
+		res.Duplicates += out.Duplicates
 		uri, err := writeRecheckDerived(cfg, recheckObject(cfg, span), res)
 		if err != nil {
 			return "", err
@@ -660,7 +662,7 @@ func readRechecks(cfg *common.BasicRunConfig, spans []Interval) (map[Interval]re
 		if err != nil {
 			return nil, fmt.Errorf("re-request %d-%d ms: %w", s.StartMs, s.EndMs, err)
 		}
-		r := recheckOutcome{Status: o.Status, Repetitions: o.Repetitions}
+		r := recheckOutcome{Status: o.Status, Duplicates: o.Duplicates, Repetitions: o.Repetitions}
 		if o.Status == recheckOK {
 			var res ChunkResult
 			if err := readDerived(cfg, recheckObject(cfg, s), &res); err != nil {
