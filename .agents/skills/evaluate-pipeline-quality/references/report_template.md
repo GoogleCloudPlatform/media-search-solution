@@ -10,7 +10,7 @@
 | Area | Headline | Pass rule | Result |
 | --- | --- | --- | --- |
 | Transcripts | Files `ok` / `partial` / `failed`; lowest coverage; unchecked seconds | Every speech file `ok` at 1.0; no new gaps | <pass/fail/no data + numbers> |
-| Segments | Integrity errors; fallback vs transition boundaries inside speech; `transition_share` and `cut_share` | No integrity errors; fallback inside-speech 10% or less per file (round-wide within `+0.02` of baseline); transition inside-speech is informational | |
+| Segments | Integrity errors; fallback vs transition boundaries inside speech; `transition_share` and `cut_share` | No integrity errors; fallback inside-speech 10% or less per file (round-wide within `+0.02` of baseline); transition inside-speech is informational; `transition_share >= 0.5` on many-shot clips | |
 | Robustness | No-audio and very short files; frame rates stored as probed | Job succeeds; valid segments | |
 | Content type | Files whose detected category differs from the manifest | All match | |
 | Reliability | 429s, failed re-requests, task retries, slowest file against the task timeout | No lost files; no file near the timeout | |

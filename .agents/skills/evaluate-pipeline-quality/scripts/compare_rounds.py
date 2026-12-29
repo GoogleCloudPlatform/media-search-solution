@@ -49,9 +49,32 @@ def transcript_status(v):
   return g(v, "transcript", "status") or g(v, "bq_transcript", "status")
 
 
+# Maps renamed check names to their pre-PR-1b names in older baselines.
+# Valid because before PR 1b there were no fade/dissolve snaps (transition_share == cut_share)
+# and no transition-inside-speech split (every inside-speech boundary was a fallback boundary).
+CHECK_ALIASES = {
+    "Fallback boundaries inside speech, 10% or fewer": ("Boundaries inside speech, 10% or fewer",),
+    "Boundaries snap to shot transitions (many-shot clips)": ("Boundaries snap to cuts (many-shot clips)",),
+}
+
+
+def find_baseline_check(ca, name):
+  if name in ca:
+    return ca[name]
+  for alias in CHECK_ALIASES.get(name, ()):
+    if alias in ca:
+      return ca[alias]
+  return None
+
+
 def inside_count(v, field="inside_own_utterance"):
   val = g(v, "segments", field, default=None)
   return len(val) if isinstance(val, list) else None
+
+
+def fmt_ratio(v, boundaries, field):
+  c = inside_count(v, field)
+  return f"{c}/{boundaries}" if c is not None else None
 
 
 def has_segment_field(files, field):
@@ -102,7 +125,7 @@ def compare_rounds(A, B):
   ca = {c["check"]: c for c in A["checks"]}
   checks = []
   for c in B["checks"]:
-    base = ca.get(c["check"])
+    base = find_baseline_check(ca, c["check"])
     was = check_status([x for x in base["files"] if id_a.get(x["file"]) in common]) if base else None
     now = check_status([x for x in c["files"] if id_b.get(x["file"]) in common]) if not same_files else c["status"]
     checks.append({
@@ -120,8 +143,6 @@ def compare_rounds(A, B):
   gate_field = "inside_speech_fallback" if use_fallback else "inside_own_utterance"
   gate_label = "fallback boundaries inside speech" if use_fallback else "boundaries inside speech"
 
-  fmt = lambda v, b, field: f"{inside_count(v, field)}/{b}" if inside_count(v, field) is not None else None
-
   for cid in sorted(fb, key=lambda k: -(fb[k][1].get("duration_s") or 0)):
     f_new, y = fb[cid]
     x = fa.get(cid, (None, {}))[1]
@@ -136,9 +157,9 @@ def compare_rounds(A, B):
         "unchecked_s": (g(x, "transcript", "unchecked_s"), g(y, "transcript", "unchecked_s")),
         "segments": (g(x, "segments", "count"), g(y, "segments", "count")),
         "gaps_or_overlaps": (g(x, "segments", "gaps_or_overlaps"), g(y, "segments", "gaps_or_overlaps")),
-        "inside_speech": (fmt(x, bx, "inside_own_utterance"), fmt(y, by, "inside_own_utterance")),
-        "inside_speech_fallback": (fmt(x, bx, "inside_speech_fallback"), fmt(y, by, "inside_speech_fallback")),
-        "inside_speech_transition": (fmt(x, bx, "inside_speech_transition"), fmt(y, by, "inside_speech_transition")),
+        "inside_speech": (fmt_ratio(x, bx, "inside_own_utterance"), fmt_ratio(y, by, "inside_own_utterance")),
+        "inside_speech_fallback": (fmt_ratio(x, bx, "inside_speech_fallback"), fmt_ratio(y, by, "inside_speech_fallback")),
+        "inside_speech_transition": (fmt_ratio(x, bx, "inside_speech_transition"), fmt_ratio(y, by, "inside_speech_transition")),
         "cut_share": (g(x, "segments", "cut_share"), g(y, "segments", "cut_share")),
         "transition_share": (g(x, "segments", "transition_share"), g(y, "segments", "transition_share")),
         "category": (g(x, "category_detected"), g(y, "category_detected")),
@@ -154,10 +175,8 @@ def compare_rounds(A, B):
     elif err_x is not None and err_y is not None and err_y > err_x:
       regressions.append(f"{cid}: segment integrity issues {err_x} -> {err_y} (gaps/overlaps {row['gaps_or_overlaps']})")
     gx, gy = inside_count(x, gate_field), inside_count(y, gate_field)
-    if gx is not None and gy is not None and bx and by:
-      rx, ry = gx / bx, gy / by
-      if ry > rx and ry > 0.10:
-        regressions.append(f"{cid}: {gate_label} {gx}/{bx} ({rx:.1%}) -> {gy}/{by} ({ry:.1%}) (over 10%)")
+    if gx is not None and gy is not None and bx and by and gy * bx > gx * by and gy * 10 > by:
+      regressions.append(f"{cid}: {gate_label} {gx}/{bx} ({gx / bx:.1%}) -> {gy}/{by} ({gy / by:.1%}) (over 10%)")
     if g(x, "run", "succeeded") == 1 and g(y, "run", "succeeded") != 1:
       regressions.append(f"{cid}: job succeeded -> {g(y, 'run', 'succeeded')}")
     mx, my = row["minutes"]

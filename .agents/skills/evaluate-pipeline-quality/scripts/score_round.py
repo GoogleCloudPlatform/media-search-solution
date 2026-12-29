@@ -328,10 +328,6 @@ def is_inside(bound_ms, utts, margin_ms=10):
   return any(u["start_ms"] + margin_ms < bound_ms < u["end_ms"] - margin_ms for u in utts)
 
 
-def inside(bounds_ms, utts, margin_ms=10):
-  return [b for b in bounds_ms if is_inside(b, utts, margin_ms)]
-
-
 def score_segments(raw_segs, utts, dur_ms):
   segs = sorted(raw_segs or [], key=lambda s: s.get("start_ms") or 0)
   starts, ends = [s.get("start_ms") for s in segs], [s.get("end_ms") for s in segs]
@@ -467,9 +463,11 @@ def evaluate_checks(files, configured_categories=None):
             lambda o: (None, "no data") if not o.get("frame_rate_stored") or not (o.get("probe") or {}).get("frame_rate") else
             (o["frame_rate_stored"] == o["probe"]["frame_rate"],
              f"stored {o['frame_rate_stored']}, probed {o['probe']['frame_rate']}, manifest {o['fps_manifest']}")),
-      check("Boundaries snap to cuts (many-shot clips)", lambda o: "many_shots" in cases(o),
-            lambda o: (None, "no data") if not o.get("segments") or o["segments"]["cut_share"] is None else
-            (o["segments"]["cut_share"] >= 0.5, f"cut share {o['segments']['cut_share']} of {o['segments']['boundaries']} boundaries")),
+      check("Boundaries snap to shot transitions (many-shot clips)", lambda o: "many_shots" in cases(o),
+            lambda o: (None, "no data") if not o.get("segments") or o["segments"].get("transition_share") is None else
+            (o["segments"]["transition_share"] >= 0.5,
+             f"transition share {o['segments']['transition_share']} (cut share {o['segments'].get('cut_share')}) "
+             f"of {o['segments']['boundaries']} boundaries")),
       check("Fallback boundaries inside speech, 10% or fewer",
             lambda o: bool((o.get("transcript") or {}).get("utterances")) or (
                 not no_audio(o) and "no_speech" not in cases(o) and bq_tr(o) == "failed"),
