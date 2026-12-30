@@ -237,3 +237,74 @@ expose_inferred_names = true
 		}
 	})
 }
+
+func TestShotsEmbedConfig(t *testing.T) {
+	t.Run("omitted uses Go zero defaults", func(t *testing.T) {
+		cfg := NewConfig()
+		if _, err := toml.Decode("[shots]\nenabled = true\n", cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Shots.Embed {
+			t.Error("Shots.Embed = true, want false when omitted")
+		}
+		if cfg.Shots.VisualEmbedding != "" {
+			t.Errorf("Shots.VisualEmbedding = %q, want empty when omitted", cfg.Shots.VisualEmbedding)
+		}
+		if cfg.Shots.EmbedConcurrency != 0 {
+			t.Errorf("Shots.EmbedConcurrency = %d, want 0 when omitted", cfg.Shots.EmbedConcurrency)
+		}
+		if cfg.BigQueryDataSource.ShotEmbeddingTable != "" {
+			t.Errorf("ShotEmbeddingTable = %q, want empty when omitted", cfg.BigQueryDataSource.ShotEmbeddingTable)
+		}
+	})
+
+	t.Run("repo env.toml defaults", func(t *testing.T) {
+		cfg := NewConfig()
+		if _, err := toml.DecodeFile(filepath.Join("..", "..", "configs", ".env.toml"), cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.BigQueryDataSource.ShotEmbeddingTable != "shot_embeddings" ||
+			!cfg.Shots.Embed || cfg.Shots.VisualEmbedding != "frames" || cfg.Shots.EmbedConcurrency != 8 ||
+			cfg.EmbeddingModels["multi-lingual"].MaxRequestsPerMinute != 300 ||
+			cfg.EmbeddingModels["en-us"].MaxRequestsPerMinute != 300 {
+			t.Errorf("repo defaults mismatch: table=%q shots=%+v multiRPM=%d enRPM=%d",
+				cfg.BigQueryDataSource.ShotEmbeddingTable, cfg.Shots,
+				cfg.EmbeddingModels["multi-lingual"].MaxRequestsPerMinute,
+				cfg.EmbeddingModels["en-us"].MaxRequestsPerMinute)
+		}
+	})
+
+	t.Run("explicit values and overlay override", func(t *testing.T) {
+		cfg := NewConfig()
+		base := `
+[big_query_data_source]
+shot_embedding_table = "shot_embeddings"
+[shots]
+embed = true
+visual_embedding = "frames"
+embed_concurrency = 8
+`
+		overlay := `
+[shots]
+visual_embedding = "none"
+embed_concurrency = 4
+`
+		for _, src := range []string{base, overlay} {
+			if _, err := toml.Decode(src, cfg); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if cfg.BigQueryDataSource.ShotEmbeddingTable != "shot_embeddings" {
+			t.Errorf("ShotEmbeddingTable = %q, want shot_embeddings", cfg.BigQueryDataSource.ShotEmbeddingTable)
+		}
+		if !cfg.Shots.Embed {
+			t.Error("Shots.Embed = false, want true")
+		}
+		if cfg.Shots.VisualEmbedding != "none" {
+			t.Errorf("Shots.VisualEmbedding = %q, want none", cfg.Shots.VisualEmbedding)
+		}
+		if cfg.Shots.EmbedConcurrency != 4 {
+			t.Errorf("Shots.EmbedConcurrency = %d, want 4", cfg.Shots.EmbedConcurrency)
+		}
+	})
+}

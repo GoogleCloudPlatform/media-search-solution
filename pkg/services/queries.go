@@ -27,7 +27,10 @@ const (
 	// (@dims) as the query vector. Vectors from different models or
 	// dimensionalities are not comparable, and a table can contain rows from
 	// more than one model or output_dimensionality after an upgrade.
-	QrySequenceKnn   = "SELECT base.media_id, base.sequence_number FROM VECTOR_SEARCH((SELECT * FROM `%s` WHERE model_name = @model_name AND ARRAY_LENGTH(embeddings) = @dims), 'embeddings', (SELECT [ %s ] as embed), top_k => %d, distance_type => 'EUCLIDEAN') ORDER BY distance asc"
+	QrySequenceKnn = "SELECT base.media_id, base.sequence_number FROM VECTOR_SEARCH((SELECT * FROM `%s` WHERE model_name = @model_name AND ARRAY_LENGTH(embeddings) = @dims), 'embeddings', (SELECT [ %s ] as embed), top_k => %d, distance_type => 'EUCLIDEAN') ORDER BY distance asc"
+	// QryShotKnn searches shot embeddings restricted to @model_name, @dims, and
+	// @kinds (e.g. ["text"] or visual kinds).
+	QryShotKnn       = "SELECT base.media_id, base.sequence_number, base.shot_index, base.kind FROM VECTOR_SEARCH((SELECT * FROM `%s` WHERE model_name = @model_name AND ARRAY_LENGTH(embeddings) = @dims AND kind IN UNNEST(@kinds)), 'embeddings', (SELECT [ %s ] as embed), top_k => %d, distance_type => 'EUCLIDEAN') ORDER BY distance asc"
 	QryFindMediaById = "SELECT * FROM `%s` WHERE id = @id"
 	QryGetSegment    = "SELECT sequence, start, `end`, script, shots FROM `%s`, UNNEST(segments) as s WHERE id = @id AND s.sequence = @sequence"
 )

@@ -70,6 +70,47 @@ EOF
 }
 
 # trunk-ignore(checkov/CKV_GCP_80)
+resource "google_bigquery_table" "media_ds_shot_embeddings" {
+  dataset_id = google_bigquery_dataset.media_ds.dataset_id
+  table_id   = "shot_embeddings"
+  deletion_protection = true
+  schema = <<EOF
+[
+    {
+        "name": "media_id",
+        "type": "STRING",
+        "mode": "REQUIRED"
+    },
+    {
+        "name": "sequence_number",
+        "type": "INTEGER",
+        "mode": "REQUIRED"
+    },
+    {
+        "name": "shot_index",
+        "type": "INTEGER",
+        "mode": "REQUIRED"
+    },
+    {
+        "name": "kind",
+        "type": "STRING",
+        "mode": "REQUIRED"
+    },
+    {
+        "name": "model_name",
+        "type": "STRING",
+        "mode": "REQUIRED"
+    },
+    {
+        "name": "embeddings",
+        "type": "FLOAT64",
+        "mode": "REPEATED"
+    }
+]
+EOF
+}
+
+# trunk-ignore(checkov/CKV_GCP_80)
 resource "google_bigquery_table" "media_ds_media" {
   dataset_id = google_bigquery_dataset.media_ds.dataset_id
   table_id   = "media"

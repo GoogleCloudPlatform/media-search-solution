@@ -61,7 +61,7 @@ func TestNewSegmentEmbedding(t *testing.T) {
 	assert.Equal(t, 0, len(embedding.Embeddings))
 }
 
-func loadTerraformMediaSchema(t *testing.T) bigquery.Schema {
+func loadTerraformTableSchema(t *testing.T, resourceName string) bigquery.Schema {
 	t.Helper()
 	dir, err := os.Getwd()
 	if err != nil {
@@ -84,19 +84,19 @@ func loadTerraformMediaSchema(t *testing.T) bigquery.Schema {
 	if err != nil {
 		t.Fatal(err)
 	}
-	re := regexp.MustCompile(`(?s)resource\s+"google_bigquery_table"\s+"media_ds_media"\s*\{.*?schema\s*=\s*<<EOF\n(.*?)\nEOF`)
+	re := regexp.MustCompile(`(?s)resource\s+"google_bigquery_table"\s+"` + regexp.QuoteMeta(resourceName) + `"\s*\{.*?schema\s*=\s*<<EOF\n(.*?)\nEOF`)
 	m := re.FindSubmatch(raw)
 	if m == nil {
-		t.Fatalf("could not extract media_ds_media schema heredoc from %s", tfPath)
+		t.Fatalf("could not extract %s schema heredoc from %s", resourceName, tfPath)
 	}
 	schema, err := bigquery.SchemaFromJSON(m[1])
 	if err != nil {
-		t.Fatalf("SchemaFromJSON(media_ds_media) failed: %v", err)
+		t.Fatalf("SchemaFromJSON(%s) failed: %v", resourceName, err)
 	}
 	return schema
 }
 
-func assertSchemaCovers(t *testing.T, prefix string, inferred, actual bigquery.Schema) {
+func assertSchemaCovers(t *testing.T, tableName, prefix string, inferred, actual bigquery.Schema) {
 	t.Helper()
 	byName := make(map[string]*bigquery.FieldSchema, len(actual))
 	for _, f := range actual {
@@ -109,7 +109,7 @@ func assertSchemaCovers(t *testing.T, prefix string, inferred, actual bigquery.S
 		}
 		got, ok := byName[want.Name]
 		if !ok {
-			t.Errorf("Terraform media_ds_media schema missing field %s", path)
+			t.Errorf("Terraform %s schema missing field %s", tableName, path)
 			continue
 		}
 		if got.Type != want.Type {
@@ -119,18 +119,28 @@ func assertSchemaCovers(t *testing.T, prefix string, inferred, actual bigquery.S
 			t.Errorf("field %s repeated = %v, want %v", path, got.Repeated, want.Repeated)
 		}
 		if want.Type == bigquery.RecordFieldType {
-			assertSchemaCovers(t, path, want.Schema, got.Schema)
+			assertSchemaCovers(t, tableName, path, want.Schema, got.Schema)
 		}
 	}
 }
 
 func TestMediaBigQuerySchemaMatchesModel(t *testing.T) {
-	tfSchema := loadTerraformMediaSchema(t)
+	tfSchema := loadTerraformTableSchema(t, "media_ds_media")
 	inferred, err := bigquery.InferSchema(model.Media{})
 	if err != nil {
 		t.Fatalf("InferSchema(model.Media{}) failed: %v", err)
 	}
-	assertSchemaCovers(t, "", inferred, tfSchema)
+	assertSchemaCovers(t, "media_ds_media", "", inferred, tfSchema)
+
+	// API-only Segment.MatchedShots must never be emitted into the BigQuery schema.
+	for _, f := range inferred {
+		if f.Name != "segments" {
+			continue
+		}
+		for _, sf := range f.Schema {
+			assert.NotEqual(t, "matched_shots", sf.Name, "Segment.MatchedShots must be excluded from BigQuery schema")
+		}
+	}
 
 	top := make(map[string]*bigquery.FieldSchema, len(tfSchema))
 	for _, f := range tfSchema {
@@ -386,4 +396,83 @@ func TestMediaOldRowDecodesWithoutShots(t *testing.T) {
 	assert.Empty(t, pre.ShotGrammarVocab)
 	assert.Len(t, pre.Segments, 1)
 	assert.Nil(t, pre.Segments[0].Shots)
+}
+
+func TestShotEmbeddingBigQuerySchemaMatchesModel(t *testing.T) {
+	tfSchema := loadTerraformTableSchema(t, "media_ds_shot_embeddings")
+	inferred, err := bigquery.InferSchema(model.ShotEmbedding{})
+	if err != nil {
+		t.Fatalf("InferSchema(model.ShotEmbedding{}) failed: %v", err)
+	}
+	assertSchemaCovers(t, "media_ds_shot_embeddings", "", inferred, tfSchema)
+
+	wantFields := map[string]struct {
+		typ      bigquery.FieldType
+		required bool
+		repeated bool
+	}{
+		"media_id":        {bigquery.StringFieldType, true, false},
+		"sequence_number": {bigquery.IntegerFieldType, true, false},
+		"shot_index":      {bigquery.IntegerFieldType, true, false},
+		"kind":            {bigquery.StringFieldType, true, false},
+		"model_name":      {bigquery.StringFieldType, true, false},
+		"embeddings":      {bigquery.FloatFieldType, false, true},
+	}
+	assert.Len(t, tfSchema, len(wantFields))
+	for _, f := range tfSchema {
+		want, ok := wantFields[f.Name]
+		if !ok {
+			t.Errorf("unexpected media_ds_shot_embeddings field %q", f.Name)
+			continue
+		}
+		assert.Equal(t, want.typ, f.Type, "field %s type", f.Name)
+		assert.Equal(t, want.required, f.Required, "field %s required", f.Name)
+		assert.Equal(t, want.repeated, f.Repeated, "field %s repeated", f.Name)
+	}
+
+	row := &model.ShotEmbedding{
+		MediaId:        "m1",
+		SequenceNumber: 2,
+		ShotIndex:      3,
+		Kind:           model.ShotEmbeddingKindFrameMiddle,
+		ModelName:      "gemini-embedding-2",
+		Embeddings:     []float64{0.1, -0.2, 0.3},
+	}
+	if _, _, err := (&bigquery.StructSaver{Struct: row, Schema: tfSchema}).Save(); err != nil {
+		t.Fatalf("StructSaver.Save(ShotEmbedding) failed: %v", err)
+	}
+
+	assert.Equal(t, "m1/2/3/frame_middle/gemini-embedding-2", row.InsertID())
+
+	kinds := model.VisualShotEmbeddingKinds()
+	assert.Equal(t, []string{
+		model.ShotEmbeddingKindFrameFirst,
+		model.ShotEmbeddingKindFrameMiddle,
+		model.ShotEmbeddingKindFrameLast,
+	}, kinds)
+	// Returned slice must not share mutable package state.
+	kinds[0] = "mutated"
+	assert.Equal(t, model.ShotEmbeddingKindFrameFirst, model.VisualShotEmbeddingKinds()[0])
+}
+
+func TestFormatShotEmbedText(t *testing.T) {
+	assert.Equal(t, "", model.FormatShotEmbedText(nil))
+	assert.Equal(t, "", model.FormatShotEmbedText(&model.Shot{}))
+	assert.Equal(t, "", model.FormatShotEmbedText(&model.Shot{
+		Description:  "   ",
+		People:       []string{"", " \t "},
+		OnScreenText: "\n",
+	}))
+	assert.Equal(t, "A wide plaza at dusk.", model.FormatShotEmbedText(&model.Shot{
+		Description: "  A wide plaza at dusk. ",
+	}))
+	assert.Equal(t, "A runner crosses the bridge.\nPeople: a runner, a cyclist\nOn-screen text: EXIT 4", model.FormatShotEmbedText(&model.Shot{
+		Description:  " A runner crosses the bridge. ",
+		People:       []string{" a runner ", "", "a cyclist"},
+		OnScreenText: " EXIT 4 ",
+	}))
+	assert.Equal(t, "People: a presenter\nOn-screen text: LIVE", model.FormatShotEmbedText(&model.Shot{
+		People:       []string{"a presenter"},
+		OnScreenText: "LIVE",
+	}))
 }

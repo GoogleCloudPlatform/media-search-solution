@@ -41,7 +41,10 @@ go_library(
 
 go_test(
     name = "services_test",
-    srcs = ["media_test.go"],
+    srcs = [
+        "media_test.go",
+        "search_test.go",
+    ],
     embed = [":services"],
     deps = [
         "//pkg/model",

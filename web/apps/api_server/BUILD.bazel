@@ -1,4 +1,4 @@
-load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library")
+load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 
 # Copyright 2024 Google, LLC
 #
@@ -54,4 +54,14 @@ go_binary(
         "GCP_RUNTIME": "local",
     },
     visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "api_server_test",
+    srcs = ["media_test.go"],
+    embed = [":api_server_lib"],
+    deps = [
+        "//pkg/model",
+        "@com_github_gin_gonic_gin//:gin",
+    ],
 )

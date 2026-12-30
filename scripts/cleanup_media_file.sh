@@ -79,10 +79,22 @@ main() {
   table="segment_embeddings"
   info "Deleting records from table: ${table}"
   bq query --project_id="${project_id}" --use_legacy_sql=false \
-    "DELETE FROM \`${project_id}.${bq_dataset}.${table}\` WHERE media_id IN (SELECT id FROM \`${project_id}.${bq_dataset}.media\` WHERE media_url LIKE '%${media_file_name}')"
+    --parameter="suffix:STRING:/${media_file_name}" \
+    "DELETE FROM \`${project_id}.${bq_dataset}.${table}\` WHERE media_id IN (SELECT id FROM \`${project_id}.${bq_dataset}.media\` WHERE ENDS_WITH(media_url, @suffix))"
+  local optional_table
+  for optional_table in shot_embeddings; do
+    if bq show "${project_id}:${bq_dataset}.${optional_table}" >/dev/null 2>&1; then
+      info "Deleting records from table: ${optional_table}"
+      bq query --project_id="${project_id}" --use_legacy_sql=false \
+        --parameter="suffix:STRING:/${media_file_name}" \
+        "DELETE FROM \`${project_id}.${bq_dataset}.${optional_table}\` WHERE media_id IN (SELECT id FROM \`${project_id}.${bq_dataset}.media\` WHERE ENDS_WITH(media_url, @suffix))" || \
+        info "Warning: could not delete records from ${optional_table}; continuing."
+    fi
+  done
   table="media"
   bq query --project_id="${project_id}" --use_legacy_sql=false \
-    "DELETE FROM \`${project_id}.${bq_dataset}.${table}\` WHERE media_url LIKE '%${media_file_name}'"
+    --parameter="suffix:STRING:/${media_file_name}" \
+    "DELETE FROM \`${project_id}.${bq_dataset}.${table}\` WHERE ENDS_WITH(media_url, @suffix)"
 
   # --- Cloud Storage Cleanup ---
   info "Cleaning up Cloud Storage files..."
