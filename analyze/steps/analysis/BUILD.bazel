@@ -18,6 +18,7 @@ go_library(
     srcs = [
         "analyze_workflow.go",
         "boundaries.go",
+        "clips.go",
         "content_type_step.go",
         "generate_embeddings.go",
         "get_content_length.go",
@@ -40,6 +41,7 @@ go_library(
         "//pkg/cloud",
         "//pkg/model",
         "@com_google_cloud_go_bigquery//:bigquery",
+        "@com_google_cloud_go_storage//:storage",
         "@org_golang_google_api//iterator",
         "@org_golang_google_genai//:genai",
     ],
@@ -59,6 +61,7 @@ go_test(
     srcs = [
         "analysis_helpers_test.go",
         "boundaries_test.go",
+        "clips_test.go",
         "shots_test.go",
         "transcript_chunks_test.go",
         "transcript_test.go",

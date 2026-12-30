@@ -169,6 +169,10 @@ type Segmentation struct {
 	FadeMinMs           int     `toml:"fade_min_ms"`           // Minimum contiguous black/white stretch duration in ms.
 	DissolveResidualMax float64 `toml:"dissolve_residual_max"` // Max relative L1 residual for snapping to a gradual transition.
 	DissolveAcrossMin   float64 `toml:"dissolve_across_min"`   // Min endpoint MAD (0-255) for snapping to a gradual transition.
+	// ClipSegments sends each window, segment and the content-type check to the
+	// model as its own clip cut from the media (stream copy), instead of a time
+	// range inside the whole file. Unset means true.
+	ClipSegments *bool `toml:"clip_segments"`
 }
 
 // Shots configures the shot list built inside each segment from the cut pass's

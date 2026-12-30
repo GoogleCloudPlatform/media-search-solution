@@ -108,3 +108,38 @@ dissolve_across_min = 18.5
 		}
 	})
 }
+
+func TestSegmentationClipSegments(t *testing.T) {
+	on, off := true, false
+	tests := []struct {
+		name  string
+		files []string // decoded in order, like LoadConfig's base and environment files
+		want  *bool
+	}{
+		{"omitted", []string{"[segmentation]\nmode = \"windowed\"\n"}, nil},
+		{"false", []string{"[segmentation]\nclip_segments = false\n"}, &off},
+		{"environment file without the key keeps the base value", []string{"[segmentation]\nclip_segments = true\n", "[segmentation]\nmode = \"windowed\"\n"}, &on},
+		{"environment file turns it off", []string{"[segmentation]\nclip_segments = true\n", "[segmentation]\nclip_segments = false\n"}, &off},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := NewConfig()
+			for _, f := range tc.files {
+				if _, err := toml.Decode(f, cfg); err != nil {
+					t.Fatalf("toml.Decode(%q) error: %v", f, err)
+				}
+			}
+			got := cfg.Segmentation.ClipSegments
+			if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
+				t.Errorf("Segmentation.ClipSegments after %q = %v, want %v", tc.files, deref(got), deref(tc.want))
+			}
+		})
+	}
+}
+
+func deref(b *bool) any {
+	if b == nil {
+		return nil
+	}
+	return *b
+}

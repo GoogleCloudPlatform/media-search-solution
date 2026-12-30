@@ -80,7 +80,7 @@ func TestMergeWindowSummaries(t *testing.T) {
 	}
 	cands := []Candidate{{101_000, KindCut}, {271_200, KindCut}}
 	seg := segmentationDefaults(cloud.Segmentation{})
-	got, stats := mergeWindowSummaries(windows, summaries, cands, seg, FrameRate{}, 600_000, 600)
+	got, stats := mergeWindowSummaries(windows, []int64{0, 240_000}, summaries, cands, seg, FrameRate{}, 600_000, 600)
 
 	if got.Title != "Film" || got.Summary != "first window" || got.LengthInSeconds != 600 {
 		t.Errorf("mergeWindowSummaries(...) metadata = (%q, %q, %d), want (\"Film\", \"first window\", 600)", got.Title, got.Summary, got.LengthInSeconds)
@@ -162,11 +162,11 @@ func TestTransitionSnappingToggleAndCandidates(t *testing.T) {
 	windows := []Window{{0, 60, 0, 60}}
 	sums := []*model.MediaSummary{{SegmentTimeStamps: []*model.TimeSpan{{Start: "00:00:00", End: "00:00:20"}, {Start: "00:00:20", End: "00:01:00"}}}}
 	cands := []Candidate{{24_000, KindDissolve}}
-	outOff, _ := mergeWindowSummaries(windows, sums, cands, segOff, FrameRate{}, 60_000, 60)
+	outOff, _ := mergeWindowSummaries(windows, []int64{0}, sums, cands, segOff, FrameRate{}, 60_000, 60)
 	if outOff.SegmentTimeStamps[1].StartMs != 20_000 || outOff.SegmentTimeStamps[1].Source != KindModel {
 		t.Errorf("snap_transitions=false snapped to 4 s dissolve: %+v", outOff.SegmentTimeStamps[1])
 	}
-	outOn, _ := mergeWindowSummaries(windows, sums, cands, segOn, FrameRate{}, 60_000, 60)
+	outOn, _ := mergeWindowSummaries(windows, []int64{0}, sums, cands, segOn, FrameRate{}, 60_000, 60)
 	if outOn.SegmentTimeStamps[1].StartMs != 24_000 || outOn.SegmentTimeStamps[1].Source != KindDissolve {
 		t.Errorf("snap_transitions=true missed 4 s dissolve: %+v", outOn.SegmentTimeStamps[1])
 	}
@@ -188,5 +188,50 @@ func TestTransitionSnappingToggleAndCandidates(t *testing.T) {
 	candFloor := CandidateData{CutsDedup: []CutScore{{10_000, 0.08}, {15_000, 0.11}}}
 	if got, want := transitionCandidates(candFloor, segLow, shotsFloor), []Candidate{{15_000, KindSoftCut}}; !slices.Equal(got, want) {
 		t.Errorf("score_floor clamp candidates = %v, want %v", got, want)
+	}
+}
+
+// TestMergeWindowSummariesTimeOrigin merges a window sent as a range inside the
+// whole file (model times from the window start) and the same window sent as a
+// clip from a keyframe 3.5 s before it (model times from the keyframe): with
+// each request's time origin, both give the same boundaries.
+func TestMergeWindowSummariesTimeOrigin(t *testing.T) {
+	windows := planWindows(600, 300, 60) // [0,300) core [0,270); [240,600) core [270,600)
+	first := &model.MediaSummary{SegmentTimeStamps: []*model.TimeSpan{
+		{Start: "00:00:00", End: "00:01:40"},
+		{Start: "00:01:40", End: "00:05:00"}, // 100 s: snapped to the cut at 101.0 s
+	}}
+	wholeFile := []*model.TimeSpan{
+		{Start: "00:00:00", End: "00:00:31"},
+		{Start: "00:00:31", End: "00:03:00"}, // 271 s
+		{Start: "00:03:00", End: "00:06:00"}, // 420 s
+	}
+	fromKeyframe := []*model.TimeSpan{
+		{Start: "00:00:00", End: "00:00:02"},
+		{Start: "00:00:02", End: "00:00:35"}, // 238.5 s: in the lead-in, before the core
+		{Start: "00:00:35", End: "00:03:04"}, // 271.5 s
+		{Start: "00:03:04", End: "00:06:04"}, // 420.5 s
+	}
+	cands := []Candidate{{101_000, KindCut}, {271_200, KindCut}, {420_000, KindSilence}}
+	seg := segmentationDefaults(cloud.Segmentation{})
+	starts := func(origin int64, second []*model.TimeSpan) []int64 {
+		got, _ := mergeWindowSummaries(windows, []int64{0, origin}, []*model.MediaSummary{first, {SegmentTimeStamps: second}}, cands, seg, FrameRate{}, 600_000, 600)
+		var out []int64
+		for _, s := range got.SegmentTimeStamps {
+			out = append(out, s.StartMs)
+		}
+		return out
+	}
+	want := []int64{0, 101_000, 271_200, 420_000}
+	if got := starts(240_000, wholeFile); !slices.Equal(got, want) {
+		t.Errorf("range inside the whole file (origin 240 s): segment starts %v, want %v", got, want)
+	}
+	if got := starts(236_500, fromKeyframe); !slices.Equal(got, want) {
+		t.Errorf("clip from the keyframe (origin 236.5 s): segment starts %v, want %v", got, want)
+	}
+	// Timing the clip's answer from the window start instead puts its boundaries
+	// 3.5 s late, out of reach of the cut at 271.2 s.
+	if got := starts(240_000, fromKeyframe); slices.Equal(got, want) {
+		t.Errorf("clip timed from the window start: segment starts %v, want them to differ from %v", got, want)
 	}
 }
