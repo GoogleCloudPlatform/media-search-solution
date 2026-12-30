@@ -1,5 +1,21 @@
 # Tests for `operate-media-pipeline`
 
+## Doc and snippet tests (offline)
+
+Run the offline skill-doc test suite from the repository root (validates `SKILL.md` YAML frontmatter, runs `bash -n` on
+every fenced shell block, compiles every fenced or embedded Python snippet, and checks for drifted `file:line`
+citations):
+
+```bash
+SKILL_DIR=.agents/skills/operate-media-pipeline python3 -B -W error -m unittest discover -s .agents/scripts -p 'test_skill_docs.py' -v
+```
+
+To run the same validator across every skill under `.agents/skills/` (omit `SKILL_DIR`):
+
+```bash
+python3 -B -W error -m unittest discover -s .agents/scripts -p 'test_skill_docs.py' -v
+```
+
 ## Should trigger
 
 1. "Why did `doa_1949_ia.mp4` finish with a partial transcript?"
@@ -23,8 +39,8 @@
 Diagnose a file that finished with `transcript_status = 'partial'` on a deployed pipeline:
 
 1. Query `media_ds.media` to confirm `transcript_status`, `transcript_coverage` and `ARRAY_LENGTH(segments)`.
-2. Find the matching `media-analysis-job` execution by `INPUT_FILE` and record `retriedCount`, duration vs. `10800s`,
-   and final state.
+2. Find the matching `media-analysis-job` execution by exact `INPUT_FILE` basename and record `retriedCount`, duration
+   vs. `10800s`, and final state.
 3. Inspect `ims_transcript`, `ims_transcript_c_*` and `ims_transcript_r_*` custom metadata on the low-res proxy, and
    read `gs://<low_res>/_derived/transcripts/<file>.json` (`gaps`, `unchecked`, `coverage`).
 4. Read Cloud Logging for that execution and count HTTP 429s (`Transcription request ... failed`), failed re-requests
