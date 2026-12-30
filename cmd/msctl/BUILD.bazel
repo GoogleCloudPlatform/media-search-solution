@@ -1,0 +1,58 @@
+# Copyright 2026 Google, LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+
+go_library(
+    name = "msctl_lib",
+    srcs = [
+        "main.go",
+        "ontology.go",
+    ],
+    importpath = "github.com/GoogleCloudPlatform/media-search-solution/cmd/msctl",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//pkg/cloud",
+        "//pkg/ontology",
+        "@com_google_cloud_go_bigquery//:bigquery",
+        "@com_google_cloud_go_storage//:storage",
+        "@org_golang_google_api//iterator",
+        "@org_golang_google_genai//:genai",
+        "@org_golang_x_time//rate",
+    ],
+)
+
+go_binary(
+    name = "msctl",
+    embed = [":msctl_lib"],
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "msctl_test",
+    srcs = ["ontology_test.go"],
+    data = [
+        "//:scripts/fetch_taxonomies.sh",
+        "//configs/ontologies:all_files",
+    ],
+    embed = [":msctl_lib"],
+    deps = [
+        "//pkg/cloud",
+        "//pkg/ontology",
+        "@com_google_cloud_go_bigquery//:bigquery",
+        "@org_golang_google_api//option",
+        "@org_golang_google_genai//:genai",
+        "@org_golang_x_time//rate",
+    ],
+)

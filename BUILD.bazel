@@ -22,8 +22,18 @@ gazelle(name = "gazelle")
 # gazelle:prefix github.com/GoogleCloudPlatform/media-search-solution
 
 exports_files(
-    ["build/terraform/modules/bigquery/main.tf"],
+    [
+        "build/terraform/modules/bigquery/main.tf",
+        "build/terraform/modules/ontology/main.tf",
+    ],
     visibility = ["//test/model:__pkg__"],
+)
+
+exports_files(
+    [
+        "scripts/fetch_taxonomies.sh",
+    ],
+    visibility = ["//cmd/msctl:__pkg__"],
 )
 
 config_setting(

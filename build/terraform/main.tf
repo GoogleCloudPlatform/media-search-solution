@@ -64,6 +64,11 @@ module "bigquery" {
   region = var.region
 }
 
+module "ontology" {
+  source                     = "./modules/ontology"
+  enable_restricted_ontology = var.enable_restricted_ontology
+}
+
 resource "local_file" "deployment_configuration" {
   filename = "${path.root}/../../configs/.env.local.toml"
 

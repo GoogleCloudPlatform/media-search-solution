@@ -308,3 +308,40 @@ embed_concurrency = 4
 		}
 	})
 }
+
+func TestOntologyConfig(t *testing.T) {
+	t.Run("omitted defaults to disabled", func(t *testing.T) {
+		cfg := NewConfig()
+		if cfg.Ontology.Enabled {
+			t.Error("Ontology.Enabled = true, want false")
+		}
+	})
+
+	t.Run("decode and Replace copy ontology settings", func(t *testing.T) {
+		src := NewConfig()
+		raw := `
+[ontology]
+enabled = true
+dataset = "ontology"
+restricted_dataset = "ontology_restricted"
+asset_profile_table = "asset_profile"
+segment_concepts_table = "segment_concepts"
+grounding_rejects_table = "grounding_rejects"
+catalog_path = "configs/ontologies/catalog.toml"
+`
+		if _, err := toml.Decode(raw, src); err != nil {
+			t.Fatal(err)
+		}
+		dst := NewConfig()
+		dst.Replace(src)
+		if !dst.Ontology.Enabled ||
+			dst.Ontology.Dataset != "ontology" ||
+			dst.Ontology.RestrictedDataset != "ontology_restricted" ||
+			dst.Ontology.AssetProfileTable != "asset_profile" ||
+			dst.Ontology.SegmentConceptsTable != "segment_concepts" ||
+			dst.Ontology.GroundingRejectsTable != "grounding_rejects" ||
+			dst.Ontology.CatalogPath != "configs/ontologies/catalog.toml" {
+			t.Errorf("Ontology mismatch after Replace: %+v", dst.Ontology)
+		}
+	})
+}

@@ -54,3 +54,13 @@ output "container_image_uri" {
   description = "The URI of the container image to deploy."
   value       = "${var.region}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.docker-repo.name}/${local.solution_prefix}"
 }
+
+output "ontology_dataset_id" {
+  description = "The BigQuery dataset ID for Tier 1 ontology tables."
+  value       = module.ontology.ontology_dataset_id
+}
+
+output "restricted_ontology_dataset_id" {
+  description = "The BigQuery dataset ID for Tier 2 (restricted) ontology tables (empty when disabled)."
+  value       = module.ontology.restricted_dataset_id
+}

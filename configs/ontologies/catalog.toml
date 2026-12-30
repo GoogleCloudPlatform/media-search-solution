@@ -1,0 +1,267 @@
+# Copyright 2026 Google, LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Controlled-vocabulary catalog for cmd/msctl and pkg/ontology.
+#
+# Tier 1 schemes with default_source set are bundled under configs/ontologies/data/
+# (or third_party/ for bundled third-party vocabularies such as CC BY 4.0 data).
+# External Tier 1 and Tier 2 schemes are NOT committed to this repository; fetch
+# them outside the repo with scripts/fetch_taxonomies.sh and pass -source to msctl.
+# Tier 2 schemes require -include-tier2 and are routed exclusively to the
+# separate ontology_restricted BigQuery dataset.
+# Note: scheme `tier` (1 = public/standard, 2 = restricted) is the licensing
+# tier; concept hierarchy depth is stored in the `depth` field on concept rows.
+
+# --- Bundled Tier 1 starter vocabularies ---
+
+# Category structure follows the publicly available GARM Brand Safety Floor +
+# Suitability Framework (World Federation of Advertisers). Labels and
+# definitions are original to this project. This list is a starter vocabulary
+# and is not GARM-certified or endorsed.
+[[schemes]]
+scheme = "brand_safety_matrix"
+version = "1.0"
+tier = 1
+loader = "jsonl"
+publisher = "media-search-solution"
+source_url = ""
+license = "Apache-2.0"
+redistributable = true
+default_source = "data/brand_safety_matrix.jsonl"
+id_pattern = "^[a-z0-9_]+:(floor|high|medium|low)$"
+
+[[schemes]]
+scheme = "km_trailer"
+version = "1.0"
+tier = 1
+loader = "jsonl"
+publisher = "media-search-solution"
+source_url = ""
+license = "Apache-2.0"
+redistributable = true
+default_source = "data/km_trailer.jsonl"
+id_pattern = "^[a-z0-9_]+$"
+
+[[schemes]]
+scheme = "km_episodic"
+version = "1.0"
+tier = 1
+loader = "jsonl"
+publisher = "media-search-solution"
+source_url = ""
+license = "Apache-2.0"
+redistributable = true
+default_source = "data/km_episodic.jsonl"
+id_pattern = "^[a-z0-9_]+$"
+
+[[schemes]]
+scheme = "movielabs_creative_vocabulary"
+version = "1.0"
+tier = 1
+loader = "jsonl"
+publisher = "Motion Picture Laboratories, Inc. (MovieLabs)"
+source_url = "https://mc.movielabs.com/"
+license = "CC BY 4.0"
+redistributable = true
+default_source = "../../third_party/movielabs_creative_vocabulary/movielabs_creative_vocabulary_1_0.jsonl"
+id_pattern = "^[a-z0-9_]+:[a-z0-9-]+$"
+
+# --- External Tier 1 (fetch at setup; not committed) ---
+
+[[schemes]]
+scheme = "iptc_mediatopic"
+version = "2026-09-30"
+tier = 1
+loader = "skos_jsonld"
+publisher = "IPTC (International Press Telecommunications Council)"
+source_url = "https://cv.iptc.org/newscodes/mediatopic/?format=json&lang=x-all"
+license = "CC BY 4.0"
+redistributable = true
+default_source = ""
+id_pattern = "^medtop:[0-9]+$"
+
+[schemes.options]
+default_filename = "mediatopic.jsonld"
+extract_wikidata_mappings = "true"
+pref_scheme_alias = "medtop"
+
+[[schemes]]
+scheme = "iptc_genre"
+version = "2024-02-13"
+tier = 1
+loader = "skos_jsonld"
+publisher = "IPTC (International Press Telecommunications Council)"
+source_url = "https://cv.iptc.org/newscodes/genre/?format=json&lang=x-all"
+license = "CC BY 4.0"
+redistributable = true
+default_source = ""
+id_pattern = "^genre:[A-Za-z0-9_-]+$"
+
+[schemes.options]
+default_filename = "genre.jsonld"
+pref_scheme_alias = "genre"
+
+# EBU classification schemes carry CC BY-NC-SA 3.0 / CC BY-SA 3.0 share-alike
+# licenses, so they are gated as tier = 2 (requiring -include-tier2 and isolated
+# into the restricted dataset).
+[[schemes]]
+scheme = "ebu_content_genre"
+version = "2019-10-10"
+tier = 2
+loader = "ebu_xml"
+publisher = "European Broadcasting Union (EBU)"
+source_url = "https://github.com/ebu/ebu_cs"
+license = "CC BY-NC-SA 3.0 (WARNING: embedded XML header asserts non-commercial share-alike; review before commercial use)"
+redistributable = false
+default_source = ""
+
+[schemes.options]
+default_filename = "ebu_ContentGenreCS.xml"
+
+[[schemes]]
+scheme = "ebu_role_code"
+version = "2019-06-24"
+tier = 2
+loader = "ebu_xml"
+publisher = "European Broadcasting Union (EBU)"
+source_url = "https://github.com/ebu/ebu_cs"
+license = "CC BY-SA 3.0 (embedded XML header; share-alike)"
+redistributable = false
+default_source = ""
+
+[schemes.options]
+default_filename = "ebu_RoleCodeCS.xml"
+
+[[schemes]]
+scheme = "ebu_intended_audience"
+version = "2013-01-07"
+tier = 2
+loader = "ebu_xml"
+publisher = "European Broadcasting Union (EBU)"
+source_url = "https://github.com/ebu/ebu_cs"
+license = "CC BY-SA 3.0 (embedded XML header; share-alike)"
+redistributable = false
+default_source = ""
+
+[schemes.options]
+default_filename = "ebu_IntendedAudienceCodeCS.xml"
+
+[[schemes]]
+scheme = "movielabs_omc_vocab"
+version = "2026-12-19"
+tier = 1
+loader = "movielabs_omc_csv"
+publisher = "Motion Picture Laboratories, Inc. (MovieLabs)"
+source_url = "https://mc.movielabs.com/"
+license = "CC BY 4.0 (mc.movielabs.com vocabularies; https://github.com/MovieLabs/OMC schemas are Apache-2.0)"
+redistributable = false
+default_source = ""
+id_pattern = "^[a-z0-9-]+$"
+
+[schemes.options]
+glob = "*.csv"
+
+# --- External Tier 2 (restricted; fetch at setup; never committed) ---
+
+[[schemes]]
+scheme = "iab_content"
+version = "3.1"
+tier = 2
+loader = "iab_tsv"
+publisher = "IAB Tech Lab"
+source_url = "https://github.com/InteractiveAdvertisingBureau/Taxonomies"
+license = "Verify upstream (no LICENSE file in repo; README references CC-BY-3.0 for OpenRTB)"
+redistributable = false
+default_source = ""
+id_pattern = "^[A-Za-z0-9]+$"
+skip_rows = 1
+
+[schemes.options]
+default_filename = "Content Taxonomy 3.1.tsv"
+sensitive_root = "v9i3On"
+
+# Draft specifications (e.g., iab_content@3.2-draft, public comment open through
+# Jan 8, 2027) are omitted from the default catalog because IAB Tech Lab IPR
+# patent commitments attach only to Final Specifications.
+
+[[schemes]]
+scheme = "iab_ad_product"
+version = "2.0"
+tier = 2
+loader = "iab_tsv"
+publisher = "IAB Tech Lab"
+source_url = "https://github.com/InteractiveAdvertisingBureau/Taxonomies"
+license = "Verify upstream (no LICENSE file in repo; README references CC-BY-3.0 for OpenRTB)"
+redistributable = false
+default_source = ""
+id_pattern = "^[0-9]+$"
+skip_rows = 0
+
+[schemes.options]
+default_filename = "Ad Product Taxonomy 2.0.tsv"
+
+[[schemes]]
+scheme = "iab_audience"
+version = "1.1"
+tier = 2
+loader = "iab_tsv"
+publisher = "IAB Tech Lab"
+source_url = "https://github.com/InteractiveAdvertisingBureau/Taxonomies"
+license = "Verify upstream (no LICENSE file in repo; README references CC-BY-3.0 for OpenRTB)"
+redistributable = false
+default_source = ""
+id_pattern = "^[0-9]+$"
+skip_rows = 0
+
+[schemes.options]
+default_filename = "Audience Taxonomy 1.1.tsv"
+
+[[schemes]]
+scheme = "iab_descriptive_vectors"
+version = "3.0"
+tier = 2
+loader = "iab_tsv"
+publisher = "IAB Tech Lab"
+source_url = "https://github.com/InteractiveAdvertisingBureau/Taxonomies"
+license = "Verify upstream (no LICENSE file in repo; README references CC-BY-3.0 for OpenRTB)"
+redistributable = false
+default_source = ""
+id_pattern = "^[A-Za-z0-9]+$"
+skip_rows = 1
+
+[schemes.options]
+default_filename = "Content Taxonomy 3.0 Descriptive Vectors.tsv"
+
+[[schemes]]
+scheme = "iab_ctv_genre_mapping"
+version = "3.1"
+tier = 2
+loader = "ctv_mapping_tsv"
+publisher = "IAB Tech Lab"
+source_url = "https://github.com/InteractiveAdvertisingBureau/Taxonomies"
+license = "Verify upstream (no LICENSE file in repo; README references CC-BY-3.0 for OpenRTB)"
+redistributable = false
+default_source = ""
+skip_rows = 0
+
+[schemes.options]
+alt_to_ids = "1020"
+alt_to_scheme = "iab_descriptive_vectors"
+alt_to_version = "3.0"
+default_filename = "CTV Genre Mapping.tsv"
+from_scheme = "iab_ctv_genre"
+provenance = "official"
+relation = "closeMatch"
+to_scheme = "iab_content"
+to_version = "3.1"

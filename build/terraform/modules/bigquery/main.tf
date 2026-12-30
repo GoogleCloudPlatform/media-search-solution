@@ -351,3 +351,206 @@ resource "google_bigquery_table" "media_ds_media" {
 ]
 EOF
 }
+
+# trunk-ignore(checkov/CKV_GCP_80)
+resource "google_bigquery_table" "media_ds_asset_profile" {
+  dataset_id          = google_bigquery_dataset.media_ds.dataset_id
+  table_id            = "asset_profile"
+  deletion_protection = true
+  schema = <<EOF
+[
+    {
+        "name": "media_id",
+        "type": "STRING",
+        "mode": "REQUIRED"
+    },
+    {
+        "name": "profile_id",
+        "type": "STRING",
+        "mode": "REQUIRED"
+    },
+    {
+        "name": "profile_version",
+        "type": "STRING",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "method",
+        "type": "STRING",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "confidence",
+        "type": "FLOAT64",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "evidence",
+        "type": "JSON",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "candidates",
+        "type": "JSON",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "overridden_by",
+        "type": "STRING",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "created_at",
+        "type": "TIMESTAMP",
+        "mode": "REQUIRED"
+    }
+]
+EOF
+}
+
+# trunk-ignore(checkov/CKV_GCP_80)
+resource "google_bigquery_table" "media_ds_segment_concepts" {
+  dataset_id          = google_bigquery_dataset.media_ds.dataset_id
+  table_id            = "segment_concepts"
+  deletion_protection = true
+  time_partitioning {
+    type  = "DAY"
+    field = "created_at"
+  }
+  clustering = ["media_id", "scheme"]
+  schema = <<EOF
+[
+    {
+        "name": "media_id",
+        "type": "STRING",
+        "mode": "REQUIRED"
+    },
+    {
+        "name": "sequence_number",
+        "type": "INTEGER",
+        "mode": "REQUIRED"
+    },
+    {
+        "name": "profile_id",
+        "type": "STRING",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "axis",
+        "type": "STRING",
+        "mode": "REQUIRED"
+    },
+    {
+        "name": "scheme",
+        "type": "STRING",
+        "mode": "REQUIRED"
+    },
+    {
+        "name": "scheme_version",
+        "type": "STRING",
+        "mode": "REQUIRED"
+    },
+    {
+        "name": "concept_id",
+        "type": "STRING",
+        "mode": "REQUIRED"
+    },
+    {
+        "name": "start_tc",
+        "type": "STRING",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "end_tc",
+        "type": "STRING",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "confidence",
+        "type": "FLOAT64",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "evidence",
+        "type": "JSON",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "method",
+        "type": "STRING",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "model",
+        "type": "STRING",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "prompt_hash",
+        "type": "STRING",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "schema_hash",
+        "type": "STRING",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "run_id",
+        "type": "STRING",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "created_at",
+        "type": "TIMESTAMP",
+        "mode": "REQUIRED"
+    }
+]
+EOF
+}
+
+# trunk-ignore(checkov/CKV_GCP_80)
+resource "google_bigquery_table" "media_ds_grounding_rejects" {
+  dataset_id          = google_bigquery_dataset.media_ds.dataset_id
+  table_id            = "grounding_rejects"
+  deletion_protection = true
+  schema = <<EOF
+[
+    {
+        "name": "media_id",
+        "type": "STRING",
+        "mode": "REQUIRED"
+    },
+    {
+        "name": "sequence_number",
+        "type": "INTEGER",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "axis",
+        "type": "STRING",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "reason",
+        "type": "STRING",
+        "mode": "REQUIRED"
+    },
+    {
+        "name": "payload",
+        "type": "JSON",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "run_id",
+        "type": "STRING",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "created_at",
+        "type": "TIMESTAMP",
+        "mode": "REQUIRED"
+    }
+]
+EOF
+}

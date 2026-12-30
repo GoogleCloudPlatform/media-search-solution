@@ -41,3 +41,9 @@ variable "high_res_bucket" {
 variable "config_bucket" {
   type = string
 }
+
+variable "enable_restricted_ontology" {
+  description = "Whether to provision the separate ontology_restricted BigQuery dataset for Tier 2 vocabularies."
+  type        = bool
+  default     = false
+}
