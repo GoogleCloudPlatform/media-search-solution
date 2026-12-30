@@ -26,6 +26,7 @@ import (
 	"cloud.google.com/go/bigquery"
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/batch"
+	"github.com/GoogleCloudPlatform/media-search-solution/pkg/bqrows"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
 	"google.golang.org/api/iterator"
 	"google.golang.org/genai"
@@ -62,24 +63,16 @@ func loadPersistedMedia(config *common.GenaiStepConfig) (*model.Media, error) {
 		return nil, fmt.Errorf("error reading from BigQuery: %w", err)
 	}
 
-	// Shadow ShotGrammarVocab with NullString so rows persisted before the
-	// column was added (where BigQuery stores NULL) still scan on retry.
-	var row struct {
-		model.Media
-		ShotGrammarVocab bigquery.NullString `bigquery:"shot_grammar_vocab"`
-	}
-	err = it.Next(&row)
+	// Shadow newly added NULLABLE columns so rows persisted before those
+	// columns existed (where BigQuery stores NULL) still scan on retry.
+	media, err := bqrows.ScanMediaRow(it)
 	if errors.Is(err, iterator.Done) {
 		return nil, fmt.Errorf("media with ID %s not found in BigQuery", mediaID)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("error iterating BigQuery results: %w", err)
 	}
-	media := row.Media
-	if row.ShotGrammarVocab.Valid {
-		media.ShotGrammarVocab = row.ShotGrammarVocab.StringVal
-	}
-	return &media, nil
+	return media, nil
 }
 
 func generateEmbeddingsLogicFunc(config *common.GenaiStepConfig) func() (string, error) {

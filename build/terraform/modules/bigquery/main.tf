@@ -318,6 +318,21 @@ resource "google_bigquery_table" "media_ds_media" {
                         "name": "inferred_names",
                         "type": "STRING",
                         "mode": "REPEATED"
+                    },
+                    {
+                        "name": "transcript",
+                        "type": "STRING",
+                        "mode": "NULLABLE"
+                    },
+                    {
+                        "name": "transcript_continues_prev",
+                        "type": "BOOLEAN",
+                        "mode": "NULLABLE"
+                    },
+                    {
+                        "name": "transcript_continues_next",
+                        "type": "BOOLEAN",
+                        "mode": "NULLABLE"
                     }
                 ]
             }

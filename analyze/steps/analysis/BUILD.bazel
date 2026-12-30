@@ -41,6 +41,7 @@ go_library(
     deps = [
         "//analyze/common",
         "//pkg/batch",
+        "//pkg/bqrows",
         "//pkg/cloud",
         "//pkg/model",
         "@com_google_cloud_go_bigquery//:bigquery",
@@ -70,6 +71,7 @@ go_test(
         "shot_descriptions_test.go",
         "shot_embeddings_test.go",
         "shot_frames_test.go",
+        "shot_transcript_test.go",
         "shots_test.go",
         "transcript_chunks_test.go",
         "transcript_test.go",

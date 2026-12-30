@@ -18,7 +18,10 @@ load("@io_bazel_rules_go//go:def.bzl", "go_test")
 
 go_test(
     name = "model_test",
-    srcs = ["persistent_test.go"],
+    srcs = [
+        "persistent_test.go",
+        "shot_transcript_test.go",
+    ],
     data = [
         "//:build/terraform/modules/bigquery/main.tf",
         "//configs:.env.test.toml",

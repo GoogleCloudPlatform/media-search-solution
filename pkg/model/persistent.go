@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -125,6 +126,18 @@ type Shot struct {
 	OnScreenText        string   `json:"on_screen_text,omitempty" bigquery:"on_screen_text"`
 	People              []string `json:"people,omitempty" bigquery:"people"`
 	InferredNames       []string `json:"inferred_names,omitempty" bigquery:"inferred_names"`
+	// Transcript holds the transcribed words whose midpoints fall inside this
+	// shot. TranscriptContinuesPrev and TranscriptContinuesNext report whether
+	// an utterance containing a word in this shot also has a word before or
+	// after it (when a brief wordless shot sits between two halves of an
+	// utterance, the wordless shot has both flags false while the flanking shots
+	// keep their continuation flags set). Callers scanning BigQuery rows written
+	// before these columns were added must shadow these three fields with
+	// bigquery.NullString and bigquery.NullBool (see pkg/bqrows), because
+	// BigQuery leaves newly added NULLABLE fields NULL on existing rows.
+	Transcript              string `json:"transcript,omitempty" bigquery:"transcript"`
+	TranscriptContinuesPrev bool   `json:"transcript_continues_prev,omitempty" bigquery:"transcript_continues_prev"`
+	TranscriptContinuesNext bool   `json:"transcript_continues_next,omitempty" bigquery:"transcript_continues_next"`
 }
 
 // CastMember is a mapping object from a character to an actor
@@ -147,9 +160,30 @@ type SegmentEmbedding struct {
 	Embeddings     []float64 `json:"embeddings" bigquery:"embeddings"`
 }
 
-// FormatShotEmbedText combines a shot's trimmed description, people, and
-// on-screen text into the text embedded for shot-level search. It returns an
-// empty string when all three are blank.
+// MaxShotEmbedTranscriptRunes caps the spoken transcript excerpt included in
+// FormatShotEmbedText (~1 minute of speech) so a long unbroken monologue cannot
+// swamp the visual description or exceed embedding input limits. The full shot
+// transcript remains stored in BigQuery on Shot.Transcript.
+const MaxShotEmbedTranscriptRunes = 1000
+
+func truncateShotEmbedRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if n == maxRunes {
+			return strings.TrimSpace(s[:i])
+		}
+		n++
+	}
+	return s
+}
+
+// FormatShotEmbedText combines a shot's trimmed description, people,
+// on-screen text, and spoken transcript (capped at MaxShotEmbedTranscriptRunes)
+// into the text embedded for shot-level search. It returns an empty string when
+// all four are blank.
 func FormatShotEmbedText(sh *Shot) string {
 	if sh == nil {
 		return ""
@@ -169,6 +203,9 @@ func FormatShotEmbedText(sh *Shot) string {
 	}
 	if ost := strings.TrimSpace(sh.OnScreenText); ost != "" {
 		parts = append(parts, "On-screen text: "+ost)
+	}
+	if tr := truncateShotEmbedRunes(strings.TrimSpace(sh.Transcript), MaxShotEmbedTranscriptRunes); tr != "" {
+		parts = append(parts, "Spoken: "+tr)
 	}
 	return strings.Join(parts, "\n")
 }

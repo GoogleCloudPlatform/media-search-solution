@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"cloud.google.com/go/bigquery"
+	"github.com/GoogleCloudPlatform/media-search-solution/pkg/bqrows"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
 )
 
@@ -49,37 +50,29 @@ func (s *MediaService) sanitizeShots(shots []*model.Shot) {
 }
 
 // Get returns a media object by id, or an error if it doesn't exist
-func (s *MediaService) Get(ctx context.Context, id string) (media *model.Media, err error) {
+func (s *MediaService) Get(ctx context.Context, id string) (*model.Media, error) {
 	q := s.BigqueryClient.Query(fmt.Sprintf(QryFindMediaById, s.GetFQN()))
 	q.Parameters = []bigquery.QueryParameter{
 		{Name: "id", Value: id},
 	}
 	itr, err := q.Read(ctx)
 	if err != nil {
-		return media, err
+		return nil, err
 	}
-	// Shadow ShotGrammarVocab with NullString so rows written before the column
-	// was added (where BigQuery stores NULL) decode cleanly without backfill.
-	var row struct {
-		model.Media
-		ShotGrammarVocab bigquery.NullString `bigquery:"shot_grammar_vocab"`
+	media, err := bqrows.ScanMediaRow(itr)
+	if err != nil {
+		return nil, err
 	}
-	err = itr.Next(&row)
-	if err == nil {
-		if row.ShotGrammarVocab.Valid {
-			row.Media.ShotGrammarVocab = row.ShotGrammarVocab.StringVal
-		}
-		for _, seg := range row.Media.Segments {
-			if seg != nil {
-				s.sanitizeShots(seg.Shots)
-			}
+	for _, seg := range media.Segments {
+		if seg != nil {
+			s.sanitizeShots(seg.Shots)
 		}
 	}
-	return &row.Media, err
+	return media, nil
 }
 
 // GetSegment returns a segment in a specified media type by its sequence number
-func (s *MediaService) GetSegment(ctx context.Context, id string, segmentSequence int) (segment *model.Segment, err error) {
+func (s *MediaService) GetSegment(ctx context.Context, id string, segmentSequence int) (*model.Segment, error) {
 	q := s.BigqueryClient.Query(fmt.Sprintf(QryGetSegment, s.GetFQN()))
 	q.Parameters = []bigquery.QueryParameter{
 		{Name: "id", Value: id},
@@ -87,13 +80,12 @@ func (s *MediaService) GetSegment(ctx context.Context, id string, segmentSequenc
 	}
 	itr, err := q.Read(ctx)
 	if err != nil {
-		return segment, err
+		return nil, err
 	}
-	segment = &model.Segment{}
-	// Since this should only return a single result
-	err = itr.Next(segment)
-	if err == nil {
-		s.sanitizeShots(segment.Shots)
+	segment, err := bqrows.ScanSegmentRow(itr)
+	if err != nil {
+		return nil, err
 	}
-	return segment, err
+	s.sanitizeShots(segment.Shots)
+	return segment, nil
 }

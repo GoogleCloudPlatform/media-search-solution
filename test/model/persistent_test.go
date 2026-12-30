@@ -175,20 +175,23 @@ func TestMediaBigQuerySchemaMatchesModel(t *testing.T) {
 		typ      bigquery.FieldType
 		repeated bool
 	}{
-		"index":                 {bigquery.IntegerFieldType, false},
-		"start_ms":              {bigquery.IntegerFieldType, false},
-		"end_ms":                {bigquery.IntegerFieldType, false},
-		"transition_in":         {bigquery.StringFieldType, false},
-		"transition_out":        {bigquery.StringFieldType, false},
-		"transition_in_reason":  {bigquery.StringFieldType, false},
-		"transition_out_reason": {bigquery.StringFieldType, false},
-		"description":           {bigquery.StringFieldType, false},
-		"shot_size":             {bigquery.StringFieldType, false},
-		"camera_angle":          {bigquery.StringFieldType, false},
-		"camera_movement":       {bigquery.StringFieldType, false},
-		"on_screen_text":        {bigquery.StringFieldType, false},
-		"people":                {bigquery.StringFieldType, true},
-		"inferred_names":        {bigquery.StringFieldType, true},
+		"index":                     {bigquery.IntegerFieldType, false},
+		"start_ms":                  {bigquery.IntegerFieldType, false},
+		"end_ms":                    {bigquery.IntegerFieldType, false},
+		"transition_in":             {bigquery.StringFieldType, false},
+		"transition_out":            {bigquery.StringFieldType, false},
+		"transition_in_reason":      {bigquery.StringFieldType, false},
+		"transition_out_reason":     {bigquery.StringFieldType, false},
+		"description":               {bigquery.StringFieldType, false},
+		"shot_size":                 {bigquery.StringFieldType, false},
+		"camera_angle":              {bigquery.StringFieldType, false},
+		"camera_movement":           {bigquery.StringFieldType, false},
+		"on_screen_text":            {bigquery.StringFieldType, false},
+		"people":                    {bigquery.StringFieldType, true},
+		"inferred_names":            {bigquery.StringFieldType, true},
+		"transcript":                {bigquery.StringFieldType, false},
+		"transcript_continues_prev": {bigquery.BooleanFieldType, false},
+		"transcript_continues_next": {bigquery.BooleanFieldType, false},
 	}
 	assert.Len(t, shotsField.Schema, len(wantShots))
 	for _, f := range shotsField.Schema {
