@@ -13,9 +13,9 @@ versions, availability or retirement dates.
 
 ## Before you start
 
-- **A deployed pipeline.** Read `project_id`, `high_res_bucket`, `low_res_bucket`, `config_bucket` and
-  `cloud_run_region` from `terraform -chdir=build/terraform output`, or from `PROJECT`, `HIRES`, `LOWRES`,
-  `CONFIG_BUCKET` and `REGION` environment variables.
+- **A deployed pipeline.** Read `project_id`, `high_res_bucket`, `low_res_bucket`, `config_bucket`,
+  `cloud_run_service_name` and `cloud_run_region` from `terraform -chdir=build/terraform output`, or from `PROJECT`,
+  `HIRES`, `LOWRES`, `CONFIG_BUCKET`, `SERVICE` and `REGION` environment variables.
 - **Tools:** `gcloud`, `bq`, `python3` (3.11 or newer for `tomllib` in `scripts/list_models.sh`), and `go` (only when
   running `tools/reembed` for an embedding-model change).
 - **Reference corpus & baseline:** For canarying a switch, use `evaluate-pipeline-quality` with a baseline round of the
@@ -63,10 +63,11 @@ bq query --project_id="$PROJECT" --use_legacy_sql=false \
 
 ### 2. Check location, availability, capabilities and lifecycle
 
-- **Hard-coded `global` location caveat:** `pkg/cloud/state.go:67` hard-codes `Location: "global"` on the Vertex AI
-  client (ignoring Terraform's `var.region` and `[application].location`), and `tools/reembed/main.go:84` also defaults
-  `-location` to `"global"`. Every model you configure **must** be served on `global` in the target project. Moving to a
-  regional-only model (or enforcing regional data residency) requires a Go code change rather than a config edit alone.
+- **Hard-coded `global` location caveat:** `NewCloudServiceClients` in `pkg/cloud/state.go` hard-codes
+  `Location: "global"` on `genai.ClientConfig` (ignoring Terraform's `var.region` and `[application].location`), and
+  `tools/reembed/main.go` also defaults `-location` to `"global"`. Every model you configure **must** be served on
+  `global` in the target project. Moving to a regional-only model (or enforcing regional data residency) requires a Go
+  code change rather than a config edit alone.
 - **Check live documentation and project access:** At run time, check the official Vertex AI model availability,
   deprecation/retirement dates and pricing pages for each active and candidate model, and report exact dates with their
   sources. For `404` / "model not found" errors, verify both the exact model ID string and whether the model is enabled
@@ -89,13 +90,13 @@ Change **one** role per canary so quality, latency and cost deltas stay attribut
 
 1. Edit `configs/.env.toml` for the single target role (keep `output_format = "application/json"` on agent roles, and do
    not mix prompt edits into the same switch).
-   - If a hard-coded fallback or flag default (`analyze/steps/analysis/windowed_summary.go:89` for an empty
-     `[transcription].model`, or `tools/reembed/main.go:88-89`) points at a retiring model, flag it as a follow-up code
-     change instead of relying on defaults.
+   - If a hard-coded fallback or flag default (`transcriptionDefaults` in `analyze/steps/analysis/windowed_summary.go`
+     for an empty `[transcription].model`, or `-model` / `-output-dimensionality` in `tools/reembed/main.go`) points at
+     a retiring model, flag it as a follow-up code change instead of relying on defaults.
 2. Show `diff -u "$BACKUP" configs/.env.toml` and ask for **explicit approval** before uploading.
 3. Upload directly to the versioned config bucket (do **not** run `scripts/deploy_media_search.sh`, which deletes and
-   recreates `media-search` and overwrites `.env.toml` and `.env.local.toml` on every run due to a stdout capture bug at
-   lines 60 and 67):
+   recreates the Cloud Run service and overwrites `.env.toml` and `.env.local.toml` on every run due to its
+   `gcloud storage objects list --stat` stdout capture bug):
 
    ```bash
    gcloud storage cp configs/.env.toml "gs://${CONFIG_BUCKET}/.env.toml" --project="$PROJECT"
@@ -115,13 +116,18 @@ Change **one** role per canary so quality, latency and cost deltas stay attribut
 ### 4. Switch an embedding model or dimensionality (backfill first)
 
 Embedding changes affect every already-indexed video and **must** follow this order to avoid hiding existing media from
-search. `pkg/services/queries.go:30` and `pkg/services/search.go:69-72` filter `VECTOR_SEARCH` on **both** `model_name`
-and `ARRAY_LENGTH(embeddings) = @dims`. Furthermore, `web/apps/api_server/setup.go:90-95` copies
-`searchService.ModelName` and `EmbedConfig` **once at startup** — `media-search` does **not** reload them when
-`.env.toml` changes on `ConfigTopic`.
+search. `QrySequenceKnn` (`pkg/services/queries.go`) and `FindSegments` (`pkg/services/search.go`) filter
+`VECTOR_SEARCH` on **both** `model_name` and `ARRAY_LENGTH(embeddings) = @dims`. Furthermore, `InitState` in
+`web/apps/api_server/setup.go` copies `searchService.ModelName` and `EmbedConfig` **once at startup** — `media-search`
+does **not** reload them when `.env.toml` changes on `ConfigTopic`.
+
+*Changes when #56 and #59 merge:* also refresh shot embeddings (`tools/reembed -target=shots` for text; re-run analysis
+for frame embeddings), and reload ontology concepts with `msctl ontology load -replace` so concept vectors match the new
+model and dimensionality. #56 also raises the default `max_requests_per_minute` and `-rpm` to 300.
 
 Read the target `NEW_EMBED_MODEL` and `NEW_EMBED_DIMS` (`0` for native default when `output_dimensionality` is omitted),
-and pass them explicitly to `tools/reembed` (because `tools/reembed/main.go:88-89` carries hard-coded defaults):
+and pass them explicitly to `tools/reembed` (because `-model` and `-output-dimensionality` in `tools/reembed/main.go`
+carry hard-coded defaults):
 
 1. **Dry-run the backfill** to see how many segments need new embeddings and estimate runtime (`segments / rpm`, default
    `-rpm=100`):
@@ -155,13 +161,14 @@ and pass them explicitly to `tools/reembed` (because `tools/reembed/main.go:88-8
      -model="$NEW_EMBED_MODEL" -output-dimensionality="$NEW_EMBED_DIMS"
    ```
 
-5. **Restart `media-search` in place** (after **explicit approval**) so it re-reads `ModelName` and `EmbedConfig` at
-   startup. Keep existing env vars, mounts and IAP intact — update with a revision suffix or harmless label rather than
-   `--set-env-vars` or `scripts/deploy_media_search.sh`:
+5. **Restart the web service in place** (after **explicit approval**) so it re-reads `ModelName` and `EmbedConfig` at
+   startup. Keep existing env vars, mounts and IAP intact — update with a harmless label rather than `--set-env-vars` or
+   `scripts/deploy_media_search.sh`:
 
    ```bash
-   REGION="${REGION:-$(terraform -chdir=build/terraform output -raw cloud_run_region)}"
-   gcloud run services update media-search \
+   SERVICE="${SERVICE:-$(terraform -chdir=build/terraform output -raw cloud_run_service_name 2>/dev/null || echo media-search)}"
+   REGION="${REGION:-$(terraform -chdir=build/terraform output -raw cloud_run_region 2>/dev/null || echo us-central1)}"
+   gcloud run services update "$SERVICE" \
      --project="$PROJECT" --region="$REGION" \
      --update-labels="config-reloaded=$(date -u +%Y%m%d-%H%M%S)"
    ```
@@ -175,10 +182,10 @@ and pass them explicitly to `tools/reembed` (because `tools/reembed/main.go:88-8
 
 Whenever you add a model or when Vertex AI list prices change, update:
 
-- `PRICES` in `.agents/skills/evaluate-pipeline-quality/scripts/score_round.py` (line 43, USD per million input and
-  output tokens). Without a matching key, `score_round.py` reports `usd: null` (`"no price in PRICES"`).
-- `COST_PER_MEDIA_MIN` in `.agents/skills/evaluate-pipeline-quality/scripts/run_round.sh` (line 38), if a release-set
-  canary shifts the measured cost per media minute materially.
+- `PRICES` in `.agents/skills/evaluate-pipeline-quality/scripts/score_round.py` (USD per million input and output
+  tokens). Without a matching key, `score_round.py` reports `usd: null` (`"no price in PRICES"`).
+- `COST_PER_MEDIA_MIN` in `.agents/skills/evaluate-pipeline-quality/scripts/run_round.sh`, if a release-set canary
+  shifts the measured cost per media minute materially.
 
 Re-run `bash .agents/skills/manage-models/scripts/list_models.sh` to confirm every configured model appears in `PRICES`.
 Always confirm prices against the official Vertex AI pricing page or Cloud Billing before quoting totals.
@@ -188,49 +195,53 @@ Always confirm prices against the official Vertex AI pricing page or Cloud Billi
 - `media_ds.segment_embeddings` stores `model_name` and `_derived/transcripts/<file>.json` stores `model`, **but
   `media_ds.media` has no column for the analysis model**. Record the switch date, previous and new `.env.toml`
   generations, and canary report in the PR or release notes.
-- `build/terraform/main.tf` manages `.env.toml` as a `google_storage_bucket_object`, so commit or keep the updated local
-  `configs/.env.toml` in sync (otherwise the next `terraform apply` reverts it).
+- **Always edit `configs/.env.toml` locally, then upload it.** Never edit only in `config_bucket`, because
+  `build/terraform/main.tf` manages `.env.toml` as a `google_storage_bucket_object` and the next `terraform apply`
+  overwrites the bucket from the local file.
 - If you add or remove a role table under `[agent_models]` or `[embedding_models]`, check `test/cloud/config_test.go`
   (it asserts exact table counts).
 
 ## Rollback
 
-Always ask for explicit approval before rolling back. Restore the previous `.env.toml` generation and copy the backup
-back locally:
+Always ask for explicit approval before rolling back. List generations on the versioned config bucket, then copy the
+previous generation straight back to `gs://${CONFIG_BUCKET}/.env.toml` and locally to `configs/.env.toml` (do not rely
+on a temporary `$BACKUP` file still existing):
 
 ```bash
 gcloud storage ls -a "gs://${CONFIG_BUCKET}/.env.toml" --project="$PROJECT"
 gcloud storage cp "gs://${CONFIG_BUCKET}/.env.toml#<PREV_GENERATION>" \
   "gs://${CONFIG_BUCKET}/.env.toml" --project="$PROJECT"
-cp "$BACKUP" configs/.env.toml
+gcloud storage cp "gs://${CONFIG_BUCKET}/.env.toml#<PREV_GENERATION>" \
+  configs/.env.toml --project="$PROJECT"
 ```
 
 - **Analysis or transcription rollback:** New `media-analysis-job` executions immediately use the restored model.
-- **Embedding rollback:** Also restart `media-search` (using the in-place `gcloud run services update` command above) so
-  it reloads the previous `ModelName` and `EmbedConfig`. Previously indexed rows for the old model remain intact in
+- **Embedding rollback:** Also restart `$SERVICE` (using the in-place `gcloud run services update` command above) so it
+  reloads the previous `ModelName` and `EmbedConfig`. Previously indexed rows for the old model remain intact in
   `segment_embeddings`; any files ingested while the new model was active will need `tools/reembed` run with the old
   `-model` and `-output-dimensionality` to become searchable under it.
 
 ## Pitfalls
 
-- **`Location: "global"` is hard-coded** in `pkg/cloud/state.go:67` (and `tools/reembed` defaults to `"global"`).
-  Setting `[application].location` or `var.region` does not change the Vertex AI endpoint.
-- **`media-search` caches `ModelName` and `EmbedConfig` at startup** (`web/apps/api_server/setup.go:94-95`); uploading
-  `.env.toml` alone updates `media-analysis-job` for new files while leaving search queries on the old model.
-- **Restarting `media-search` before `tools/reembed` finishes hides existing media** because `VECTOR_SEARCH` filters on
+- **`Location: "global"` is hard-coded** in `NewCloudServiceClients` (`pkg/cloud/state.go`), and `tools/reembed`
+  defaults `-location` to `"global"`. Setting `[application].location` or `var.region` does not change the Vertex AI
+  endpoint.
+- **`media-search` caches `ModelName` and `EmbedConfig` at startup** (`InitState` in `web/apps/api_server/setup.go`);
+  uploading `.env.toml` alone updates `media-analysis-job` for new files while leaving search queries on the old model.
+- **Restarting `media-search` before `tools/reembed` finishes hides existing media** because `QrySequenceKnn` filters on
   both `model_name` and `ARRAY_LENGTH(embeddings) = @dims`.
-- **Hard-coded defaults in code:** `analyze/steps/analysis/windowed_summary.go:89` supplies a fallback if
-  `[transcription].model` is empty, and `tools/reembed/main.go:88-89` supplies default `-model` and
+- **Hard-coded defaults in code:** `transcriptionDefaults` (`analyze/steps/analysis/windowed_summary.go`) supplies a
+  fallback if `[transcription].model` is empty, and `tools/reembed/main.go` supplies default `-model` and
   `-output-dimensionality`. Always pass those flags explicitly.
-- **Rate-limit config quirks:** `pkg/cloud/wrappers.go:42` passes `rate_limit` as the burst size to a 1 req/s limiter
-  (not requests-per-second refill), and `[embedding_models.*].max_requests_per_minute` is not read by
+- **Rate-limit config quirks:** `NewQuotaAwareModel` (`pkg/cloud/wrappers.go`) passes `rate_limit` as the burst size to
+  a 1 req/s limiter (not requests-per-second refill), and `[embedding_models.*].max_requests_per_minute` is not read by
   `generate_embeddings.go`.
 - **Unused roles:** `creative-pro`, `critical-flash`, `critical-pro` and `en-us` have no runtime callers.
 - **No analysis model column on `media_ds.media`:** Record switches externally; existing rows are not automatically
   re-analyzed.
-- **Stale `PRICES`:** Update `score_round.py` when adding a model or when list prices change.
-- **Avoid `scripts/deploy_media_search.sh`:** It deletes/recreates `media-search` and overwrites `.env.toml` and
-  `.env.local.toml` on every run due to a stdout capture bug.
+- **Stale `PRICES`:** Update `PRICES` in `score_round.py` when adding a model or when list prices change.
+- **Avoid `scripts/deploy_media_search.sh`:** It deletes/recreates the Cloud Run service and overwrites `.env.toml` and
+  `.env.local.toml` on every run due to its stdout capture bug.
 - **Fresh object names:** Step state is stored in GCS metadata; reuse skips finished steps.
 
 ## Output

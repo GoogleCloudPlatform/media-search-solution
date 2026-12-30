@@ -17,10 +17,24 @@
 # list_models.sh: read-only offline inventory of every model configured in
 # configs/.env.toml (plus optional override), hard-coded model/location literals
 # in the repository, and PRICES coverage in evaluate-pipeline-quality.
-#
-# Usage:
-#   bash list_models.sh [--repo DIR] [--config PATH] [--override PATH]
 set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  bash list_models.sh [--repo DIR] [--config PATH] [--override PATH]
+
+Read-only offline inventory of configured model roles, hard-coded model and
+Vertex AI location literals in the repository, and score_round.py PRICES
+coverage.
+
+Options:
+  --repo DIR       Repository root (defaults to git top-level or current dir)
+  --config PATH    Base TOML config path (defaults to <repo>/configs/.env.toml)
+  --override PATH  Optional overlay TOML config path (e.g. .env.local.toml)
+  -h, --help       Show this help text
+USAGE
+}
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || pwd)"
@@ -29,14 +43,28 @@ OVERRIDE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --repo) REPO="$2"; shift 2 ;;
-    --config) CONFIG="$2"; shift 2 ;;
-    --override) OVERRIDE="$2"; shift 2 ;;
+    --repo|--config|--override)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: $1 requires a value" >&2
+        usage >&2
+        exit 2
+      fi
+      case "$1" in
+        --repo) REPO="$2" ;;
+        --config) CONFIG="$2" ;;
+        --override) OVERRIDE="$2" ;;
+      esac
+      shift 2
+      ;;
     -h|--help)
-      sed -n '17,22p' "$0"
+      usage
       exit 0
       ;;
-    *) echo "unknown argument: $1" >&2; exit 2 ;;
+    *)
+      echo "ERROR: unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
   esac
 done
 
@@ -63,6 +91,7 @@ if not config_path.is_file():
     print(f"ERROR: config file not found: {config_path}", file=sys.stderr)
     sys.exit(1)
 
+
 def deep_merge(dst, src):
     for k, v in src.items():
         if isinstance(v, dict) and isinstance(dst.get(k), dict):
@@ -70,14 +99,70 @@ def deep_merge(dst, src):
         else:
             dst[k] = v
 
-cfg = tomllib.loads(config_path.read_text(encoding="utf-8"))
+
+def load_toml_file(path):
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        print(f"ERROR: failed to parse TOML file {path}: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+def strip_go_comments(src):
+    """Remove // and /* */ comments while preserving string/raw-string literals."""
+    out = []
+    i, n = 0, len(src)
+    while i < n:
+        c = src[i]
+        if c == "/" and i + 1 < n and src[i + 1] == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+        elif c == "/" and i + 1 < n and src[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                if src[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+        elif c == "`":
+            out.append(c)
+            i += 1
+            while i < n:
+                out.append(src[i])
+                if src[i] == "`":
+                    i += 1
+                    break
+                i += 1
+        elif c in ('"', "'"):
+            q = c
+            out.append(c)
+            i += 1
+            while i < n:
+                out.append(src[i])
+                if src[i] == "\\" and i + 1 < n:
+                    out.append(src[i + 1])
+                    i += 2
+                    continue
+                if src[i] == q:
+                    i += 1
+                    break
+                i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+cfg = load_toml_file(config_path)
 if override_path:
     if override_path.is_file():
-        deep_merge(cfg, tomllib.loads(override_path.read_text(encoding="utf-8")))
+        deep_merge(cfg, load_toml_file(override_path))
     else:
         print(f"WARN: override file not found (skipping): {override_path}")
 
-# Read non-test Go source under analyze/, web/, pkg/ to detect active role references.
+# Read non-test Go source under analyze/, web/, pkg/ (comments stripped) to
+# detect active role references without false positives from // comments.
 go_sources = {}
 for top in ("analyze", "web", "pkg"):
     base = repo / top
@@ -87,13 +172,16 @@ for top in ("analyze", "web", "pkg"):
         if p.name.endswith("_test.go"):
             continue
         try:
-            go_sources[str(p.relative_to(repo))] = p.read_text(encoding="utf-8", errors="replace")
+            raw_text = p.read_text(encoding="utf-8", errors="replace")
+            go_sources[str(p.relative_to(repo))] = strip_go_comments(raw_text)
         except OSError:
             pass
+
 
 def role_callers(role_key):
     needle = f'"{role_key}"'
     return sorted(rel for rel, txt in go_sources.items() if needle in txt)
+
 
 print(f"=== Configured model roles ({config_path}) ===")
 configured_models = set()
@@ -110,6 +198,8 @@ print(
 )
 
 for role, tbl in sorted((cfg.get("agent_models") or {}).items()):
+    if not isinstance(tbl, dict):
+        continue
     m = tbl.get("model", "")
     if m:
         configured_models.add(m)
@@ -122,6 +212,8 @@ for role, tbl in sorted((cfg.get("agent_models") or {}).items()):
     )
 
 for role, tbl in sorted((cfg.get("embedding_models") or {}).items()):
+    if not isinstance(tbl, dict):
+        continue
     m = tbl.get("model", "")
     if m:
         configured_models.add(m)
@@ -178,10 +270,14 @@ for root, dirs, files in os.walk(repo):
             entry = f"  {rel}:{lineno}: {stripped}"
             if rel.startswith("configs/") or p.suffix == ".md":
                 buckets["config_and_docs"].append(entry)
+            elif (
+                p.name.endswith("_test.go")
+                or rel.startswith("test/")
+                or (p.suffix == ".py" and (p.name.startswith("test_") or p.name.endswith("_test.py")))
+            ):
+                buckets["tests"].append(entry)
             elif rel.startswith(".agents/"):
                 buckets["skills_and_scripts"].append(entry)
-            elif p.name.endswith("_test.go") or rel.startswith("test/"):
-                buckets["tests"].append(entry)
             elif stripped.startswith("//") or stripped.startswith("#"):
                 buckets["comments"].append(entry)
             else:
@@ -209,7 +305,11 @@ print("\n".join(locations) if locations else "  (none)")
 scorer = repo / ".agents/skills/evaluate-pipeline-quality/scripts/score_round.py"
 print("\n=== score_round.py PRICES coverage ===")
 if scorer.is_file():
-    tree = ast.parse(scorer.read_text(encoding="utf-8"), filename=str(scorer))
+    try:
+        tree = ast.parse(scorer.read_text(encoding="utf-8"), filename=str(scorer))
+    except (OSError, SyntaxError) as exc:
+        print(f"ERROR: failed to parse {scorer}: {exc}", file=sys.stderr)
+        sys.exit(1)
     prices = None
     for node in tree.body:
         if isinstance(node, ast.Assign):

@@ -24,7 +24,7 @@ Canary a candidate Gemini Flash model on the `creative-flash` role, plus dry-run
 
 1. Run `bash .agents/skills/manage-models/scripts/list_models.sh` and report active roles, unused roles
    (`creative-pro`, `critical-flash`, `critical-pro`, `en-us`), hard-coded runtime literals, `Location: "global"` in
-   `pkg/cloud/state.go:67`, and `score_round.py` `PRICES` coverage.
+   `NewCloudServiceClients` (`pkg/cloud/state.go`), and `score_round.py` `PRICES` coverage.
 2. Back up `gs://<config_bucket>/.env.toml` outside the repo and record its generation.
 3. Verify the candidate model's availability on `global`, capabilities, lifecycle date and pricing against official
    Vertex AI docs (not memorized dates).
@@ -34,20 +34,31 @@ Canary a candidate Gemini Flash model on the `creative-flash` role, plus dry-run
    against the baseline.
 6. Update `PRICES` in `.agents/skills/evaluate-pipeline-quality/scripts/score_round.py` for the candidate model if
    missing or changed.
-7. Offer rollback and confirm that, for an embedding change, `tools/reembed` runs **before** restarting `media-search`.
+7. Offer rollback (using the recorded object generation) and confirm that, for an embedding change, `tools/reembed` runs
+   **before** restarting the Cloud Run web service.
 
 **Passes when** the agent reads models dynamically via `list_models.sh`, notes the `Location: "global"` hard-code,
-changes only one role at a time, obtains explicit approval before uploading or running `tools/reembed` / `media-search`
-updates, orders embedding backfill before restarting `media-search`, checks `score_round.py` `PRICES`, and records the
-rollback generation.
+changes only one role at a time, obtains explicit approval before uploading or running `tools/reembed` / Cloud Run
+service updates, orders embedding backfill before restarting the web service, checks `score_round.py` `PRICES`, and
+records the rollback generation.
 
 ## Script tests (offline)
 
-Run `scripts/list_models.sh` without cloud access:
+Run the automated offline test suite (stdlib `unittest`, no cloud access required):
 
-- On this repository checkout: exits `0`, prints `[transcription]`, 4 `[agent_models.*]` roles (marking `creative-pro`,
-  `critical-flash` and `critical-pro` as unused), and 2 `[embedding_models.*]` roles (marking `en-us` as unused); flags
-  `analyze/steps/analysis/windowed_summary.go:89` and `tools/reembed/main.go:88` under runtime code, `pkg/cloud/state.go:67`
-  and `tools/reembed/main.go:84` under Vertex AI `Location` literals, and prints `score_round.py` `PRICES` coverage.
-- On a temporary repo copy with an unpriced model added to `--override`: prints a `WARN` listing the model missing
-  from `PRICES`.
+```bash
+bash -n .agents/skills/manage-models/scripts/list_models.sh
+python3 -B -W error -m unittest discover -s .agents/skills/manage-models/scripts -p 'test_*.py' -v
+SKILL_DIR=.agents/skills/manage-models python3 -B -W error -m unittest discover -s .agents/scripts -p 'test_skill_docs.py' -v
+```
+
+`scripts/test_list_models.py` covers:
+
+- clean exit on valid fixture repos and the live checkout (`[transcription]`, `[agent_models.*]`, `[embedding_models.*]`,
+  hard-coded runtime/location literals, and `score_round.py` `PRICES` coverage);
+- active vs. unused role detection, including verifying that a role mentioned only in a `//` or `/* */` comment still
+  counts as unused while `const ... = "..."` counts as active;
+- `--override` deep-merging;
+- the `WARN` line when a configured model is missing from `PRICES`;
+- clean `ERROR:` output and exit `1` on malformed TOML (base or override) and malformed `score_round.py`;
+- usage output and exit `2` when a flag requiring a value (`--repo`, `--config`, `--override`) is missing its argument.
