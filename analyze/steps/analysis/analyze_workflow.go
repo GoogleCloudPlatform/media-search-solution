@@ -49,7 +49,7 @@ func main() {
 	get_segment_summaries(genaiRunConfig)
 	persist_analysis_result(genaiRunConfig)
 	generate_embeddings(genaiRunConfig)
-	if clipSegments(genaiRunConfig.CloudConfig.Segmentation) {
+	if clipSegments(genaiRunConfig.CloudConfig.Segmentation) || singleShotClipsEnabled(genaiRunConfig.CloudConfig) {
 		delete_clips(&genaiRunConfig.BasicRunConfig)
 	}
 }

@@ -186,8 +186,8 @@ type Shots struct {
 	// DescribeMode selects how shots are described when Describe is true:
 	// "frames" (default when empty; decoupled segment summary followed by
 	// frame-anchored shot chunks), "video" (legacy single-call whole-segment
-	// prompt), or "video_per_shot" (one short video+audio call per shot using
-	// the segment clip, edge inset, and describe_escalation_fps).
+	// prompt), or "video_per_shot" (experimental, for benchmarking: one short
+	// re-encoded video+audio clip per shot at describe_video_fps).
 	DescribeMode string `toml:"describe_mode"`
 	// DescribeFrames selects how many frames are sampled per shot in "frames"
 	// mode: "adaptive" (default when empty), "tri" (first, middle, last), or
@@ -219,15 +219,18 @@ type Shots struct {
 	// DescribeEscalationMaxPerSegment caps the number of flagged shots
 	// escalated to a single-shot video request per segment. Defaults to 5 when <= 0.
 	DescribeEscalationMaxPerSegment int `toml:"describe_escalation_max_per_segment"`
-	// DescribeEscalationFPS sets VideoMetadata.FPS for all escalated shots,
-	// including sub-second shots (clamped to 24.0; defaults to 4.0 when <= 0).
-	DescribeEscalationFPS float64 `toml:"describe_escalation_fps"`
+	// DescribeVideoFPS sets VideoMetadata.FPS for single-shot video requests
+	// (both flagged escalation and experimental "video_per_shot" mode; defaults
+	// to 4.0 when <= 0 and clamped to 24.0).
+	DescribeVideoFPS float64 `toml:"describe_video_fps"`
 	// DescribeConcurrency sets the number of concurrent per-shot calls per
-	// segment in "video_per_shot" mode. Defaults to 1 when <= 0 (sequential per
-	// segment so each shot receives the previous shot's 1-line description for
-	// continuity and same_shot_as_previous, while segments still run
-	// concurrently). Values > 1 run a bounded worker pool per segment using the
-	// Pass 1 segment script snippet only and set same_shot_as_previous to false.
+	// segment in experimental "video_per_shot" mode. Values <= 1 run
+	// sequentially per segment so each shot receives the previous shot's 1-line
+	// description for continuity and same_shot_as_previous, while segments still
+	// run concurrently. Values > 1 run a bounded worker pool capped at 4 per
+	// segment (using the Pass 1 segment script snippet only and forcing
+	// same_shot_as_previous to false), subject to a job-wide cap on simultaneous
+	// single-shot video calls across all segment workers.
 	DescribeConcurrency int `toml:"describe_concurrency"`
 	// DropRepeatedFrames has the cut pass also score the frames left after
 	// dropping single repeated frames (24 fps film in 29.97 fps video repeats

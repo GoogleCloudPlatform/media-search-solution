@@ -115,6 +115,24 @@ func shotDescribeEnabled(c *cloud.Config) bool {
 	return shotListEnabled(c) && c.Shots.Describe
 }
 
+// singleShotClipsEnabled reports whether the current shot-description settings
+// can create temporary per-shot clips under _derived/clips/<file>/ (flagged
+// escalation in frames mode, or experimental video_per_shot mode).
+func singleShotClipsEnabled(c *cloud.Config) bool {
+	if !shotDescribeEnabled(c) {
+		return false
+	}
+	mode, err := normalizeDescribeMode(c.Shots.DescribeMode)
+	if err != nil {
+		return false
+	}
+	if mode == describeModeVideoPerShot {
+		return true
+	}
+	esc, err := normalizeDescribeEscalation(c.Shots.DescribeEscalation)
+	return err == nil && mode == describeModeFrames && esc == describeEscalationFlagged
+}
+
 func normalizeDescribeMode(mode string) (string, error) {
 	if mode == "" {
 		return describeModeFrames, nil
@@ -229,14 +247,15 @@ func shotDescriptionsObject(cfg *common.BasicRunConfig, sequence int) string {
 
 // shotDescStats counts per-segment shot-description outcomes. Safe for concurrent use.
 type shotDescStats struct {
-	described       atomic.Int64
-	retried         atomic.Int64
-	mismatch        atomic.Int64
-	rejectedGrammar atomic.Int64
-	writeErr        atomic.Int64
-	escalated       atomic.Int64
-	escalationErr   atomic.Int64
-	shotErr         atomic.Int64
+	described         atomic.Int64
+	retried           atomic.Int64
+	mismatch          atomic.Int64
+	rejectedGrammar   atomic.Int64
+	writeErr          atomic.Int64
+	escalated         atomic.Int64
+	escalationErr     atomic.Int64
+	shotErr           atomic.Int64
+	collapsedInterval atomic.Int64
 }
 
 func (s *shotDescStats) incDescribed() {
@@ -287,11 +306,20 @@ func (s *shotDescStats) incShotErr() {
 	}
 }
 
+func (s *shotDescStats) incCollapsedInterval() {
+	if s != nil {
+		s.collapsedInterval.Add(1)
+	}
+}
+
 func (s *shotDescStats) String() string {
 	out := fmt.Sprintf("%d described, %d retried, %d mismatched (dropped), %d grammar values rejected, %d write errors, %d escalated, %d escalation errors",
 		s.described.Load(), s.retried.Load(), s.mismatch.Load(), s.rejectedGrammar.Load(), s.writeErr.Load(), s.escalated.Load(), s.escalationErr.Load())
 	if n := s.shotErr.Load(); n > 0 {
 		out += fmt.Sprintf(", %d shot errors", n)
+	}
+	if n := s.collapsedInterval.Load(); n > 0 {
+		out += fmt.Sprintf(", %d collapsed intervals", n)
 	}
 	return out
 }
@@ -516,7 +544,6 @@ type shotDescribeOptions struct {
 
 type segmentShotModeConfig struct {
 	seq                 int
-	startMs             int64
 	startLabel          string
 	endLabel            string
 	originMs            int64
@@ -528,6 +555,8 @@ type segmentShotModeConfig struct {
 	utts                []Utterance
 	shotsCfg            cloud.Shots
 	stats               *shotDescStats
+	makeShotClip        shotClipMaker
+	videoSem            chan struct{}
 	generateVideo       func(prompt string, withShotsSchema bool) (string, error)
 	resolveMediaPath    func() (string, error)
 	extractFrame        frameExtractor
@@ -570,19 +599,23 @@ func runSegmentShotDescription(ctx context.Context, cfg segmentShotModeConfig) (
 		}
 	}
 	if resolved.mode == describeModeVideoPerShot {
-		desc := describeSegmentShotsVideoPerShot(ctx, cfg.segShots.Shots, videoPerShotOptions{
+		desc, err := describeSegmentShotsVideoPerShot(ctx, cfg.segShots.Shots, videoPerShotOptions{
 			seq:                 cfg.seq,
-			originMs:            cfg.startMs,
 			videoURI:            cfg.videoURI,
 			videoOriginMs:       cfg.videoOriginMs,
 			videoMaxEndOffsetMs: cfg.videoMaxEndOffsetMs,
 			segmentScript:       seg.Script,
 			utts:                cfg.utts,
-			fps:                 cfg.shotsCfg.DescribeEscalationFPS,
+			fps:                 cfg.shotsCfg.DescribeVideoFPS,
 			concurrency:         cfg.shotsCfg.DescribeConcurrency,
+			makeShotClip:        cfg.makeShotClip,
+			videoSem:            cfg.videoSem,
 			stats:               cfg.stats,
 			generate:            cfg.generateSingleShot,
 		})
+		if err != nil {
+			return "", nil, err
+		}
 		return compact, desc, nil
 	}
 	localPath, err := cfg.resolveMediaPath()

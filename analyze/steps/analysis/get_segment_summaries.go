@@ -135,6 +135,7 @@ func getSegmentSummariesLogicFunc(config *common.GenaiStepConfig) func() (string
 
 		const maxConcurrent = 10
 		semaphore := make(chan struct{}, maxConcurrent)
+		videoSem := make(chan struct{}, maxConcurrentSingleShotVideo)
 		var clipUse clipStats
 		var shotStats shotDescStats
 		describeShots := shotDescribeEnabled(config.GenaiRunConfig.CloudConfig)
@@ -159,7 +160,7 @@ func getSegmentSummariesLogicFunc(config *common.GenaiStepConfig) func() (string
 				}()
 				stepKey := getSegmentSummaryStepKey(segmentIndex)
 				log.Printf("Generating summary for segment %d", segmentIndex+1)
-				output, err := get_segment_summary(config.GenaiRunConfig, contentSummaryObj, inputValues[common.CONTENT_TYPE_STEP], segmentIndex, utts, &clipUse, shotsBySeq[segmentIndex+1], &shotStats)
+				output, err := get_segment_summary(config.GenaiRunConfig, contentSummaryObj, inputValues[common.CONTENT_TYPE_STEP], segmentIndex, utts, &clipUse, shotsBySeq[segmentIndex+1], &shotStats, videoSem)
 				resultsChan <- result{stepKey: stepKey, output: output, err: err}
 			}(segmentIndex)
 		}

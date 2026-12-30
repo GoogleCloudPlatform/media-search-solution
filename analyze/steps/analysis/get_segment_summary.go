@@ -33,13 +33,13 @@ const (
 	SEGMENT_SUMMARY_STEP_MODEL = "creative-flash"
 )
 
-func get_segment_summary(genaiRunConfig *common.GenaiRunConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats, segShots *SegmentShots, shotStats *shotDescStats) (string, error) {
+func get_segment_summary(genaiRunConfig *common.GenaiRunConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats, segShots *SegmentShots, shotStats *shotDescStats, videoSem chan struct{}) (string, error) {
 	stepConfig, err := common.NewGenaiStepConfig(getSegmentSummaryStepKey(segmentSequenceNumber), genaiRunConfig, nil)
 	if err != nil {
 		return "", err
 	}
 
-	stepConfig.StepLogic = getSegmentSummaryLogicFunc(stepConfig, mediaSummary, contentType, segmentSequenceNumber, utts, clipUse, segShots, shotStats)
+	stepConfig.StepLogic = getSegmentSummaryLogicFunc(stepConfig, mediaSummary, contentType, segmentSequenceNumber, utts, clipUse, segShots, shotStats, videoSem)
 	return stepConfig.StepLogic()
 }
 
@@ -47,7 +47,7 @@ func get_segment_summary(genaiRunConfig *common.GenaiRunConfig, mediaSummary *mo
 // segment's request was sent. When segShots is non-empty, the model also
 // describes each shot; shot descriptions are written under
 // _derived/shot_descriptions/ before returning the compact segment JSON.
-func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats, segShots *SegmentShots, shotStats *shotDescStats) func() (string, error) {
+func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats, segShots *SegmentShots, shotStats *shotDescStats, videoSem chan struct{}) func() (string, error) {
 
 	return func() (string, error) {
 		prompt, err := generateSegmentSummaryPrompt(config, mediaSummary, contentType, segmentSequenceNumber)
@@ -104,6 +104,7 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 			if err != nil {
 				return "", err
 			}
+			makeShotClip := newGCSPerShotClipMaker(config.BasicRunConfig)
 			generateSingleShot := func(parts []*genai.Part) (string, error) {
 				escCfg := &common.GenerateContentConfig{
 					ModelName:         SEGMENT_SUMMARY_STEP_MODEL,
@@ -115,7 +116,6 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 			}
 			compact, desc, err := runSegmentShotDescription(config.BasicRunConfig.Ctx, segmentShotModeConfig{
 				seq:                 seq,
-				startMs:             startMs,
 				startLabel:          segmentTimeSpan.Start,
 				endLabel:            segmentTimeSpan.End,
 				originMs:            generateContentConfig.TimeOriginMs,
@@ -127,6 +127,8 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 				utts:                utts,
 				shotsCfg:            shotsCfg,
 				stats:               shotStats,
+				makeShotClip:        makeShotClip,
+				videoSem:            videoSem,
 				generateVideo: func(p string, withShotsSchema bool) (string, error) {
 					req := *generateContentConfig
 					req.Prompt = p
@@ -154,18 +156,23 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 			if err != nil {
 				return "", err
 			}
-			if shouldEscalateFlaggedShots(resolved.mode, shotsCfg, desc) {
-				escalateFlaggedShots(config.BasicRunConfig.Ctx, desc, segShots, shotEscalationOptions{
+			if shouldEscalateFlaggedShots(resolved.mode, resolved.escalation, desc) {
+				if err := escalateFlaggedShots(config.BasicRunConfig.Ctx, desc, segShots, shotEscalationOptions{
 					seq:                 seq,
 					mode:                resolved.escalation,
 					videoURI:            clipVideoURI,
 					videoOriginMs:       clipOriginMs,
 					videoMaxEndOffsetMs: clipEndOffsetMs,
+					utts:                utts,
 					maxPerSegment:       shotsCfg.DescribeEscalationMaxPerSegment,
-					fps:                 shotsCfg.DescribeEscalationFPS,
+					fps:                 shotsCfg.DescribeVideoFPS,
+					makeShotClip:        makeShotClip,
+					videoSem:            videoSem,
 					stats:               shotStats,
 					generate:            generateSingleShot,
-				})
+				}); err != nil {
+					return "", err
+				}
 			}
 			// Persist the derived shot descriptions before returning compact JSON
 			// so StepCompleted is only written once the derived file is durable.

@@ -180,7 +180,7 @@ func TestShotsDescribeOptions(t *testing.T) {
 		if s.DescribeMode != "" || s.DescribeFrames != "" || s.DescribeChunkSize != 0 ||
 			s.DescribeMaxFrames != 0 || s.DescribeMediaResolution != "" ||
 			s.DescribeThinkingLevel != "" || s.ExposeInferredNames || s.DescribeEscalation != "" ||
-			s.DescribeEscalationMaxPerSegment != 0 || s.DescribeEscalationFPS != 0 ||
+			s.DescribeEscalationMaxPerSegment != 0 || s.DescribeVideoFPS != 0 ||
 			s.DescribeConcurrency != 0 {
 			t.Errorf("unexpected non-zero defaults: %+v", s)
 		}
@@ -192,9 +192,9 @@ func TestShotsDescribeOptions(t *testing.T) {
 			t.Fatal(err)
 		}
 		if cfg.Shots.DescribeMediaResolution != "low" || cfg.Shots.DescribeThinkingLevel != "low" ||
-			cfg.Shots.ExposeInferredNames || cfg.Shots.DescribeConcurrency != 1 {
-			t.Errorf("repo defaults = (media_resolution=%q, thinking_level=%q, expose_inferred_names=%v, concurrency=%d), want (low, low, false, 1)",
-				cfg.Shots.DescribeMediaResolution, cfg.Shots.DescribeThinkingLevel, cfg.Shots.ExposeInferredNames, cfg.Shots.DescribeConcurrency)
+			cfg.Shots.ExposeInferredNames || cfg.Shots.DescribeVideoFPS != 4.0 || cfg.Shots.DescribeConcurrency != 1 {
+			t.Errorf("repo defaults = (media_resolution=%q, thinking_level=%q, expose_inferred_names=%v, video_fps=%v, concurrency=%d), want (low, low, false, 4.0, 1)",
+				cfg.Shots.DescribeMediaResolution, cfg.Shots.DescribeThinkingLevel, cfg.Shots.ExposeInferredNames, cfg.Shots.DescribeVideoFPS, cfg.Shots.DescribeConcurrency)
 		}
 	})
 
@@ -211,7 +211,7 @@ describe_thinking_level = "low"
 expose_inferred_names = false
 describe_escalation = "off"
 describe_escalation_max_per_segment = 5
-describe_escalation_fps = 4.0
+describe_video_fps = 4.0
 describe_concurrency = 1
 `
 		overlay := `
@@ -225,7 +225,7 @@ describe_thinking_level = "default"
 expose_inferred_names = true
 describe_escalation = "flagged"
 describe_escalation_max_per_segment = 3
-describe_escalation_fps = 6.5
+describe_video_fps = 6.5
 describe_concurrency = 4
 `
 		if _, err := toml.Decode(base, cfg); err != nil {
@@ -236,7 +236,7 @@ describe_concurrency = 4
 			cfg.Shots.DescribeMediaResolution != "low" || cfg.Shots.DescribeThinkingLevel != "low" ||
 			cfg.Shots.ExposeInferredNames ||
 			cfg.Shots.DescribeEscalation != "off" || cfg.Shots.DescribeEscalationMaxPerSegment != 5 ||
-			cfg.Shots.DescribeEscalationFPS != 4.0 || cfg.Shots.DescribeConcurrency != 1 {
+			cfg.Shots.DescribeVideoFPS != 4.0 || cfg.Shots.DescribeConcurrency != 1 {
 			t.Fatalf("base mismatch: %+v", cfg.Shots)
 		}
 		if _, err := toml.Decode(overlay, cfg); err != nil {
@@ -247,7 +247,7 @@ describe_concurrency = 4
 			cfg.Shots.DescribeMediaResolution != "high" || cfg.Shots.DescribeThinkingLevel != "default" ||
 			!cfg.Shots.ExposeInferredNames ||
 			cfg.Shots.DescribeEscalation != "flagged" || cfg.Shots.DescribeEscalationMaxPerSegment != 3 ||
-			cfg.Shots.DescribeEscalationFPS != 6.5 || cfg.Shots.DescribeConcurrency != 4 {
+			cfg.Shots.DescribeVideoFPS != 6.5 || cfg.Shots.DescribeConcurrency != 4 {
 			t.Errorf("overlay mismatch: %+v", cfg.Shots)
 		}
 	})
