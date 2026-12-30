@@ -61,9 +61,11 @@ const (
 	maxPriorShotRunes     = 240
 
 	// Frame-accurate re-encoded cut of one shot's video and optional audio track.
-	// -preset ultrafast disables B-frames so packet 0 is a keyframe at PTS 0 with
-	// no MP4 edit list.
-	shotClipCutArgs = "-v error -y -ss %s -i %s -t %s -map 0:v:0 -map 0:a:0? -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -c:a aac -b:a 64k -movflags +faststart %s"
+	// -preset ultrafast disables B-frames so packet 0 is a keyframe with no MP4
+	// edit list, and setpts/asetpts reset each stream's timestamps to 0 after the
+	// seek (needed when a silent B-frame source is cut between frames; avoid
+	// -avoid_negative_ts make_zero, which shifts A/V video by AAC priming delay).
+	shotClipCutArgs = "-v error -y -ss %s -i %s -t %s -map 0:v:0 -map 0:a:0? -vf setpts=PTS-STARTPTS -af asetpts=PTS-STARTPTS -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -c:a aac -b:a 64k -movflags +faststart %s"
 )
 
 // shotClip is a temporary per-shot video clip uploaded to GCS for one

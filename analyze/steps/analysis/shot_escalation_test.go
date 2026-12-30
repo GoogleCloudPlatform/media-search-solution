@@ -840,27 +840,36 @@ func TestCutShotClipFixture(t *testing.T) {
 		}
 	})
 
-	t.Run("video-only (no-audio) shot cuts cleanly", func(t *testing.T) {
-		src := filepath.Join(t.TempDir(), "silent.mp4")
-		if out, err := exec.Command(ffmpeg, "-v", "error", "-y",
-			"-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=3",
-			"-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", src).CombinedOutput(); err != nil {
-			t.Fatalf("encode silent fixture: %v: %s", err, out)
-		}
-		dst := filepath.Join(t.TempDir(), "shot_silent.mp4")
-		if err := cutShotClip(context.Background(), src, dst, 1060, 1440); err != nil {
-			t.Fatalf("cutShotClip(no-audio): %v", err)
-		}
-		out, se, err := runFFCtx(context.Background(), ffprobePath(), clipProbeArgs, dst)
-		if err != nil {
-			t.Fatalf("ffprobe silent shot clip: %v: %s", err, se)
-		}
-		p, err := parseClipProbe(out)
-		if err != nil {
-			t.Fatalf("parseClipProbe: %v", err)
-		}
-		if err := p.check(); err != nil {
-			t.Errorf("clipProbe.check(no-audio): %v (%+v)", err, p)
-		}
-	})
+	for _, tc := range []struct {
+		name           string
+		rate           string
+		startMs, endMs int64
+	}{
+		{"video-only (no-audio) 25 fps shot cuts cleanly", "25", 1060, 1440},
+		{"video-only (no-audio) 29.97 fps shot cuts cleanly", "30000/1001", 1034, 1440},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := filepath.Join(t.TempDir(), "silent.mp4")
+			if out, err := exec.Command(ffmpeg, "-v", "error", "-y",
+				"-f", "lavfi", "-i", fmt.Sprintf("testsrc2=size=160x120:rate=%s:duration=3", tc.rate),
+				"-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", src).CombinedOutput(); err != nil {
+				t.Fatalf("encode silent fixture (%s): %v: %s", tc.rate, err, out)
+			}
+			dst := filepath.Join(t.TempDir(), "shot_silent.mp4")
+			if err := cutShotClip(context.Background(), src, dst, tc.startMs, tc.endMs); err != nil {
+				t.Fatalf("cutShotClip(no-audio %s): %v", tc.rate, err)
+			}
+			out, se, err := runFFCtx(context.Background(), ffprobePath(), clipProbeArgs, dst)
+			if err != nil {
+				t.Fatalf("ffprobe silent shot clip (%s): %v: %s", tc.rate, err, se)
+			}
+			p, err := parseClipProbe(out)
+			if err != nil {
+				t.Fatalf("parseClipProbe(%s): %v", tc.rate, err)
+			}
+			if err := p.check(); err != nil {
+				t.Errorf("clipProbe.check(no-audio %s): %v (%+v)", tc.rate, err, p)
+			}
+		})
+	}
 }
