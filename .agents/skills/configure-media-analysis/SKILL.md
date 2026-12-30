@@ -25,7 +25,7 @@ short clips from the open reference corpus under fresh object names, and rolling
 
 ## How configuration is layered and applied
 
-- **Two-file layering (`pkg/cloud/utils.go`):** `LoadConfig` decodes `<GCP_CONFIG_PREFIX>/.env.toml` first and then
+- **Two-file layering (`LoadConfig` in `pkg/cloud/utils.go`):** Decodes `<GCP_CONFIG_PREFIX>/.env.toml` first and then
   overlays `.env.<GCP_RUNTIME>.toml`. Both `analyze/common/genai_run_config.go` and `web/apps/api_server/setup.go`
   default `GCP_RUNTIME` to `local`, so `.env.local.toml` overrides `.env.toml`. Terraform writes `configs/.env.local.toml`
   from `configs/example_.env.local.toml` with `google_project_id`, `high_res_input_bucket` and `low_res_output_bucket`.
@@ -35,18 +35,19 @@ short clips from the open reference corpus under fresh object names, and rolling
 - **`media-search` hot-reloads config and templates:** The web app subscribes to `ConfigTopic`
   (`media_config_update_events_subscription`) and runs `MediaConfigUpdateCommand`
   (`pkg/commands/media_config_update.go`), polling up to 5 times (10 s apart) for the mounted file's modification time
-  to update, then calling `config.Replace` and `templateService.UpdateTemplates()`. Note that `pkg/cloud/templates.go`
+  to update, then calling `Config.Replace` and `TemplateService.UpdateTemplates`. Note that `pkg/cloud/templates.go`
   **panics** if a Go `text/template` fails to parse — always lint before uploading. (Also note `searchService.ModelName`
-  and `EmbedConfig` are copied once at startup; use `manage-models` if you are changing embedding models.)
+  and `EmbedConfig` are copied once at startup in `InitState`; use `manage-models` if you are changing embedding models.)
 - **Bucket-key mismatch:** `configs/.env.toml` contains blank `hires_input_bucket` and `lowres_output_bucket` keys,
-  while `pkg/cloud/config.go` binds `high_res_input_bucket` and `low_res_output_bucket` (the names used in
+  while `Storage` in `pkg/cloud/config.go` binds `high_res_input_bucket` and `low_res_output_bucket` (the names used in
   `configs/example_.env.local.toml`). Set bucket names in `.env.local.toml` (via Terraform) using the `high_res_` /
   `low_res_` spelling, not the blank keys in `.env.toml`.
-- **Terraform and deploy script:** `build/terraform/main.tf` manages both `.env.toml` and `.env.local.toml` as
-  `google_storage_bucket_object` resources, so keep local `configs/.env.toml` in sync or the next `terraform apply` will
-  overwrite the bucket. Do **not** run `scripts/deploy_media_search.sh` to push config: it deletes and recreates
-  `media-search` and always overwrites `.env.toml` and `.env.local.toml` with local files because of a stdout capture
-  bug (lines 60 and 67).
+- **Terraform and deploy script:** Always edit `configs/.env.toml` locally, then upload it — never edit only in
+  `config_bucket`, because `build/terraform/main.tf` manages both `.env.toml` and `.env.local.toml` as
+  `google_storage_bucket_object` resources and the next `terraform apply` overwrites the bucket from the local file. Do
+  **not** run `scripts/deploy_media_search.sh` to push config: it deletes and recreates `media-search` and always
+  overwrites `.env.toml` and `.env.local.toml` with local files because its `gcloud storage objects list --stat`
+  existence check captures stdout alongside `echo $?`.
 
 ## Procedure
 
@@ -74,17 +75,18 @@ Run repository commands from the repository root.
    for shared prompts, content types, categories, transcription and segmentation settings.
 
    - **When adding a content type:**
-     1. Add the name to `[content_type].types`. Because `analyze/steps/analysis/content_type_step.go` matches via
-        case-insensitive substring (`strings.Contains`) in list order, put more specific names before shorter prefixes
-        (for example, `"news_report"` before `"news"`) or use distinct names.
+     1. Add the name to `[content_type].types`. Because `getContentTypLogicFunc` in
+        `analyze/steps/analysis/content_type_step.go` matches via case-insensitive substring (`strings.Contains`) in
+        list order, put more specific names before shorter prefixes (for example, `"news_report"` before `"news"`) or
+        use distinct names.
      2. Add a matching `[prompt_templates.<type>]` table with `system_instructions`, `summary` and `segment`. If a name
         in `types` has no `[prompt_templates.<type>]` table, `GetTemplateBy` returns `nil` and the analysis job panics
         with a nil-pointer dereference.
      3. Ensure the prompts align with the JSON schemas in `pkg/model/schemas.go` and use only valid template variables
         (see `references/config_reference.md`).
      4. If you also want the name included in `{{ .CATEGORIES }}` for the `media.category` output field, add a
-        `[categories.<type>]` table (and note that `test/cloud/config_test.go` asserts `len(config.Categories) == 5` if
-        you commit the change).
+        `[categories.<type>]` table (and note that `TestConfig` in `test/cloud/config_test.go` asserts
+        `len(config.Categories) == 5` if you commit the change).
    - **When editing prompts or parameters:** Do not edit `[agent_models.*].model`, `[embedding_models.*].model` or
      `[transcription].model` here — route model changes to `manage-models`.
 
@@ -94,7 +96,10 @@ Run repository commands from the repository root.
    bash .agents/skills/configure-media-analysis/scripts/lint_config.sh configs/.env.toml
    ```
 
-   Fix every `ERROR` and review every `WARN` before proceeding.
+   `lint_config.sh` derives expected field types directly from `pkg/cloud/config.go` and runs a template syntax
+   **pre-check** (Go's `text/template` in `pkg/cloud/templates.go` is the real parser, and a template that passes lint
+   can still fail at execution if it references fields or actions the code doesn't supply). Fix every `ERROR` and review
+   every `WARN` before proceeding.
 
 3. **Show the diff and ask for approval.** Print the unified diff against `$BACKUP` and call out any added/removed
    content types, template edits, or changes to transcription/segmentation limits. Wait for an explicit yes before
@@ -156,15 +161,17 @@ Run repository commands from the repository root.
 
    # Inspect the BigQuery media row and segment boundaries:
    bq query --project_id="$PROJECT" --use_legacy_sql=false \
+     --parameter="suffix:STRING:/${OBJ_MP4}" \
      "SELECT id, title, category, length_in_seconds, transcript_status, transcript_coverage,
              ARRAY_LENGTH(segments) AS seg_count
       FROM \`${PROJECT}.media_ds.media\`
-      WHERE ENDS_WITH(media_url, '${OBJ_MP4}')"
+      WHERE ENDS_WITH(media_url, @suffix)"
 
    bq query --project_id="$PROJECT" --use_legacy_sql=false \
+     --parameter="suffix:STRING:/${OBJ_MP4}" \
      "SELECT s.sequence, s.start_ms, s.end_ms, s.boundary_source, LEFT(s.script, 140) AS script_preview
       FROM \`${PROJECT}.media_ds.media\`, UNNEST(segments) AS s
-      WHERE ENDS_WITH(media_url, '${OBJ_MP4}')
+      WHERE ENDS_WITH(media_url, @suffix)
       ORDER BY s.sequence"
    ```
 
@@ -185,14 +192,16 @@ Run repository commands from the repository root.
 
 ## Rollback
 
-Always ask for explicit approval before rolling back. Restore the previous generation from `config_bucket` and copy
-the backup back to local `configs/.env.toml` so Terraform does not re-apply the reverted change later:
+Always ask for explicit approval before rolling back. List generations on the versioned config bucket, then copy the
+previous generation straight back to `gs://${CONFIG_BUCKET}/.env.toml` and locally to `configs/.env.toml` so Terraform
+does not re-apply the reverted change later (do not rely on a temporary `$BACKUP` file still existing):
 
 ```bash
 gcloud storage ls -a "gs://${CONFIG_BUCKET}/.env.toml" --project="$PROJECT"
 gcloud storage cp "gs://${CONFIG_BUCKET}/.env.toml#<PREV_GENERATION>" \
   "gs://${CONFIG_BUCKET}/.env.toml" --project="$PROJECT"
-cp "$BACKUP" configs/.env.toml
+gcloud storage cp "gs://${CONFIG_BUCKET}/.env.toml#<PREV_GENERATION>" \
+  configs/.env.toml --project="$PROJECT"
 ```
 
 New `media-analysis-job` executions immediately use the restored file; `media-search` hot-reloads via `ConfigTopic`.
@@ -211,7 +220,8 @@ See `references/config_reference.md` for full details. The main traps:
   (`[prompt_templates.<type>]`); `[categories]` only populates `{{ .CATEGORIES }}` in the summary prompt (used for
   `media.category`).
 - **Content-type system instructions come from `[agent_models.creative-flash]`**, whereas summary and segment steps use
-  `[prompt_templates.<type>].system_instructions`.
+  `[prompt_templates.<type>].system_instructions` (and missing/empty `creative-flash` system instructions panic at
+  runtime).
 - **Existing media is not re-analyzed** after uploading `.env.toml`; re-ingest under a fresh name (or clean up first).
 - **Silent fallbacks:** `[segmentation].silence_noise_db >= 0` silently becomes `-35`; any `[segmentation].mode` other
   than `"windowed"` runs legacy chunked mode; invalid `scene_threshold` falls back to `"0.3"`.

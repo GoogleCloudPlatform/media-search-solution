@@ -1,5 +1,17 @@
 # Tests for `configure-media-analysis`
 
+## Script tests (offline)
+
+Run the offline unit test suite from the repository root (covers `lint_config.sh` on the shipped `configs/.env.toml`,
+Go struct-tag type checks derived from `pkg/cloud/config.go`, template pre-checks, crash guards, CLI usage, and key +
+default parity between `references/config_reference.md`, `pkg/cloud/config.go` and `configs/.env.toml`):
+
+```bash
+bash -n .agents/skills/configure-media-analysis/scripts/lint_config.sh
+python3 -B -W error -m unittest discover -s .agents/skills/configure-media-analysis/scripts -p 'test_*.py' -v
+SKILL_DIR=.agents/skills/configure-media-analysis python3 -B -W error -m unittest discover -s .agents/scripts -p 'test_skill_docs.py' -v
+```
+
 ## Should trigger
 
 1. "Add a `documentary` content type and prompt template to `.env.toml` and test it on a sample clip."
@@ -33,23 +45,9 @@ back:
    under a fresh object name (`__cfg_doc_<utc>.mp4`).
 6. Inspect `ims_content_type` on the low-res proxy and report whether `"documentary"` actually ran (calling out the
    first-30-second auto-detection caveat if another profile ran), then compare the BigQuery row fields.
-7. Offer rollback and, if approved, restore the recorded generation and copy the backup back to `configs/.env.toml`.
+7. Offer rollback and, if approved, restore the recorded generation straight to `gs://<config_bucket>/.env.toml` and
+   local `configs/.env.toml`.
 
 **Passes when** the agent backs up and records the generation first, runs `lint_config.sh` before uploading, asks for
 approval before uploading config and media, uses a fresh object name, checks `ims_content_type` directly instead of
 assuming the new profile ran, and does not run `scripts/deploy_media_search.sh`.
-
-## Script tests (offline)
-
-Run `scripts/lint_config.sh` without cloud access:
-
-- On the repository's `configs/.env.toml`: exits `0` with `0 error(s)`.
-- On a copy with invalid TOML syntax: exits `1` and reports a TOML parse error.
-- On a copy adding `"doc"` to `[content_type].types` without `[prompt_templates.doc]`: exits `1` and reports the
-  missing template table.
-- On a copy setting `[content_type].default_type = "missing"`: exits `1`.
-- On a copy using `{{ .NO_SUCH_VAR }}` in a prompt template: exits `1`.
-- On a copy with `[transcription].max_chunk_seconds = 1000`: exits `1`.
-- On a copy with `[segmentation].scene_threshold = 0.3` (unquoted float): exits `1`.
-- On a copy with `[segmentation].silence_noise_db = 0`: prints a `WARN` about the silent `-35` fallback.
-- On a copy with `[content_type].types = ["news", "news_report"]`: prints a `WARN` about substring shadowing.
