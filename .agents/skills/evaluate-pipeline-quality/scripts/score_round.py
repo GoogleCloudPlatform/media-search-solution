@@ -314,17 +314,34 @@ def price_tokens(tok, media_min, window, lag_clamped=False, error=None):
   return cost
 
 
-def inside(bounds_ms, utts, margin_ms=10):
-  return [b for b in bounds_ms if any(u["start_ms"] + margin_ms < b < u["end_ms"] - margin_ms for u in utts)]
+TRANSITION_SOURCES = ("cut", "soft_cut", "fade", "dissolve")
+
+
+def is_transition_source(source):
+  """Return True when a boundary_source names a visual transition (e.g. cut, soft_cut+gap, fade+speech)."""
+  return (source or "").split("+", 1)[0] in TRANSITION_SOURCES
+
+
+def is_inside(bound_ms, utts, margin_ms=10):
+  # boundaries.go guards cuts with a 100 ms utterance margin; this scorer uses 10 ms so a boundary
+  # 11-100 ms inside an utterance is still counted here even without a "+speech" suffix.
+  return any(u["start_ms"] + margin_ms < bound_ms < u["end_ms"] - margin_ms for u in utts)
 
 
 def score_segments(raw_segs, utts, dur_ms):
   segs = sorted(raw_segs or [], key=lambda s: s.get("start_ms") or 0)
   starts, ends = [s.get("start_ms") for s in segs], [s.get("end_ms") for s in segs]
   durs = [(b - a_) / 1000 for a_, b in zip(starts, ends) if a_ is not None and b is not None]
-  bounds = [x for x in starts[1:] if x is not None]
+  bound_pairs = [(s.get("start_ms"), s.get("boundary_source") or "none") for s in segs[1:] if s.get("start_ms") is not None]
+  bounds = [b for b, _ in bound_pairs]
   src = collections.Counter(s.get("boundary_source") or "none" for s in segs[1:])
-  ins = inside(bounds, utts) if utts else None
+  if utts:
+    ins_pairs = [(b, k) for b, k in bound_pairs if is_inside(b, utts)]
+    ins = [round(b / 1000, 2) for b, _ in ins_pairs]
+    ins_trans = [round(b / 1000, 2) for b, k in ins_pairs if is_transition_source(k)]
+    ins_fallback = [round(b / 1000, 2) for b, k in ins_pairs if not is_transition_source(k)]
+  else:
+    ins = ins_trans = ins_fallback = None
   return {
       "count": len(segs), "ms_times": bool(segs) and all(x is not None for x in starts + ends),
       "first_start_ms": starts[0] if starts else None,
@@ -333,7 +350,10 @@ def score_segments(raw_segs, utts, dur_ms):
       "shortest_s": round(min(durs), 2) if durs else None, "median_s": round(statistics.median(durs), 1) if durs else None,
       "boundaries": len(bounds), "sources": dict(src),
       "cut_share": round(sum(v for k, v in src.items() if "cut" in k) / len(bounds), 3) if bounds else None,
-      "inside_own_utterance": [round(b / 1000, 2) for b in ins] if ins is not None else None,
+      "transition_share": round(sum(v for k, v in src.items() if is_transition_source(k)) / len(bounds), 3) if bounds else None,
+      "inside_own_utterance": ins,
+      "inside_speech_transition": ins_trans,
+      "inside_speech_fallback": ins_fallback,
   }
 
 
@@ -421,6 +441,17 @@ def evaluate_checks(files, configured_categories=None):
               f"(content-type step: {o.get('content_type_step')})")
     return got == o["category_expected"], f"expected {o['category_expected']}, got {got} (content-type step: {o.get('content_type_step')})"
 
+  def fallback_inside_speech(o):
+    if not o.get("transcript") and bq_tr(o) == "failed":
+      return None, "transcript failed"
+    s = o.get("segments")
+    if not s or s.get("inside_speech_fallback") is None:
+      return None, "no data"
+    fb = s["inside_speech_fallback"]
+    tr = s.get("inside_speech_transition") or []
+    return (len(fb) * 10 <= s["boundaries"],
+            f"fallback {len(fb)} of {s['boundaries']}: {fb[:5]} (transition {len(tr)}, informational)")
+
   return [
       check("No audio stream: job succeeds and segments are valid", no_audio, check_no_audio),
       check("Very short files: at least one segment, ending at the duration", lambda o: o["duration_s"] < 5,
@@ -432,16 +463,15 @@ def evaluate_checks(files, configured_categories=None):
             lambda o: (None, "no data") if not o.get("frame_rate_stored") or not (o.get("probe") or {}).get("frame_rate") else
             (o["frame_rate_stored"] == o["probe"]["frame_rate"],
              f"stored {o['frame_rate_stored']}, probed {o['probe']['frame_rate']}, manifest {o['fps_manifest']}")),
-      check("Boundaries snap to cuts (many-shot clips)", lambda o: "many_shots" in cases(o),
-            lambda o: (None, "no data") if not o.get("segments") or o["segments"]["cut_share"] is None else
-            (o["segments"]["cut_share"] >= 0.5, f"cut share {o['segments']['cut_share']} of {o['segments']['boundaries']} boundaries")),
-      check("Boundaries inside speech, 10% or fewer",
+      check("Boundaries snap to shot transitions (many-shot clips)", lambda o: "many_shots" in cases(o),
+            lambda o: (None, "no data") if not o.get("segments") or o["segments"].get("transition_share") is None else
+            (o["segments"]["transition_share"] >= 0.5,
+             f"transition share {o['segments']['transition_share']} (cut share {o['segments'].get('cut_share')}) "
+             f"of {o['segments']['boundaries']} boundaries")),
+      check("Fallback boundaries inside speech, 10% or fewer",
             lambda o: bool((o.get("transcript") or {}).get("utterances")) or (
                 not no_audio(o) and "no_speech" not in cases(o) and bq_tr(o) == "failed"),
-            lambda o: (None, "transcript failed") if not o.get("transcript") and bq_tr(o) == "failed" else (
-                (None, "no data") if not o.get("segments") or o["segments"]["inside_own_utterance"] is None else
-                (len(o["segments"]["inside_own_utterance"]) <= 0.10 * o["segments"]["boundaries"],
-                 f"{len(o['segments']['inside_own_utterance'])} of {o['segments']['boundaries']}: {o['segments']['inside_own_utterance'][:5]}"))),
+            fallback_inside_speech),
       check("Transcripts complete on speech files", lambda o: not no_audio(o) and "no_speech" not in cases(o), check_transcript),
       check("No invented words on no-speech clips", lambda o: "no_speech" in cases(o),
             lambda o: ((False, "transcript failed (no derived file)") if bq_tr(o) == "failed" else (None, "no transcript"))

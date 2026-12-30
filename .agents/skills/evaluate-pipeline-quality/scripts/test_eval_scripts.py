@@ -114,7 +114,7 @@ class ScoreRoundTests(unittest.TestCase):
     # Total transcript failure (bq status=failed, no derived JSON) MUST fail, not return "no data".
     self.assertEqual(checks["Transcripts complete on speech files"]["status"], "fail")
     # Inside-speech check sees the failed transcript as "no data" rather than silently dropping it.
-    self.assertEqual(checks["Boundaries inside speech, 10% or fewer"]["status"], "no data")
+    self.assertEqual(checks["Fallback boundaries inside speech, 10% or fewer"]["status"], "no data")
 
     # No-audio running job -> "no data", not "fail".
     running_files = copy.deepcopy(build_fixture_files(include_fail=False))
@@ -188,6 +188,72 @@ class ScoreRoundTests(unittest.TestCase):
     self.assertIsNone(c_err["per_media_minute"])
     self.assertIn("403", c_err["error"])
 
+  def test_is_transition_source(self):
+    for src in ("cut", "soft_cut", "fade", "dissolve", "cut+gap", "soft_cut+speech", "fade+gap", "dissolve+speech"):
+      self.assertTrue(score_round.is_transition_source(src), f"expected transition: {src!r}")
+    for src in ("gap", "silence", "model", "none", "", None, "shortcut", "fadeout", "cut_extra"):
+      self.assertFalse(score_round.is_transition_source(src), f"expected fallback: {src!r}")
+
+  def test_score_segments_transition_share_and_inside_speech_split(self):
+    utts = [{"start_ms": 10000, "end_ms": 20000}]
+    segs = [
+        {"start_ms": 0, "end_ms": 10010, "boundary_source": "start"},
+        {"start_ms": 10010, "end_ms": 10050, "boundary_source": "model"},          # exactly 10 ms margin -> outside
+        {"start_ms": 10050, "end_ms": 15000, "boundary_source": "cut"},            # 50 ms inside (no +speech) -> transition
+        {"start_ms": 15000, "end_ms": 18000, "boundary_source": "fade+speech"},    # inside -> transition
+        {"start_ms": 18000, "end_ms": 25000, "boundary_source": "gap"},            # inside -> fallback
+        {"start_ms": 25000, "end_ms": 30000, "boundary_source": "soft_cut+gap"},   # outside -> transition
+        {"start_ms": 30000, "end_ms": 35000, "boundary_source": "dissolve"},       # outside -> transition
+        {"start_ms": 35000, "end_ms": 40000, "boundary_source": "silence"},        # outside -> fallback
+        {"start_ms": 40000, "end_ms": 45000, "boundary_source": None},             # outside -> fallback ("none")
+    ]
+    sc = score_round.score_segments(segs, utts, 45000)
+    self.assertEqual(sc["boundaries"], 8)
+    self.assertEqual(sc["cut_share"], round(2 / 8, 3))         # cut + soft_cut+gap
+    self.assertEqual(sc["transition_share"], round(4 / 8, 3))  # cut, fade+speech, soft_cut+gap, dissolve
+    self.assertEqual(sc["inside_own_utterance"], [10.05, 15.0, 18.0])
+    self.assertEqual(sc["inside_speech_transition"], [10.05, 15.0])
+    self.assertEqual(sc["inside_speech_fallback"], [18.0])
+
+    # No utterances -> all inside-speech lists are None.
+    sc_none = score_round.score_segments(segs, [], 45000)
+    self.assertIsNone(sc_none["inside_own_utterance"])
+    self.assertIsNone(sc_none["inside_speech_transition"])
+    self.assertIsNone(sc_none["inside_speech_fallback"])
+
+    # Single segment (0 boundaries) -> shares are None, inside-speech lists are empty and pass check.
+    sc_one = score_round.score_segments([{"start_ms": 0, "end_ms": 15000, "boundary_source": "start"}], utts, 15000)
+    self.assertEqual(sc_one["boundaries"], 0)
+    self.assertIsNone(sc_one["cut_share"])
+    self.assertIsNone(sc_one["transition_share"])
+    self.assertEqual(sc_one["inside_speech_fallback"], [])
+
+  def test_many_shot_transition_share_and_fallback_inside_speech_checks(self):
+    cats = {"trailer", "trailer_comp", "movie", "news", "sports"}
+    files = copy.deepcopy(build_fixture_files(include_fail=False))
+    # Many-shot clip t02: cut_share=0.2 (<0.5) but transition_share=0.6 (>=0.5 via fade/dissolve) -> PASS.
+    files["tiny_noaudio__t1.mp4"]["segments"].update({"boundaries": 5, "cut_share": 0.2, "transition_share": 0.6})
+    # Speech clip t01: 15% transition (3/20) + 10% fallback (2/20, exact boundary) -> PASS.
+    files["film__t1.mp4"]["segments"].update({
+        "boundaries": 20, "inside_own_utterance": [1.0, 2.0, 3.0, 4.0, 5.0],
+        "inside_speech_transition": [1.0, 2.0, 3.0], "inside_speech_fallback": [4.0, 5.0],
+    })
+    # Speech clip t04: 0 boundaries -> PASS (no ZeroDivisionError).
+    files["long_news__t1.mp4"]["segments"].update({
+        "boundaries": 0, "inside_own_utterance": [], "inside_speech_transition": [], "inside_speech_fallback": [],
+    })
+    checks = {c["check"]: c for c in score_round.evaluate_checks(files, configured_categories=cats)}
+    self.assertEqual(checks["Boundaries snap to shot transitions (many-shot clips)"]["status"], "pass")
+    self.assertIn("cut share 0.2", checks["Boundaries snap to shot transitions (many-shot clips)"]["files"][0]["why"])
+    self.assertEqual(checks["Fallback boundaries inside speech, 10% or fewer"]["status"], "pass")
+
+    # Dropping transition_share below 0.5 fails many-shot check; pushing fallback to 3/20 (15%) fails fallback check.
+    files["tiny_noaudio__t1.mp4"]["segments"]["transition_share"] = 0.4
+    files["film__t1.mp4"]["segments"]["inside_speech_fallback"] = [4.0, 5.0, 6.0]
+    checks_fail = {c["check"]: c for c in score_round.evaluate_checks(files, configured_categories=cats)}
+    self.assertEqual(checks_fail["Boundaries snap to shot transitions (many-shot clips)"]["status"], "fail")
+    self.assertEqual(checks_fail["Fallback boundaries inside speech, 10% or fewer"]["status"], "fail")
+
 
 class CompareRoundsTests(unittest.TestCase):
   def _round(self, suffix, files, cost=None, manifest="open_corpus_v2.csv"):
@@ -208,28 +274,131 @@ class CompareRoundsTests(unittest.TestCase):
 
   def test_inside_speech_uses_rate_and_excludes_non_speech_from_share(self):
     base_files = build_fixture_files(include_fail=False)
-    # Give t01 2/10 = 20% inside speech; give no-audio t02 100 boundaries (must NOT dilute share!).
-    base_files["film__t1.mp4"]["segments"].update({"boundaries": 10, "inside_own_utterance": [1.0, 2.0]})
-    base_files["long_news__t1.mp4"]["segments"].update({"boundaries": 10, "inside_own_utterance": []})
-    base_files["tiny_noaudio__t1.mp4"]["segments"].update({"boundaries": 100, "inside_own_utterance": None})
+    # t01: 2/10 = 20% fallback; no-audio t02: 100 boundaries (must NOT dilute fallback or transition share!).
+    base_files["film__t1.mp4"]["segments"].update({
+        "boundaries": 10, "inside_own_utterance": [1.0, 2.0, 3.0],
+        "inside_speech_fallback": [1.0, 2.0], "inside_speech_transition": [3.0],
+    })
+    base_files["long_news__t1.mp4"]["segments"].update({
+        "boundaries": 10, "inside_own_utterance": [1.0],
+        "inside_speech_fallback": [], "inside_speech_transition": [1.0],
+    })
+    base_files["tiny_noaudio__t1.mp4"]["segments"].update({
+        "boundaries": 100, "inside_own_utterance": None,
+        "inside_speech_fallback": None, "inside_speech_transition": None,
+    })
     base = self._round("__a", base_files)
 
-    # New round: t01 moves to 3/25 = 12% (count grew 2->3, but rate IMPROVED 20%->12% -> NOT a regression!).
-    # Meanwhile t04 moves from 0/10 (0%) to 2/10 (20%) -> MUST flag regression!
+    # New round:
+    # - t01: fallback moves 2/10 (20%) -> 3/25 (12%): count grew, rate IMPROVED -> NOT a regression.
+    #   Meanwhile transition jumps to 12/25 (48%) -> informational only, NEVER a regression.
+    # - t04: fallback moves 0/10 (0%) -> 2/10 (20%) -> MUST flag regression!
     new_files = copy.deepcopy(base_files)
-    new_files["film__t1.mp4"]["segments"].update({"boundaries": 25, "inside_own_utterance": [1.0, 2.0, 3.0]})
-    new_files["long_news__t1.mp4"]["segments"].update({"boundaries": 10, "inside_own_utterance": [5.0, 6.0]})
+    new_files["film__t1.mp4"]["segments"].update({
+        "boundaries": 25, "inside_own_utterance": [float(i) for i in range(1, 16)],
+        "inside_speech_fallback": [1.0, 2.0, 3.0], "inside_speech_transition": [float(i) for i in range(4, 16)],
+    })
+    new_files["long_news__t1.mp4"]["segments"].update({
+        "boundaries": 10, "inside_own_utterance": [1.0, 5.0, 6.0],
+        "inside_speech_fallback": [5.0, 6.0], "inside_speech_transition": [1.0],
+    })
     out = compare_rounds.compare_rounds(base, self._round("__b", new_files))
 
-    # Baseline share: (2 + 0) / (10 + 10) = 0.100 (NOT 2/120!).
+    self.assertEqual(out["inside_speech_share"]["metric"], "inside_speech_fallback")
+    # Baseline fallback share: (2 + 0) / (10 + 10) = 0.100 (NOT 2/120!).
     self.assertEqual(out["inside_speech_share"]["baseline"], 0.1)
-    # New share: (3 + 2) / (25 + 10) = 5/35 = 0.143.
+    # New fallback share: (3 + 2) / (25 + 10) = 5/35 = 0.143.
     self.assertEqual(out["inside_speech_share"]["new"], round(5 / 35, 3))
-    self.assertFalse(any(r.startswith("t01: boundaries inside speech") for r in out["regressions"]))
-    self.assertTrue(any(r.startswith("t04: boundaries inside speech") for r in out["regressions"]))
-    # Non-speech file prints None instead of "0/100".
+    # Transition shares also exclude non-speech t02: (1+1)/20 = 0.1, (12+1)/35 = 0.371.
+    self.assertEqual(out["inside_speech_transition_share"]["baseline"], 0.1)
+    self.assertEqual(out["inside_speech_transition_share"]["new"], round(13 / 35, 3))
+    self.assertFalse(any(r.startswith("t01: fallback boundaries inside speech") for r in out["regressions"]))
+    self.assertTrue(any(r.startswith("t04: fallback boundaries inside speech") for r in out["regressions"]))
+    # Non-speech file prints None (never "0/100") across all inside-speech fields.
     t02_row = next(r for r in out["files"] if r["id"] == "t02")
     self.assertEqual(t02_row["inside_speech"], (None, None))
+    self.assertEqual(t02_row["inside_speech_fallback"], (None, None))
+    self.assertEqual(t02_row["inside_speech_transition"], (None, None))
+
+  def test_round_wide_share_float_threshold(self):
+    base_files = build_fixture_files(include_fail=False)
+    base_files["film__t1.mp4"]["segments"].update({
+        "boundaries": 50, "inside_own_utterance": [float(i) for i in range(5)],
+        "inside_speech_fallback": [float(i) for i in range(5)], "inside_speech_transition": [],
+    })
+    base_files["long_news__t1.mp4"]["segments"].update({
+        "boundaries": 50, "inside_own_utterance": [float(i) for i in range(5)],
+        "inside_speech_fallback": [float(i) for i in range(5)], "inside_speech_transition": [],
+    })
+    base = self._round("__a", base_files)
+
+    # 0.10 -> 0.12 (exact +0.02 delta where IEEE 754 gives 0.12 - 0.10 = 0.020000000000000004) must NOT regress.
+    ok_files = copy.deepcopy(base_files)
+    ok_files["film__t1.mp4"]["segments"].update({
+        "inside_own_utterance": [float(i) for i in range(6)],
+        "inside_speech_fallback": [float(i) for i in range(6)],
+    })
+    ok_files["long_news__t1.mp4"]["segments"].update({
+        "inside_own_utterance": [float(i) for i in range(6)],
+        "inside_speech_fallback": [float(i) for i in range(6)],
+    })
+    out_ok = compare_rounds.compare_rounds(base, self._round("__b", ok_files))
+    self.assertFalse(any("round-wide share" in r for r in out_ok["regressions"]), out_ok["regressions"])
+
+    # 0.10 -> 0.13 (+0.03) MUST regress.
+    bad_files = copy.deepcopy(ok_files)
+    bad_files["film__t1.mp4"]["segments"].update({
+        "inside_own_utterance": [float(i) for i in range(7)],
+        "inside_speech_fallback": [float(i) for i in range(7)],
+    })
+    out_bad = compare_rounds.compare_rounds(base, self._round("__c", bad_files))
+    self.assertTrue(any("round-wide share of fallback boundaries inside speech 0.1 -> 0.13" in r
+                        for r in out_bad["regressions"]), out_bad["regressions"])
+
+  def test_legacy_baseline_aliases_renamed_checks_and_falls_back(self):
+    # Simulate an older pre-split results.json: no inside_speech_fallback/transition or transition_share,
+    # and the old check names ("Boundaries inside speech, 10% or fewer", "Boundaries snap to cuts (many-shot clips)").
+    old_files = copy.deepcopy(build_fixture_files(include_fail=False))
+    for v in old_files.values():
+      for k in ("inside_speech_fallback", "inside_speech_transition", "transition_share"):
+        v["segments"].pop(k, None)
+    old_files["tiny_noaudio__t1.mp4"]["segments"]["cut_share"] = 0.2
+    old_round = {
+        "suffix": "__old", "manifest": "open_corpus_v2.csv", "files": old_files,
+        "cost": {"total_usd": 1.0, "per_media_minute": 0.03},
+        "checks": [
+            {"check": "Boundaries inside speech, 10% or fewer", "status": "pass",
+             "files": [{"file": "film__t1.mp4", "result": True, "why": "0 of 1"},
+                       {"file": "long_news__t1.mp4", "result": True, "why": "0 of 1"}]},
+            {"check": "Boundaries snap to cuts (many-shot clips)", "status": "fail",
+             "files": [{"file": "tiny_noaudio__t1.mp4", "result": False, "why": "cut share 0.2"}]},
+        ],
+    }
+
+    # New round: many-shot clip now passes via transition_share; film fails fallback check (2/10).
+    new_files = copy.deepcopy(build_fixture_files(include_fail=False))
+    new_files["tiny_noaudio__t1.mp4"]["segments"].update({"cut_share": 0.2, "transition_share": 0.6})
+    new_files["film__t1.mp4"]["segments"].update({
+        "boundaries": 10, "inside_own_utterance": [1.0, 2.0, 3.0],
+        "inside_speech_fallback": [1.0, 2.0], "inside_speech_transition": [3.0],
+    })
+    new_round = self._round("__new", new_files)
+
+    out = compare_rounds.compare_rounds(old_round, new_round)
+    by_chk = {c["check"]: c for c in out["checks"]}
+    # Both renamed checks resolve against the old baseline names (real status, NOT None!).
+    self.assertEqual(by_chk["Fallback boundaries inside speech, 10% or fewer"]["baseline"], "pass")
+    self.assertEqual(by_chk["Fallback boundaries inside speech, 10% or fewer"]["new"], "fail")
+    self.assertTrue(any("Fallback boundaries inside speech, 10% or fewer': pass -> fail" in r
+                        for r in out["regressions"]), out["regressions"])
+    self.assertEqual(by_chk["Boundaries snap to shot transitions (many-shot clips)"]["baseline"], "fail")
+    self.assertEqual(by_chk["Boundaries snap to shot transitions (many-shot clips)"]["new"], "pass")
+    # Gate falls back to inside_own_utterance; transition share is still reported for new round.
+    self.assertEqual(out["inside_speech_share"]["metric"], "inside_own_utterance")
+    self.assertIsNone(out["inside_speech_transition_share"]["baseline"])
+    self.assertEqual(out["inside_speech_transition_share"]["new"], round(1 / 11, 3))
+    t01_row = next(r for r in out["files"] if r["id"] == "t01")
+    self.assertEqual(t01_row["inside_speech_fallback"], (None, "2/10"))
 
   def test_mismatched_subsets_intersect_both_sides(self):
     base = self._round("__a", build_fixture_files(include_fail=False))

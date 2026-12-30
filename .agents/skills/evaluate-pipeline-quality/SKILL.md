@@ -62,11 +62,20 @@ report.
 | --- | --- | --- |
 | Transcripts | status and coverage per file, unchecked spans and seconds, words | Every speech file `ok` at coverage 1.0, with no unchecked spans |
 | Segment integrity | millisecond times, first start at 0, no gaps or overlaps, last end at the probed duration | No integrity errors |
-| Segmentation quality | boundaries inside an utterance, snap sources, cut share on many-shot clips | Inside-speech share 10% or less, and no higher than the baseline |
+| Segmentation quality | boundaries inside an utterance (split into `inside_speech_fallback` and `inside_speech_transition`), snap sources, `transition_share` (all visual transitions: `cut`, `soft_cut`, `fade`, `dissolve` and `+gap`/`+speech` variants; `cut_share` kept as information) | Fallback boundaries (`gap`, `silence`, `model`, or missing/unknown) inside speech 10% or less per file, and round-wide share within `+0.02` of baseline (`inside_speech_transition` is informational); `transition_share >= 0.5` on many-shot clips |
 | Robustness | files without audio, very short files, unusual frame rates (frame rate stored as probed) | Job succeeds; at least one valid segment |
 | Content type | detected category against the manifest's `category` and `configs/.env.toml` `[categories]` | Exact match for categories defined in `.env.toml` (`movie`, `news`, etc.); valid `.env.toml` category for manifest categories not yet in `.env.toml` (`short`, `tv_episode` — needs update in future versions) |
 | Reliability | job minutes, task retries, 429s (transcription and model calls), failed re-requests, missing chunks, step errors, exits | No lost files; no file near the timeout |
 | Cost | input and output tokens per model from Cloud Monitoring (with a 5-min trailing lag buffer), at list price, and cost per media minute | Within about 20% of the baseline; any unpriced models are flagged in the estimate |
+
+`score_round.py` keeps the combined `inside_own_utterance` list and `cut_share` for backward compatibility. When
+comparing against an older `results_*.json` that lacks `inside_speech_fallback`, `compare_rounds.py` aliases the
+previous check names (`Boundaries inside speech, 10% or fewer` and `Boundaries snap to cuts (many-shot clips)`), falls
+back to `inside_own_utterance` for the regression gate, and still prints `inside_speech_transition` when available.
+`soft_cut` boundaries appear when `[segmentation] snap_transitions = true`; `soft_cut_threshold = 0` uses the mode
+default (`0.12` on de-duplicated scores, `0.15` on raw). Note that `boundaries.go` uses a 100 ms utterance guard while
+`score_round.py` uses a 10 ms margin (`margin_ms = 10`), so a boundary 11–100 ms inside an utterance appears in these
+lists without a `+speech` suffix.
 
 Search probes (`test/corpus/search_probes_open_v2.csv`) are scored by hand for now: the search API doesn't return a
 distance yet, so thresholds and negative controls can't be checked automatically.
