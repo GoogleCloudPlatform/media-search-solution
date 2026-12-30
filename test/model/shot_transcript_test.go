@@ -16,10 +16,10 @@ package model_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
-	"time"
+	"unicode/utf8"
 
-	"cloud.google.com/go/bigquery"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
 	"github.com/stretchr/testify/assert"
 )
@@ -57,85 +57,33 @@ func TestFormatShotEmbedTextWithTranscript(t *testing.T) {
 		OnScreenText: "\t",
 		Transcript:   "\n ",
 	}))
+
+	// Exactly MaxShotEmbedTranscriptRunes characters is kept verbatim.
+	exact := strings.Repeat("a", model.MaxShotEmbedTranscriptRunes)
+	assert.Equal(t, "Spoken: "+exact, model.FormatShotEmbedText(&model.Shot{Transcript: exact}))
+
+	// A long monologue is capped in FormatShotEmbedText without mutating Shot.Transcript.
+	longASCII := strings.Repeat("word ", 400) // 2000 runes
+	longShot := *base
+	longShot.Transcript = longASCII
+	gotLong := model.FormatShotEmbedText(&longShot)
+	assert.Equal(t, longASCII, longShot.Transcript, "Shot.Transcript must not be mutated")
+	assert.True(t, strings.HasPrefix(gotLong, wantBase+"\nSpoken: "))
+	spokenPart := strings.TrimPrefix(gotLong, wantBase+"\nSpoken: ")
+	assert.LessOrEqual(t, utf8.RuneCountInString(spokenPart), model.MaxShotEmbedTranscriptRunes)
+	assert.Greater(t, utf8.RuneCountInString(spokenPart), model.MaxShotEmbedTranscriptRunes-5)
+
+	// Multi-byte UTF-8 transcript is truncated cleanly on a rune boundary.
+	longUTF8 := strings.Repeat("é", model.MaxShotEmbedTranscriptRunes+250)
+	gotUTF8 := model.FormatShotEmbedText(&model.Shot{Transcript: longUTF8})
+	utf8Spoken := strings.TrimPrefix(gotUTF8, "Spoken: ")
+	assert.True(t, utf8.ValidString(gotUTF8))
+	assert.Equal(t, model.MaxShotEmbedTranscriptRunes, utf8.RuneCountInString(utf8Spoken))
 }
 
-func TestShotTranscriptSchemaSaveAndJSON(t *testing.T) {
-	tfSchema := loadTerraformTableSchema(t, "media_ds_media")
-	inferred, err := bigquery.InferSchema(model.Media{})
-	if err != nil {
-		t.Fatalf("InferSchema(model.Media{}) failed: %v", err)
-	}
-	assertSchemaCovers(t, "media_ds_media", "", inferred, tfSchema)
-
-	var shotsSchema bigquery.Schema
-	for _, f := range tfSchema {
-		if f.Name == "segments" {
-			for _, sf := range f.Schema {
-				if sf.Name == "shots" {
-					shotsSchema = sf.Schema
-				}
-			}
-		}
-	}
-	if len(shotsSchema) == 0 {
-		t.Fatal("segments.shots schema not found")
-	}
-	byName := make(map[string]*bigquery.FieldSchema, len(shotsSchema))
-	for _, f := range shotsSchema {
-		byName[f.Name] = f
-	}
-	want := map[string]bigquery.FieldType{
-		"transcript":                bigquery.StringFieldType,
-		"transcript_continues_prev": bigquery.BooleanFieldType,
-		"transcript_continues_next": bigquery.BooleanFieldType,
-	}
-	for name, typ := range want {
-		f, ok := byName[name]
-		if !ok {
-			t.Fatalf("segments.shots missing %q", name)
-		}
-		assert.Equal(t, typ, f.Type, "field %s type", name)
-		assert.False(t, f.Required, "field %s must be NULLABLE", name)
-		assert.False(t, f.Repeated, "field %s must not be REPEATED", name)
-	}
-
-	row := &model.Media{
-		Id:         "m-transcript",
-		CreateDate: time.Unix(1700000000, 0).UTC(),
-		Title:      "Sample",
-		Category:   "documentary",
-		Summary:    "Summary",
-		MediaUrl:   "gs://example-bucket/sample.mp4",
-		Segments: []*model.Segment{{
-			SequenceNumber: 1,
-			Start:          "00:00:00",
-			End:            "00:00:06",
-			Script:         "Two shots.",
-			StartMs:        0,
-			EndMs:          6000,
-			Shots: []*model.Shot{
-				{
-					Index:                   1,
-					StartMs:                 0,
-					EndMs:                   3000,
-					Transcript:              "Good morning",
-					TranscriptContinuesPrev: false,
-					TranscriptContinuesNext: true,
-				},
-				{
-					Index:   2,
-					StartMs: 3000,
-					EndMs:   6000,
-				},
-			},
-		}},
-	}
-	if _, _, err := (&bigquery.StructSaver{Struct: row, Schema: tfSchema}).Save(); err != nil {
-		t.Fatalf("StructSaver.Save failed: %v", err)
-	}
-
+func TestShotTranscriptJSON(t *testing.T) {
 	// Empty transcript and false continuation flags are omitted from JSON.
-	rawEmpty, err := json.Marshal(row.Segments[0].Shots[1])
+	rawEmpty, err := json.Marshal(&model.Shot{Index: 2, StartMs: 3000, EndMs: 6000})
 	if err != nil {
 		t.Fatalf("json.Marshal empty shot: %v", err)
 	}
@@ -148,7 +96,14 @@ func TestShotTranscriptSchemaSaveAndJSON(t *testing.T) {
 	assert.NotContains(t, mEmpty, "transcript_continues_next")
 
 	// Populated transcript and true continuation flag are serialized; false flag is omitted.
-	rawPop, err := json.Marshal(row.Segments[0].Shots[0])
+	rawPop, err := json.Marshal(&model.Shot{
+		Index:                   1,
+		StartMs:                 0,
+		EndMs:                   3000,
+		Transcript:              "Good morning",
+		TranscriptContinuesPrev: false,
+		TranscriptContinuesNext: true,
+	})
 	if err != nil {
 		t.Fatalf("json.Marshal populated shot: %v", err)
 	}

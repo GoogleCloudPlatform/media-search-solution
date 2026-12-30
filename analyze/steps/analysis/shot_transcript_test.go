@@ -15,17 +15,10 @@
 package main
 
 import (
-	"context"
-	"errors"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"cloud.google.com/go/bigquery"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
-	"google.golang.org/api/iterator"
-	"google.golang.org/api/option"
 )
 
 func TestSliceShotTranscript(t *testing.T) {
@@ -156,7 +149,7 @@ func TestSliceShotTranscript(t *testing.T) {
 		}
 	})
 
-	t.Run("distinct speakers and blank utterances do not falsely link", func(t *testing.T) {
+	t.Run("distinct speakers, unlabeled speaker mismatch, and blank utterances do not falsely link", func(t *testing.T) {
 		words := []Word{
 			{Text: "hi", StartMs: 100, EndMs: 500, Speaker: "S1"},
 			{Text: "hey", StartMs: 1100, EndMs: 1500, Speaker: "S2"},
@@ -167,7 +160,21 @@ func TestSliceShotTranscript(t *testing.T) {
 			{ID: "U3", StartMs: 0, EndMs: 2000, Text: "   "},
 		}
 		if txt, cp, cn := sliceShotTranscript(words, utts, 1000, 2000, true); txt != "hey" || cp || cn {
-			t.Errorf("got (%q, %v, %v), want (hey, false, false)", txt, cp, cn)
+			t.Errorf("distinct speakers: got (%q, %v, %v), want (hey, false, false)", txt, cp, cn)
+		}
+
+		// One side has a speaker label and the other is empty: exact speaker match rejects linking.
+		mixedWords := []Word{
+			{Text: "unlabeled", StartMs: 100, EndMs: 400, Speaker: ""},
+			{Text: "labeled", StartMs: 1100, EndMs: 1500, Speaker: "S1"},
+		}
+		unlabeledUtt := []Utterance{{ID: "U1", StartMs: 100, EndMs: 1600, Speaker: "", Text: "unlabeled"}}
+		if txt, cp, cn := sliceShotTranscript(mixedWords, unlabeledUtt, 1000, 2000, true); txt != "labeled" || cp || cn {
+			t.Errorf("unlabeled utt vs labeled word: got (%q, %v, %v), want (labeled, false, false)", txt, cp, cn)
+		}
+		labeledUtt := []Utterance{{ID: "U2", StartMs: 100, EndMs: 1600, Speaker: "S1", Text: "labeled"}}
+		if txt, cp, cn := sliceShotTranscript(mixedWords, labeledUtt, 1000, 2000, true); txt != "labeled" || cp || cn {
+			t.Errorf("labeled utt vs unlabeled word: got (%q, %v, %v), want (labeled, false, false)", txt, cp, cn)
 		}
 	})
 }
@@ -247,92 +254,81 @@ func TestApplyShotTranscriptsDisjointnessAndOrdering(t *testing.T) {
 	}
 }
 
-func TestAnalysisScanMediaRowLegacyNull(t *testing.T) {
-	payload := `{
-		"jobComplete": true,
-		"jobReference": {"projectId": "p", "jobId": "j1"},
-		"totalRows": "2",
-		"schema": {"fields": [
-			{"name": "id", "type": "STRING", "mode": "REQUIRED"},
-			{"name": "shot_grammar_vocab", "type": "STRING", "mode": "NULLABLE"},
-			{"name": "segments", "type": "RECORD", "mode": "REPEATED", "fields": [
-				{"name": "sequence", "type": "INTEGER", "mode": "REQUIRED"},
-				{"name": "shots", "type": "RECORD", "mode": "REPEATED", "fields": [
-					{"name": "index", "type": "INTEGER", "mode": "NULLABLE"},
-					{"name": "description", "type": "STRING", "mode": "NULLABLE"},
-					{"name": "transcript", "type": "STRING", "mode": "NULLABLE"},
-					{"name": "transcript_continues_prev", "type": "BOOLEAN", "mode": "NULLABLE"},
-					{"name": "transcript_continues_next", "type": "BOOLEAN", "mode": "NULLABLE"}
-				]}
-			]}
-		]},
-		"rows": [
-			{"f": [
-				{"v": "legacy"},
-				{"v": null},
-				{"v": [{"v": {"f": [
-					{"v": "1"},
-					{"v": [{"v": {"f": [{"v": "1"}, {"v": "Desk lamp."}, {"v": null}, {"v": null}, {"v": null}]}}]}
-				]}}]}
-			]},
-			{"f": [
-				{"v": "current"},
-				{"v": "` + model.ShotGrammarVocabVersion + `"},
-				{"v": [{"v": {"f": [
-					{"v": "1"},
-					{"v": [{"v": {"f": [{"v": "1"}, {"v": "Desk lamp."}, {"v": "Turn it on."}, {"v": "true"}, {"v": "false"}]}}]}
-				]}}]}
-			]}
-		]
-	}`
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(payload))
-	}))
-	defer srv.Close()
-
-	ctx := context.Background()
-	client, err := bigquery.NewClient(ctx, "p",
-		option.WithEndpoint(srv.URL),
-		option.WithHTTPClient(srv.Client()),
-		option.WithoutAuthentication(),
-	)
-	if err != nil {
-		t.Fatalf("bigquery.NewClient: %v", err)
+func TestBuildUtterancesToApplyShotTranscripts(t *testing.T) {
+	// End-to-end pipeline test: build utterances with buildUtterances rather
+	// than hand-crafting them, exercising cross-cut speech, a pause break, and
+	// a speaker turn.
+	words := []Word{
+		// Utterance 1 (S1, crosses shot 1 -> shot 2 boundary at 1000 ms):
+		{Text: "Race", StartMs: 200, EndMs: 450, Speaker: "S1"},
+		{Text: "against", StartMs: 550, EndMs: 900, Speaker: "S1"},
+		{Text: "time.", StartMs: 980, EndMs: 1300, Speaker: "S1"}, // mid = 1140 -> shot 2
+		// Sentence pause >= 150 ms starts Utterance 2 (S1, wholly inside shot 2):
+		{Text: "Hurry.", StartMs: 1500, EndMs: 1850, Speaker: "S1"},
+		// Speaker turn starts Utterance 3 (S2, crosses shot 2 -> shot 3 at 2500 ms):
+		{Text: "Right", StartMs: 2100, EndMs: 2400, Speaker: "S2"}, // mid = 2250 -> shot 2
+		{Text: "behind", StartMs: 2520, EndMs: 2800, Speaker: "S2"},
+		{Text: "you.", StartMs: 2850, EndMs: 3100, Speaker: "S2"},
 	}
-	defer client.Close()
-
-	it, err := client.Query("SELECT * FROM t").Read(ctx)
-	if err != nil {
-		t.Fatalf("Query.Read: %v", err)
+	utts := buildUtterances(words)
+	if len(utts) != 3 {
+		t.Fatalf("buildUtterances produced %d utterances, want 3: %+v", len(utts), utts)
 	}
 
-	legacy, err := scanMediaRow(it)
-	if err != nil {
-		t.Fatalf("scanMediaRow(legacy): %v", err)
+	seg := &model.Segment{
+		SequenceNumber: 1,
+		StartMs:        0,
+		EndMs:          3500,
+		Shots: []*model.Shot{
+			{Index: 1, StartMs: 0, EndMs: 1000},
+			{Index: 2, StartMs: 1000, EndMs: 2500},
+			{Index: 3, StartMs: 2500, EndMs: 3500},
+		},
 	}
-	if legacy.Id != "legacy" || legacy.ShotGrammarVocab != "" || len(legacy.Segments) != 1 || len(legacy.Segments[0].Shots) != 1 {
-		t.Fatalf("unexpected legacy media: %+v", legacy)
+	applyShotTranscripts([]*model.Segment{seg}, words, utts)
+
+	if sh := seg.Shots[0]; sh.Transcript != "Race against" || sh.TranscriptContinuesPrev || !sh.TranscriptContinuesNext {
+		t.Errorf("shot 1 = %+v", *sh)
 	}
-	lsh := legacy.Segments[0].Shots[0]
-	if lsh.Description != "Desk lamp." || lsh.Transcript != "" || lsh.TranscriptContinuesPrev || lsh.TranscriptContinuesNext {
-		t.Errorf("unexpected legacy shot: %+v", *lsh)
+	if sh := seg.Shots[1]; sh.Transcript != "time. Hurry. Right" || !sh.TranscriptContinuesPrev || !sh.TranscriptContinuesNext {
+		t.Errorf("shot 2 = %+v", *sh)
+	}
+	if sh := seg.Shots[2]; sh.Transcript != "behind you." || !sh.TranscriptContinuesPrev || sh.TranscriptContinuesNext {
+		t.Errorf("shot 3 = %+v", *sh)
+	}
+}
+
+func TestUsableTranscriptRequiresHasSpeech(t *testing.T) {
+	if u, w := usableTranscript(nil); u != nil || w != nil {
+		t.Errorf("nil doc: got (%v, %v), want (nil, nil)", u, w)
 	}
 
-	cur, err := scanMediaRow(it)
-	if err != nil {
-		t.Fatalf("scanMediaRow(current): %v", err)
+	// Non-speech media (HasSpeech == false) may retain 1-2 stray words in the
+	// stored JSON; usableTranscript must drop them so they never leak into
+	// shot transcripts or shot embeddings.
+	noSpeech := &Transcript{
+		Status:    TranscriptOK,
+		HasSpeech: false,
+		Words:     []Word{{Text: "oh", StartMs: 100, EndMs: 300}},
 	}
-	csh := cur.Segments[0].Shots[0]
-	if cur.ShotGrammarVocab != model.ShotGrammarVocabVersion || csh.Transcript != "Turn it on." || !csh.TranscriptContinuesPrev || csh.TranscriptContinuesNext {
-		t.Errorf("unexpected current shot: %+v", *csh)
+	utts, words := usableTranscript(noSpeech)
+	if utts != nil || words != nil {
+		t.Fatalf("HasSpeech=false: got (%v, %v), want (nil, nil)", utts, words)
 	}
-	// Verify the scanned shot flows directly into FormatShotEmbedText with Spoken:.
-	if got := model.FormatShotEmbedText(csh); got != "Desk lamp.\nSpoken: Turn it on." {
-		t.Errorf("FormatShotEmbedText = %q", got)
+	seg := &model.Segment{Shots: []*model.Shot{{Index: 1, StartMs: 0, EndMs: 1000}}}
+	applyShotTranscripts([]*model.Segment{seg}, words, utts)
+	if seg.Shots[0].Transcript != "" {
+		t.Errorf("no-speech stray word leaked into shot transcript: %q", seg.Shots[0].Transcript)
 	}
 
-	if _, err := scanMediaRow(it); !errors.Is(err, iterator.Done) {
-		t.Fatalf("expected iterator.Done, got %v", err)
+	withSpeech := &Transcript{
+		Status:     TranscriptOK,
+		HasSpeech:  true,
+		Words:      []Word{{Text: "hello", StartMs: 100, EndMs: 300}, {Text: "world", StartMs: 350, EndMs: 600}, {Text: "now", StartMs: 650, EndMs: 900}},
+		Utterances: []Utterance{{ID: "U1", StartMs: 100, EndMs: 900, Text: "hello world now"}},
+	}
+	utts, words = usableTranscript(withSpeech)
+	if len(utts) != 1 || len(words) != 3 {
+		t.Errorf("HasSpeech=true: got %d utts, %d words; want 1, 3", len(utts), len(words))
 	}
 }

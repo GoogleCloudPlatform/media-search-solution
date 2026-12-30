@@ -276,10 +276,183 @@ func wordMidMs(w Word) int64 {
 }
 
 func wordInUtterance(w Word, u Utterance) bool {
-	if u.Speaker != "" && w.Speaker != u.Speaker {
+	if w.Speaker != u.Speaker {
 		return false
 	}
 	return w.StartMs >= u.StartMs && w.EndMs <= u.EndMs
+}
+
+type indexedShotWord struct {
+	ord       int
+	text      string
+	startMs   int64
+	endMs     int64
+	mid       int64
+	speaker   string
+	minUttMid int64
+	maxUttMid int64
+}
+
+// shotTranscriptIndex precomputes each non-blank word's midpoint and the min/max
+// word midpoints across any non-blank utterance containing it in a single sweep,
+// allowing O(log W + words_in_shot) binary-searched slicing per shot.
+type shotTranscriptIndex struct {
+	byMid []indexedShotWord
+}
+
+func newShotTranscriptIndex(words []Word, utts []Utterance) *shotTranscriptIndex {
+	ws := make([]indexedShotWord, 0, len(words))
+	for _, w := range words {
+		trimmed := strings.TrimSpace(w.Text)
+		if trimmed == "" {
+			continue
+		}
+		mid := wordMidMs(w)
+		ws = append(ws, indexedShotWord{
+			ord:       len(ws),
+			text:      trimmed,
+			startMs:   w.StartMs,
+			endMs:     w.EndMs,
+			mid:       mid,
+			speaker:   w.Speaker,
+			minUttMid: mid,
+			maxUttMid: mid,
+		})
+	}
+	if len(ws) == 0 {
+		return &shotTranscriptIndex{}
+	}
+
+	var candUtts []Utterance
+	uttsSorted := true
+	for _, u := range utts {
+		if strings.TrimSpace(u.Text) == "" {
+			continue
+		}
+		if len(candUtts) > 0 && u.StartMs < candUtts[len(candUtts)-1].StartMs {
+			uttsSorted = false
+		}
+		candUtts = append(candUtts, u)
+	}
+	if len(candUtts) > 0 {
+		if !uttsSorted {
+			sort.Slice(candUtts, func(i, j int) bool { return candUtts[i].StartMs < candUtts[j].StartMs })
+		}
+		wordOrder := make([]int, len(ws))
+		wordsSorted := true
+		for i := range ws {
+			wordOrder[i] = i
+			if i > 0 && ws[i].startMs < ws[i-1].startMs {
+				wordsSorted = false
+			}
+		}
+		if !wordsSorted {
+			sort.Slice(wordOrder, func(i, j int) bool { return ws[wordOrder[i]].startMs < ws[wordOrder[j]].startMs })
+		}
+
+		type activeUtt struct {
+			u       Utterance
+			wordIdx []int
+			minMid  int64
+			maxMid  int64
+		}
+		flushUtt := func(a *activeUtt) {
+			for _, wi := range a.wordIdx {
+				if a.minMid < ws[wi].minUttMid {
+					ws[wi].minUttMid = a.minMid
+				}
+				if a.maxMid > ws[wi].maxUttMid {
+					ws[wi].maxUttMid = a.maxMid
+				}
+			}
+		}
+
+		var active []activeUtt
+		uPos := 0
+		for _, wi := range wordOrder {
+			w := ws[wi]
+			for uPos < len(candUtts) && candUtts[uPos].StartMs <= w.startMs {
+				if candUtts[uPos].EndMs >= w.startMs {
+					active = append(active, activeUtt{u: candUtts[uPos]})
+				}
+				uPos++
+			}
+			keep := active[:0]
+			for i := range active {
+				if active[i].u.EndMs < w.startMs {
+					flushUtt(&active[i])
+					continue
+				}
+				keep = append(keep, active[i])
+			}
+			active = keep
+
+			rawWord := Word{StartMs: w.startMs, EndMs: w.endMs, Speaker: w.speaker}
+			for i := range active {
+				if !wordInUtterance(rawWord, active[i].u) {
+					continue
+				}
+				if len(active[i].wordIdx) == 0 {
+					active[i].minMid, active[i].maxMid = w.mid, w.mid
+				} else {
+					if w.mid < active[i].minMid {
+						active[i].minMid = w.mid
+					}
+					if w.mid > active[i].maxMid {
+						active[i].maxMid = w.mid
+					}
+				}
+				active[i].wordIdx = append(active[i].wordIdx, wi)
+			}
+		}
+		for i := range active {
+			flushUtt(&active[i])
+		}
+	}
+
+	sort.SliceStable(ws, func(i, j int) bool { return ws[i].mid < ws[j].mid })
+	return &shotTranscriptIndex{byMid: ws}
+}
+
+func (idx *shotTranscriptIndex) slice(startMs, endMs int64, includeEnd bool) (text string, continuesPrev, continuesNext bool) {
+	if idx == nil || endMs <= startMs || len(idx.byMid) == 0 {
+		return "", false, false
+	}
+	lo := sort.Search(len(idx.byMid), func(i int) bool { return idx.byMid[i].mid >= startMs })
+	hi := sort.Search(len(idx.byMid), func(i int) bool {
+		if includeEnd {
+			return idx.byMid[i].mid > endMs
+		}
+		return idx.byMid[i].mid >= endMs
+	})
+	if lo >= hi {
+		return "", false, false
+	}
+	matched := idx.byMid[lo:hi]
+	needsSort := false
+	for i := 1; i < len(matched); i++ {
+		if matched[i].ord < matched[i-1].ord {
+			needsSort = true
+			break
+		}
+	}
+	if needsSort {
+		cp := make([]indexedShotWord, len(matched))
+		copy(cp, matched)
+		sort.Slice(cp, func(i, j int) bool { return cp[i].ord < cp[j].ord })
+		matched = cp
+	}
+	parts := make([]string, len(matched))
+	for i, w := range matched {
+		parts[i] = w.text
+		if w.minUttMid < startMs {
+			continuesPrev = true
+		}
+		if w.maxUttMid > endMs || (!includeEnd && w.maxUttMid == endMs) {
+			continuesNext = true
+		}
+	}
+	return strings.Join(parts, " "), continuesPrev, continuesNext
 }
 
 // sliceShotTranscript assigns every non-blank word whose midpoint falls inside
@@ -291,62 +464,16 @@ func wordInUtterance(w Word, u Utterance) bool {
 // non-blank word assigned strictly before startMs and one assigned to this shot.
 // continuesNext is true symmetrically when at least one non-empty utterance
 // contains both a non-blank word assigned to this shot and one assigned after it.
+// Note: if a brief wordless shot sits between two halves of an utterance, that
+// shot returns ("", false, false) while the flanking shots keep continuesNext
+// and continuesPrev set, so callers must not assume adjacent shots always have
+// matching continuation flags.
 // Returns ("", false, false) when endMs <= startMs or no words fall in the shot.
 func sliceShotTranscript(words []Word, utts []Utterance, startMs, endMs int64, includeEnd bool) (text string, continuesPrev, continuesNext bool) {
 	if endMs <= startMs || len(words) == 0 {
 		return "", false, false
 	}
-	var candUtts []Utterance
-	for _, u := range utts {
-		if strings.TrimSpace(u.Text) == "" {
-			continue
-		}
-		if u.EndMs < startMs || u.StartMs > endMs {
-			continue
-		}
-		candUtts = append(candUtts, u)
-	}
-	type uttSpan struct{ before, in, after bool }
-	spans := make([]uttSpan, len(candUtts))
-
-	var parts []string
-	for _, w := range words {
-		trimmed := strings.TrimSpace(w.Text)
-		if trimmed == "" {
-			continue
-		}
-		mid := wordMidMs(w)
-		before := mid < startMs
-		in := !before && (mid < endMs || (includeEnd && mid == endMs))
-		if in {
-			parts = append(parts, trimmed)
-		}
-		for i, u := range candUtts {
-			if !wordInUtterance(w, u) {
-				continue
-			}
-			switch {
-			case before:
-				spans[i].before = true
-			case in:
-				spans[i].in = true
-			default:
-				spans[i].after = true
-			}
-		}
-	}
-	if len(parts) == 0 {
-		return "", false, false
-	}
-	for _, sp := range spans {
-		if sp.in && sp.before {
-			continuesPrev = true
-		}
-		if sp.in && sp.after {
-			continuesNext = true
-		}
-	}
-	return strings.Join(parts, " "), continuesPrev, continuesNext
+	return newShotTranscriptIndex(words, utts).slice(startMs, endMs, includeEnd)
 }
 
 func abs64(x int64) int64 {

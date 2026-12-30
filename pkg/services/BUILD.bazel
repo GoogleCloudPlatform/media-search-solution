@@ -32,6 +32,7 @@ go_library(
     importpath = "github.com/GoogleCloudPlatform/media-search-solution/pkg/services",
     visibility = ["//visibility:public"],
     deps = [
+        "//pkg/bqrows",
         "//pkg/model",
         "@com_google_cloud_go_bigquery//:bigquery",
         "@org_golang_google_api//iterator",

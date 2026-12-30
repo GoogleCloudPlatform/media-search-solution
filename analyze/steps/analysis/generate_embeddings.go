@@ -26,6 +26,7 @@ import (
 	"cloud.google.com/go/bigquery"
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/batch"
+	"github.com/GoogleCloudPlatform/media-search-solution/pkg/bqrows"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
 	"google.golang.org/api/iterator"
 	"google.golang.org/genai"
@@ -64,7 +65,7 @@ func loadPersistedMedia(config *common.GenaiStepConfig) (*model.Media, error) {
 
 	// Shadow newly added NULLABLE columns so rows persisted before those
 	// columns existed (where BigQuery stores NULL) still scan on retry.
-	media, err := scanMediaRow(it)
+	media, err := bqrows.ScanMediaRow(it)
 	if errors.Is(err, iterator.Done) {
 		return nil, fmt.Errorf("media with ID %s not found in BigQuery", mediaID)
 	}
@@ -132,67 +133,4 @@ func getMediaId(config *common.GenaiStepConfig) string {
 	}
 	inputValues := config.BasicRunConfig.GetStepsOutput(inputParameter)
 	return inputValues[common.PERSIST_STEP]
-}
-
-type shotRow struct {
-	model.Shot
-	Transcript              bigquery.NullString `bigquery:"transcript"`
-	TranscriptContinuesPrev bigquery.NullBool   `bigquery:"transcript_continues_prev"`
-	TranscriptContinuesNext bigquery.NullBool   `bigquery:"transcript_continues_next"`
-}
-
-type segmentRow struct {
-	model.Segment
-	Shots []*shotRow `bigquery:"shots"`
-}
-
-type mediaRow struct {
-	model.Media
-	ShotGrammarVocab bigquery.NullString `bigquery:"shot_grammar_vocab"`
-	Segments         []*segmentRow       `bigquery:"segments"`
-}
-
-// scanMediaRow reads one Media row while tolerating NULL values in additive
-// nullable columns. Kept in sync with pkg/services/media.go without pulling
-// pkg/services' Bazel data dependencies into the analysis binary.
-func scanMediaRow(it *bigquery.RowIterator) (*model.Media, error) {
-	var row mediaRow
-	if err := it.Next(&row); err != nil {
-		return nil, err
-	}
-	if row.ShotGrammarVocab.Valid {
-		row.Media.ShotGrammarVocab = row.ShotGrammarVocab.StringVal
-	}
-	if row.Segments != nil {
-		segs := make([]*model.Segment, len(row.Segments))
-		for i, sr := range row.Segments {
-			if sr == nil {
-				continue
-			}
-			seg := sr.Segment
-			if sr.Shots != nil {
-				shots := make([]*model.Shot, len(sr.Shots))
-				for j, shr := range sr.Shots {
-					if shr == nil {
-						continue
-					}
-					sh := shr.Shot
-					if shr.Transcript.Valid {
-						sh.Transcript = shr.Transcript.StringVal
-					}
-					if shr.TranscriptContinuesPrev.Valid {
-						sh.TranscriptContinuesPrev = shr.TranscriptContinuesPrev.Bool
-					}
-					if shr.TranscriptContinuesNext.Valid {
-						sh.TranscriptContinuesNext = shr.TranscriptContinuesNext.Bool
-					}
-					shots[j] = &sh
-				}
-				seg.Shots = shots
-			}
-			segs[i] = &seg
-		}
-		row.Media.Segments = segs
-	}
-	return &row.Media, nil
 }

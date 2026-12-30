@@ -19,6 +19,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"cloud.google.com/go/bigquery"
@@ -49,13 +50,14 @@ func newFakeBQClient(t *testing.T, payload string) *bigquery.Client {
 
 func TestMediaServiceGetShotTranscript(t *testing.T) {
 	tests := []struct {
-		name      string
-		payload   string
-		wantVocab string
-		wantShots []model.Shot
+		name           string
+		payload        string
+		exposeInferred bool
+		wantVocab      string
+		wantShots      []model.Shot
 	}{
 		{
-			name: "legacy shot row with NULL transcript fields",
+			name: "legacy shot row with NULL transcript fields strips inferred_names by default",
 			payload: `{
 				"jobComplete": true,
 				"jobReference": {"projectId": "p", "jobId": "j-null"},
@@ -72,6 +74,7 @@ func TestMediaServiceGetShotTranscript(t *testing.T) {
 							{"name": "description", "type": "STRING", "mode": "NULLABLE"},
 							{"name": "shot_size", "type": "STRING", "mode": "NULLABLE"},
 							{"name": "people", "type": "STRING", "mode": "REPEATED"},
+							{"name": "inferred_names", "type": "STRING", "mode": "REPEATED"},
 							{"name": "transcript", "type": "STRING", "mode": "NULLABLE"},
 							{"name": "transcript_continues_prev", "type": "BOOLEAN", "mode": "NULLABLE"},
 							{"name": "transcript_continues_next", "type": "BOOLEAN", "mode": "NULLABLE"}
@@ -91,6 +94,7 @@ func TestMediaServiceGetShotTranscript(t *testing.T) {
 							{"v": "Quiet hallway."},
 							{"v": "Wide Shot"},
 							{"v": [{"v": "a visitor"}]},
+							{"v": [{"v": "Alice"}]},
 							{"v": null},
 							{"v": null},
 							{"v": null}
@@ -181,9 +185,10 @@ func TestMediaServiceGetShotTranscript(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := &MediaService{
-				BigqueryClient: newFakeBQClient(t, tc.payload),
-				DatasetName:    "media_ds",
-				MediaTable:     "media",
+				BigqueryClient:      newFakeBQClient(t, tc.payload),
+				DatasetName:         "media_ds",
+				MediaTable:          "media",
+				ExposeInferredNames: tc.exposeInferred,
 			}
 			got, err := svc.Get(context.Background(), "m1")
 			if err != nil {
@@ -208,7 +213,8 @@ func TestMediaServiceGetShotTranscript(t *testing.T) {
 					sh.Transcript != want.Transcript ||
 					sh.TranscriptContinuesPrev != want.TranscriptContinuesPrev ||
 					sh.TranscriptContinuesNext != want.TranscriptContinuesNext ||
-					len(sh.People) != len(want.People) {
+					!slices.Equal(sh.People, want.People) ||
+					!slices.Equal(sh.InferredNames, want.InferredNames) {
 					t.Errorf("shot[%d] = %+v, want %+v", i, *sh, want)
 				}
 			}
@@ -216,7 +222,118 @@ func TestMediaServiceGetShotTranscript(t *testing.T) {
 	}
 }
 
-func TestMediaServiceGetNotFound(t *testing.T) {
+func TestMediaServiceGetSegmentShotTranscript(t *testing.T) {
+	tests := []struct {
+		name           string
+		payload        string
+		exposeInferred bool
+		wantShots      []model.Shot
+	}{
+		{
+			name: "legacy segment row with NULL shot transcript fields strips inferred_names",
+			payload: `{
+				"jobComplete": true,
+				"jobReference": {"projectId": "p", "jobId": "j-seg-null"},
+				"totalRows": "1",
+				"schema": {"fields": [
+					{"name": "sequence", "type": "INTEGER", "mode": "REQUIRED"},
+					{"name": "start", "type": "STRING", "mode": "NULLABLE"},
+					{"name": "end", "type": "STRING", "mode": "NULLABLE"},
+					{"name": "script", "type": "STRING", "mode": "NULLABLE"},
+					{"name": "shots", "type": "RECORD", "mode": "REPEATED", "fields": [
+						{"name": "index", "type": "INTEGER", "mode": "NULLABLE"},
+						{"name": "description", "type": "STRING", "mode": "NULLABLE"},
+						{"name": "inferred_names", "type": "STRING", "mode": "REPEATED"},
+						{"name": "transcript", "type": "STRING", "mode": "NULLABLE"},
+						{"name": "transcript_continues_prev", "type": "BOOLEAN", "mode": "NULLABLE"},
+						{"name": "transcript_continues_next", "type": "BOOLEAN", "mode": "NULLABLE"}
+					]}
+				]},
+				"rows": [{"f": [
+					{"v": "1"}, {"v": "00:00:00"}, {"v": "00:00:10"}, {"v": "Hallway scene"},
+					{"v": [{"v": {"f": [
+						{"v": "1"}, {"v": "Quiet hallway."}, {"v": [{"v": "Alice"}]},
+						{"v": null}, {"v": null}, {"v": null}
+					]}}]}
+				]}]
+			}`,
+			exposeInferred: false,
+			wantShots: []model.Shot{{
+				Index:       1,
+				Description: "Quiet hallway.",
+			}},
+		},
+		{
+			name: "populated segment row with transcript flags and inferred_names enabled",
+			payload: `{
+				"jobComplete": true,
+				"jobReference": {"projectId": "p", "jobId": "j-seg-pop"},
+				"totalRows": "1",
+				"schema": {"fields": [
+					{"name": "sequence", "type": "INTEGER", "mode": "REQUIRED"},
+					{"name": "start", "type": "STRING", "mode": "NULLABLE"},
+					{"name": "end", "type": "STRING", "mode": "NULLABLE"},
+					{"name": "script", "type": "STRING", "mode": "NULLABLE"},
+					{"name": "shots", "type": "RECORD", "mode": "REPEATED", "fields": [
+						{"name": "index", "type": "INTEGER", "mode": "NULLABLE"},
+						{"name": "description", "type": "STRING", "mode": "NULLABLE"},
+						{"name": "inferred_names", "type": "STRING", "mode": "REPEATED"},
+						{"name": "transcript", "type": "STRING", "mode": "NULLABLE"},
+						{"name": "transcript_continues_prev", "type": "BOOLEAN", "mode": "NULLABLE"},
+						{"name": "transcript_continues_next", "type": "BOOLEAN", "mode": "NULLABLE"}
+					]}
+				]},
+				"rows": [{"f": [
+					{"v": "2"}, {"v": "00:00:10"}, {"v": "00:00:20"}, {"v": "Dialogue"},
+					{"v": [{"v": {"f": [
+						{"v": "1"}, {"v": "Speaker at desk."}, {"v": [{"v": "Alice"}]},
+						{"v": "Welcome back."}, {"v": "true"}, {"v": "true"}
+					]}}]}
+				]}]
+			}`,
+			exposeInferred: true,
+			wantShots: []model.Shot{{
+				Index:                   1,
+				Description:             "Speaker at desk.",
+				InferredNames:           []string{"Alice"},
+				Transcript:              "Welcome back.",
+				TranscriptContinuesPrev: true,
+				TranscriptContinuesNext: true,
+			}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &MediaService{
+				BigqueryClient:      newFakeBQClient(t, tc.payload),
+				DatasetName:         "media_ds",
+				MediaTable:          "media",
+				ExposeInferredNames: tc.exposeInferred,
+			}
+			seg, err := svc.GetSegment(context.Background(), "m1", 1)
+			if err != nil {
+				t.Fatalf("MediaService.GetSegment: %v", err)
+			}
+			if len(seg.Shots) != len(tc.wantShots) {
+				t.Fatalf("len(Shots) = %d, want %d", len(seg.Shots), len(tc.wantShots))
+			}
+			for i, want := range tc.wantShots {
+				sh := seg.Shots[i]
+				if sh.Index != want.Index ||
+					sh.Description != want.Description ||
+					sh.Transcript != want.Transcript ||
+					sh.TranscriptContinuesPrev != want.TranscriptContinuesPrev ||
+					sh.TranscriptContinuesNext != want.TranscriptContinuesNext ||
+					!slices.Equal(sh.InferredNames, want.InferredNames) {
+					t.Errorf("shot[%d] = %+v, want %+v", i, *sh, want)
+				}
+			}
+		})
+	}
+}
+
+func TestMediaServiceNotFound(t *testing.T) {
 	payload := `{
 		"jobComplete": true,
 		"jobReference": {"projectId": "p", "jobId": "j-empty"},
@@ -228,8 +345,10 @@ func TestMediaServiceGetNotFound(t *testing.T) {
 		DatasetName:    "media_ds",
 		MediaTable:     "media",
 	}
-	_, err := svc.Get(context.Background(), "missing")
-	if !errors.Is(err, iterator.Done) {
-		t.Fatalf("err = %v, want iterator.Done", err)
+	if got, err := svc.Get(context.Background(), "missing"); !errors.Is(err, iterator.Done) || got != nil {
+		t.Fatalf("Get: got (%v, %v), want (nil, iterator.Done)", got, err)
+	}
+	if got, err := svc.GetSegment(context.Background(), "missing", 1); !errors.Is(err, iterator.Done) || got != nil {
+		t.Fatalf("GetSegment: got (%v, %v), want (nil, iterator.Done)", got, err)
 	}
 }
