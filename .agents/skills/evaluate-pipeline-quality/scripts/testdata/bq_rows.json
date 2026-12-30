@@ -1,0 +1,42 @@
+[
+  {
+    "media_url": "https://storage.mtls.cloud.google.com/lowres/film__t1.mp4",
+    "category": "movie",
+    "frame_rate": "24000/1001",
+    "transcript_status": "ok",
+    "transcript_coverage": "1",
+    "segs": "[{\"start_ms\":0,\"end_ms\":30000,\"boundary_source\":\"start\"},{\"start_ms\":30000,\"end_ms\":60000,\"boundary_source\":\"cut+gap\"}]"
+  },
+  {
+    "media_url": "https://storage.mtls.cloud.google.com/lowres/tiny_noaudio__t1.mp4",
+    "category": "trailer",
+    "frame_rate": "25/1",
+    "transcript_status": "no_audio",
+    "transcript_coverage": "0",
+    "segs": "[{\"start_ms\":0,\"end_ms\":1500,\"boundary_source\":\"start\"},{\"start_ms\":1500,\"end_ms\":3500,\"boundary_source\":\"cut\"}]"
+  },
+  {
+    "media_url": "https://storage.mtls.cloud.google.com/lowres/nospeech__t1.mp4",
+    "category": "trailer",
+    "frame_rate": "24/1",
+    "transcript_status": "ok",
+    "transcript_coverage": "1",
+    "segs": "[{\"start_ms\":0,\"end_ms\":60000,\"boundary_source\":\"start\"},{\"start_ms\":60000,\"end_ms\":120000,\"boundary_source\":\"cut\"}]"
+  },
+  {
+    "media_url": "https://storage.mtls.cloud.google.com/lowres/long_news__t1.mp4",
+    "category": "news",
+    "frame_rate": "30000/1001",
+    "transcript_status": "ok",
+    "transcript_coverage": "1",
+    "segs": "[{\"start_ms\":0,\"end_ms\":900000,\"boundary_source\":\"start\"},{\"start_ms\":900000,\"end_ms\":1800000,\"boundary_source\":\"gap\"}]"
+  },
+  {
+    "media_url": "https://storage.mtls.cloud.google.com/lowres/ep_fail__t1.mp4",
+    "category": "movie",
+    "frame_rate": "30/1",
+    "transcript_status": "failed",
+    "transcript_coverage": "0",
+    "segs": "[{\"start_ms\":0,\"end_ms\":300000,\"boundary_source\":\"start\"},{\"start_ms\":300000,\"end_ms\":600000,\"boundary_source\":\"cut\"}]"
+  }
+]

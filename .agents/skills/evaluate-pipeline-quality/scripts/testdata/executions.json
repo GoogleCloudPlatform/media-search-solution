@@ -1,0 +1,32 @@
+[
+  {
+    "metadata": {"name": "exec-film-new"},
+    "spec": {"template": {"spec": {"containers": [{"env": [{"name": "INPUT_FILE", "value": "lowres/film__t1.mp4"}]}]}}},
+    "status": {"startTime": "2026-12-20T10:00:00Z", "completionTime": "2026-12-20T10:05:00Z", "succeededCount": 1, "failedCount": 0, "runningCount": 0, "retriedCount": 0}
+  },
+  {
+    "metadata": {"name": "exec-film-old"},
+    "spec": {"template": {"spec": {"containers": [{"env": [{"name": "INPUT_FILE", "value": "lowres/film__t1.mp4"}]}]}}},
+    "status": {"startTime": "2026-12-20T09:00:00Z", "completionTime": "2026-12-20T09:10:00Z", "succeededCount": 0, "failedCount": 1, "runningCount": 0, "retriedCount": 3}
+  },
+  {
+    "metadata": {"name": "exec-tiny"},
+    "spec": {"template": {"spec": {"containers": [{"env": [{"name": "INPUT_FILE", "value": "lowres/tiny_noaudio__t1.mp4"}]}]}}},
+    "status": {"startTime": "2026-12-20T10:01:00Z", "completionTime": "2026-12-20T10:02:00Z", "succeededCount": 1, "failedCount": 0, "runningCount": 0, "retriedCount": 0}
+  },
+  {
+    "metadata": {"name": "exec-nospeech"},
+    "spec": {"template": {"spec": {"containers": [{"env": [{"name": "INPUT_FILE", "value": "lowres/nospeech__t1.mp4"}]}]}}},
+    "status": {"startTime": "2026-12-20T10:02:00Z", "completionTime": "2026-12-20T10:06:00Z", "succeededCount": 1, "failedCount": 0, "runningCount": 0, "retriedCount": 0}
+  },
+  {
+    "metadata": {"name": "exec-long"},
+    "spec": {"template": {"spec": {"containers": [{"env": [{"name": "INPUT_FILE", "value": "lowres/long_news__t1.mp4"}]}]}}},
+    "status": {"startTime": "2026-12-20T10:03:00Z", "completionTime": "2026-12-20T10:45:00Z", "succeededCount": 1, "failedCount": 0, "runningCount": 0, "retriedCount": 1}
+  },
+  {
+    "metadata": {"name": "exec-ep"},
+    "spec": {"template": {"spec": {"containers": [{"env": [{"name": "INPUT_FILE", "value": "lowres/ep_fail__t1.mp4"}]}]}}},
+    "status": {"startTime": "2026-12-20T10:04:00Z", "completionTime": "2026-12-20T10:20:00Z", "succeededCount": 1, "failedCount": 0, "runningCount": 0, "retriedCount": 2}
+  }
+]

@@ -1,0 +1,13 @@
+{
+  "duration_ms": 120000,
+  "status": "ok",
+  "coverage": 1.0,
+  "has_speech": false,
+  "words": [
+    {"start_ms": 5000, "end_ms": 5200, "text": "hm"}
+  ],
+  "utterances": [],
+  "unchecked": [],
+  "gaps": [],
+  "guards": {"too_little_text": true}
+}
