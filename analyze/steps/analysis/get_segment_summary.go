@@ -25,7 +25,6 @@ import (
 	"strings"
 
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
-	"github.com/GoogleCloudPlatform/media-search-solution/pkg/cloud"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
 	"google.golang.org/genai"
 )
@@ -83,17 +82,16 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 			generateContentConfig.EndOffsetMs = endMs
 		}
 		generateContentConfig.TimeOriginMs = startMs
-		// Send the segment as its own clip, named after its sequence number, when
-		// the clip starts at most maxSegmentLeadInMs before it. When shot
-		// descriptions are enabled, advance StartOffsetMs past any preceding
-		// keyframe lead-in so the model does not see the tail of the previous
-		// segment, while leaving TimeOriginMs at the clip's keyframe (Gemini
-		// counts clip timestamps from file start 0; see clips.go).
+		// Send the segment as its own clip from frame 0, named after its sequence
+		// number, when the clip starts at most maxSegmentLeadInMs before it; the
+		// model then counts time from the clip's keyframe (see clips.go). Do not
+		// trim sub-second lead-ins with VideoMetadata.StartOffset: go-genai v1.79.1
+		// rounds offsets with %.0fs (googleapis/go-genai#1160), so a 0.5-1.0 s
+		// lead-in would round to 1s and hide up to 0.5 s of the segment's start.
 		clipName := strconv.Itoa(segmentSequenceNumber + 1)
 		outcome := useClip(config.GenaiRunConfig, generateContentConfig, clipName, startMs, endMs, maxSegmentLeadInMs)
 		defer cleanupClip(&config.GenaiRunConfig.BasicRunConfig, clipName, outcome)
 		clipUse.add(outcome)
-		trimClipLeadInIfEnabled(generateContentConfig, startMs, config.GenaiRunConfig.CloudConfig)
 		if utts != nil {
 			generateContentConfig.Prompt += transcriptPromptBlock(utts, generateContentConfig.TimeOriginMs, startMs, endMs, true)
 		}
@@ -152,35 +150,6 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 
 		return config.GenerateContentWithClippingInterval(generateContentConfig)
 	}
-}
-
-// trimClipLeadInIfEnabled trims a segment clip's keyframe lead-in only when
-// shot descriptions are enabled (so non-shot segment summaries preserve their
-// untrimmed clip behavior).
-func trimClipLeadInIfEnabled(req *common.GenerateContentConfig, startMs int64, cfg *cloud.Config) {
-	if cfg == nil || !shotDescribeEnabled(cfg) {
-		return
-	}
-	trimClipLeadIn(req, startMs)
-}
-
-// trimClipLeadIn advances a segment clip request's StartOffsetMs past any
-// preceding keyframe lead-in so the model skips the tail of the prior segment.
-// TimeOriginMs stays at the clip's keyframe because Gemini counts clip
-// timestamps from the start of the clip file even when StartOffset > 0 (see
-// clips.go). Leaves EndOffsetMs relative to the clip start untouched, and is a
-// no-op for whole-file requests, clips whose keyframe already sits at or after
-// startMs, or clips whose EndOffsetMs would not remain strictly greater than
-// the shifted StartOffsetMs.
-func trimClipLeadIn(req *common.GenerateContentConfig, startMs int64) {
-	if req == nil || req.FileURI == "" || req.TimeOriginMs >= startMs {
-		return
-	}
-	leadInMs := startMs - req.TimeOriginMs
-	if req.EndOffsetMs <= req.StartOffsetMs+leadInMs {
-		return
-	}
-	req.StartOffsetMs += leadInMs
 }
 
 func getTimeDurationFrom(timestamp string) (int, error) {
