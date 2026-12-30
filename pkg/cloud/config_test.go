@@ -179,7 +179,9 @@ func TestShotsDescribeOptions(t *testing.T) {
 		s := cfg.Shots
 		if s.DescribeMode != "" || s.DescribeFrames != "" || s.DescribeChunkSize != 0 ||
 			s.DescribeMaxFrames != 0 || s.DescribeMediaResolution != "" ||
-			s.DescribeThinkingLevel != "" || s.ExposeInferredNames {
+			s.DescribeThinkingLevel != "" || s.ExposeInferredNames || s.DescribeEscalation != "" ||
+			s.DescribeEscalationMaxPerSegment != 0 || s.DescribeVideoFPS != 0 ||
+			s.DescribeConcurrency != 0 {
 			t.Errorf("unexpected non-zero defaults: %+v", s)
 		}
 	})
@@ -189,9 +191,10 @@ func TestShotsDescribeOptions(t *testing.T) {
 		if _, err := toml.DecodeFile(filepath.Join("..", "..", "configs", ".env.toml"), cfg); err != nil {
 			t.Fatal(err)
 		}
-		if cfg.Shots.DescribeMediaResolution != "low" || cfg.Shots.DescribeThinkingLevel != "low" || cfg.Shots.ExposeInferredNames {
-			t.Errorf("repo defaults = (media_resolution=%q, thinking_level=%q, expose_inferred_names=%v), want (low, low, false)",
-				cfg.Shots.DescribeMediaResolution, cfg.Shots.DescribeThinkingLevel, cfg.Shots.ExposeInferredNames)
+		if cfg.Shots.DescribeMediaResolution != "low" || cfg.Shots.DescribeThinkingLevel != "low" ||
+			cfg.Shots.ExposeInferredNames || cfg.Shots.DescribeVideoFPS != 4.0 || cfg.Shots.DescribeConcurrency != 1 {
+			t.Errorf("repo defaults = (media_resolution=%q, thinking_level=%q, expose_inferred_names=%v, video_fps=%v, concurrency=%d), want (low, low, false, 4.0, 1)",
+				cfg.Shots.DescribeMediaResolution, cfg.Shots.DescribeThinkingLevel, cfg.Shots.ExposeInferredNames, cfg.Shots.DescribeVideoFPS, cfg.Shots.DescribeConcurrency)
 		}
 	})
 
@@ -206,16 +209,24 @@ describe_max_frames = 6
 describe_media_resolution = "low"
 describe_thinking_level = "low"
 expose_inferred_names = false
+describe_escalation = "off"
+describe_escalation_max_per_segment = 5
+describe_video_fps = 4.0
+describe_concurrency = 1
 `
 		overlay := `
 [shots]
-describe_mode = "video"
+describe_mode = "video_per_shot"
 describe_frames = "tri"
 describe_chunk_size = 8
 describe_max_frames = 4
 describe_media_resolution = "high"
 describe_thinking_level = "default"
 expose_inferred_names = true
+describe_escalation = "flagged"
+describe_escalation_max_per_segment = 3
+describe_video_fps = 6.5
+describe_concurrency = 4
 `
 		if _, err := toml.Decode(base, cfg); err != nil {
 			t.Fatal(err)
@@ -223,16 +234,20 @@ expose_inferred_names = true
 		if cfg.Shots.DescribeMode != "frames" || cfg.Shots.DescribeFrames != "adaptive" ||
 			cfg.Shots.DescribeChunkSize != 10 || cfg.Shots.DescribeMaxFrames != 6 ||
 			cfg.Shots.DescribeMediaResolution != "low" || cfg.Shots.DescribeThinkingLevel != "low" ||
-			cfg.Shots.ExposeInferredNames {
+			cfg.Shots.ExposeInferredNames ||
+			cfg.Shots.DescribeEscalation != "off" || cfg.Shots.DescribeEscalationMaxPerSegment != 5 ||
+			cfg.Shots.DescribeVideoFPS != 4.0 || cfg.Shots.DescribeConcurrency != 1 {
 			t.Fatalf("base mismatch: %+v", cfg.Shots)
 		}
 		if _, err := toml.Decode(overlay, cfg); err != nil {
 			t.Fatal(err)
 		}
-		if cfg.Shots.DescribeMode != "video" || cfg.Shots.DescribeFrames != "tri" ||
+		if cfg.Shots.DescribeMode != "video_per_shot" || cfg.Shots.DescribeFrames != "tri" ||
 			cfg.Shots.DescribeChunkSize != 8 || cfg.Shots.DescribeMaxFrames != 4 ||
 			cfg.Shots.DescribeMediaResolution != "high" || cfg.Shots.DescribeThinkingLevel != "default" ||
-			!cfg.Shots.ExposeInferredNames {
+			!cfg.Shots.ExposeInferredNames ||
+			cfg.Shots.DescribeEscalation != "flagged" || cfg.Shots.DescribeEscalationMaxPerSegment != 3 ||
+			cfg.Shots.DescribeVideoFPS != 6.5 || cfg.Shots.DescribeConcurrency != 4 {
 			t.Errorf("overlay mismatch: %+v", cfg.Shots)
 		}
 	})

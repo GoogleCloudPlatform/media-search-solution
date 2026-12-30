@@ -169,3 +169,9 @@ func NewShotDescriptionsChunkSchema() *genai.Schema {
 		Required: []string{"shots"},
 	}
 }
+
+// NewSingleShotDescriptionSchema returns the response schema for a single
+// escalated shot description object.
+func NewSingleShotDescriptionSchema() *genai.Schema {
+	return newShotDescriptionItemSchema()
+}

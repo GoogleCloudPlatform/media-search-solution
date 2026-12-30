@@ -55,6 +55,23 @@ func TestShotDescribeEnabled(t *testing.T) {
 				tc.enabled, tc.describe, tc.mode, got, tc.want)
 		}
 	}
+
+	clipCases := []struct {
+		name string
+		cfg  cloud.Config
+		want bool
+	}{
+		{"frames + off", cloud.Config{Segmentation: cloud.Segmentation{Mode: SegmentationModeWindowed}, Shots: cloud.Shots{Enabled: true, Describe: true}}, false},
+		{"frames + flagged", cloud.Config{Segmentation: cloud.Segmentation{Mode: SegmentationModeWindowed}, Shots: cloud.Shots{Enabled: true, Describe: true, DescribeEscalation: "flagged"}}, true},
+		{"video + flagged", cloud.Config{Segmentation: cloud.Segmentation{Mode: SegmentationModeWindowed}, Shots: cloud.Shots{Enabled: true, Describe: true, DescribeMode: "video", DescribeEscalation: "flagged"}}, false},
+		{"video_per_shot", cloud.Config{Segmentation: cloud.Segmentation{Mode: SegmentationModeWindowed}, Shots: cloud.Shots{Enabled: true, Describe: true, DescribeMode: "video_per_shot"}}, true},
+		{"describe disabled", cloud.Config{Segmentation: cloud.Segmentation{Mode: SegmentationModeWindowed}, Shots: cloud.Shots{Enabled: true, Describe: false, DescribeMode: "video_per_shot"}}, false},
+	}
+	for _, tc := range clipCases {
+		if got := singleShotClipsEnabled(&tc.cfg); got != tc.want {
+			t.Errorf("singleShotClipsEnabled(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
 }
 
 func TestShotDescriptionsPaths(t *testing.T) {
@@ -613,6 +630,7 @@ func TestNormalizeDescribeMode(t *testing.T) {
 		{"", "frames", false},
 		{"frames", "frames", false},
 		{"video", "video", false},
+		{"video_per_shot", "video_per_shot", false},
 		{"hybrid", "", true},
 	} {
 		got, err := normalizeDescribeMode(tc.in)
@@ -1193,6 +1211,108 @@ func TestRunSegmentShotDescriptionModes(t *testing.T) {
 		})
 		if err == nil || calls != 2 || stats.retried.Load() != 1 || chunkCalled {
 			t.Errorf("err=%v calls=%d retried=%d chunkCalled=%v; want err, 2, 1, false", err, calls, stats.retried.Load(), chunkCalled)
+		}
+	})
+
+	t.Run("video_per_shot mode uses per-shot clips with TimeOriginMs=0 and cleans up", func(t *testing.T) {
+		const fallbackURI = "gs://low-res/_derived/clips/v.mp4/1.mp4"
+		resolveCalled := false
+		chunkCalled := false
+		cleanedUp := false
+		var pass1WithShots bool
+		var gotURI string
+		var gotPrompt string
+		var gotVM *genai.VideoMetadata
+		compact, desc, err := runSegmentShotDescription(context.Background(), segmentShotModeConfig{
+			seq:                 1,
+			originMs:            1000,
+			videoURI:            fallbackURI,
+			videoOriginMs:       500,
+			videoMaxEndOffsetMs: 2000,
+			basePrompt:          "BASE",
+			segShots: &SegmentShots{
+				Sequence: 1,
+				Shots:    []Shot{{Index: 1, StartMs: 1000, EndMs: 2000}},
+			},
+			shotsCfg: cloud.Shots{
+				DescribeMode:        "video_per_shot",
+				DescribeVideoFPS:    4.0,
+				DescribeConcurrency: 1,
+			},
+			makeShotClip: func(_ context.Context, name string, startMs, endMs int64) (shotClip, error) {
+				if name != "shot_1_1" || startMs != 1080 || endMs != 1920 {
+					t.Errorf("makeShotClip(%q, %d, %d), want (shot_1_1, 1080, 1920)", name, startMs, endMs)
+				}
+				return shotClip{
+					URI:      "gs://low-res/_derived/clips/v.mp4/" + name + ".mp4",
+					OriginMs: startMs,
+					cleanup:  func() { cleanedUp = true },
+				}, nil
+			},
+			generateVideo: func(_ string, withShotsSchema bool) (string, error) {
+				pass1WithShots = withShotsSchema
+				return `{"sequence":1,"start":"00:00:01","end":"00:00:02","script":"Per-shot script"}`, nil
+			},
+			resolveMediaPath: func() (string, error) {
+				resolveCalled = true
+				return "", errors.New("should not be called")
+			},
+			generateChunk: func([]*genai.Part) (string, error) {
+				chunkCalled = true
+				return "", nil
+			},
+			generateSingleShot: func(parts []*genai.Part) (string, error) {
+				gotPrompt = parts[0].Text
+				gotURI = parts[1].FileData.FileURI
+				gotVM = parts[1].VideoMetadata
+				return `{"index":1,"description":"Per-shot desc","missed_transitions":[{"offset_s":0.42,"type":"CUT"}]}`, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if pass1WithShots || resolveCalled || chunkCalled || !cleanedUp {
+			t.Errorf("pass1WithShots=%v resolveCalled=%v chunkCalled=%v cleanedUp=%v", pass1WithShots, resolveCalled, chunkCalled, cleanedUp)
+		}
+		if gotURI != "gs://low-res/_derived/clips/v.mp4/shot_1_1.mp4" || !strings.Contains(gotPrompt, "Per-shot script") {
+			t.Errorf("gotURI=%q gotPrompt=%q", gotURI, gotPrompt)
+		}
+		if gotVM == nil || gotVM.StartOffset != 0 || gotVM.EndOffset != 0 || gotVM.FPS == nil || *gotVM.FPS != 4.0 {
+			t.Errorf("VideoMetadata = %+v, want zero offsets and FPS=4.0", gotVM)
+		}
+		if !strings.Contains(compact, "Per-shot script") || desc == nil || desc.TimeOriginMs != 0 || len(desc.Shots) != 1 || desc.Shots[0].Description != "Per-shot desc" {
+			t.Errorf("compact=%s desc=%+v", compact, desc)
+		}
+		mt := desc.Shots[0].MissedTransitions
+		if len(mt) != 1 || mt[0].MediaMs != 1500 || mt[0].OffsetS != 1.5 {
+			t.Errorf("missed_transitions = %+v, want MediaMs=1500 OffsetS=1.5", mt)
+		}
+	})
+
+	t.Run("video_per_shot mode returns error when context is cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		compact, desc, err := runSegmentShotDescription(ctx, segmentShotModeConfig{
+			seq:        1,
+			basePrompt: "BASE",
+			segShots: &SegmentShots{
+				Sequence: 1,
+				Shots:    []Shot{{Index: 1, StartMs: 1000, EndMs: 3000}},
+			},
+			shotsCfg: cloud.Shots{DescribeMode: "video_per_shot"},
+			makeShotClip: func(_ context.Context, name string, startMs, _ int64) (shotClip, error) {
+				return shotClip{URI: "gs://b/" + name + ".mp4", OriginMs: startMs}, nil
+			},
+			generateVideo: func(string, bool) (string, error) {
+				cancel()
+				return `{"sequence":1,"start":"00:00:01","end":"00:00:03","script":"OK"}`, nil
+			},
+			generateSingleShot: func([]*genai.Part) (string, error) {
+				t.Fatal("should not call generateSingleShot after cancel")
+				return "", nil
+			},
+		})
+		if !errors.Is(err, context.Canceled) || compact != "" || desc != nil {
+			t.Errorf("got (%q, %v, %v), want (\"\", nil, Canceled)", compact, desc, err)
 		}
 	})
 

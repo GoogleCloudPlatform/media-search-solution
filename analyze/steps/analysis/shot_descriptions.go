@@ -41,8 +41,12 @@ import (
 )
 
 const (
-	describeModeFrames = "frames"
-	describeModeVideo  = "video"
+	describeModeFrames       = "frames"
+	describeModeVideo        = "video"
+	describeModeVideoPerShot = "video_per_shot"
+
+	describeEscalationOff     = "off"
+	describeEscalationFlagged = "flagged"
 
 	defaultDescribeChunkSize = 10
 	maxChunkScriptRunes      = 6000
@@ -111,22 +115,54 @@ func shotDescribeEnabled(c *cloud.Config) bool {
 	return shotListEnabled(c) && c.Shots.Describe
 }
 
+// singleShotClipsEnabled reports whether the current shot-description settings
+// can create temporary per-shot clips under _derived/clips/<file>/ (flagged
+// escalation in frames mode, or experimental video_per_shot mode).
+func singleShotClipsEnabled(c *cloud.Config) bool {
+	if !shotDescribeEnabled(c) {
+		return false
+	}
+	mode, err := normalizeDescribeMode(c.Shots.DescribeMode)
+	if err != nil {
+		return false
+	}
+	if mode == describeModeVideoPerShot {
+		return true
+	}
+	esc, err := normalizeDescribeEscalation(c.Shots.DescribeEscalation)
+	return err == nil && mode == describeModeFrames && esc == describeEscalationFlagged
+}
+
 func normalizeDescribeMode(mode string) (string, error) {
 	if mode == "" {
 		return describeModeFrames, nil
 	}
 	switch mode {
-	case describeModeFrames, describeModeVideo:
+	case describeModeFrames, describeModeVideo, describeModeVideoPerShot:
 		return mode, nil
 	default:
-		return "", fmt.Errorf("invalid shots.describe_mode %q: must be %q or %q",
-			mode, describeModeFrames, describeModeVideo)
+		return "", fmt.Errorf("invalid shots.describe_mode %q: must be %q, %q, or %q",
+			mode, describeModeFrames, describeModeVideo, describeModeVideoPerShot)
+	}
+}
+
+func normalizeDescribeEscalation(mode string) (string, error) {
+	if mode == "" {
+		return describeEscalationOff, nil
+	}
+	switch mode {
+	case describeEscalationOff, describeEscalationFlagged:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("invalid shots.describe_escalation %q: must be %q or %q",
+			mode, describeEscalationOff, describeEscalationFlagged)
 	}
 }
 
 type resolvedShotDescribeConfig struct {
 	mode            string
 	framesMode      string
+	escalation      string
 	mediaResolution genai.MediaResolution
 	thinkingLevel   genai.ThinkingLevel
 }
@@ -137,6 +173,10 @@ func validateShotDescribeConfig(shotsCfg cloud.Shots) (resolvedShotDescribeConfi
 		return resolvedShotDescribeConfig{}, err
 	}
 	framesMode, err := normalizeDescribeFrames(shotsCfg.DescribeFrames)
+	if err != nil {
+		return resolvedShotDescribeConfig{}, err
+	}
+	escalation, err := normalizeDescribeEscalation(shotsCfg.DescribeEscalation)
 	if err != nil {
 		return resolvedShotDescribeConfig{}, err
 	}
@@ -151,6 +191,7 @@ func validateShotDescribeConfig(shotsCfg cloud.Shots) (resolvedShotDescribeConfi
 	return resolvedShotDescribeConfig{
 		mode:            mode,
 		framesMode:      framesMode,
+		escalation:      escalation,
 		mediaResolution: mediaRes,
 		thinkingLevel:   thinkingLevel,
 	}, nil
@@ -206,11 +247,15 @@ func shotDescriptionsObject(cfg *common.BasicRunConfig, sequence int) string {
 
 // shotDescStats counts per-segment shot-description outcomes. Safe for concurrent use.
 type shotDescStats struct {
-	described       atomic.Int64
-	retried         atomic.Int64
-	mismatch        atomic.Int64
-	rejectedGrammar atomic.Int64
-	writeErr        atomic.Int64
+	described         atomic.Int64
+	retried           atomic.Int64
+	mismatch          atomic.Int64
+	rejectedGrammar   atomic.Int64
+	writeErr          atomic.Int64
+	escalated         atomic.Int64
+	escalationErr     atomic.Int64
+	shotErr           atomic.Int64
+	collapsedInterval atomic.Int64
 }
 
 func (s *shotDescStats) incDescribed() {
@@ -243,9 +288,40 @@ func (s *shotDescStats) incWriteErr() {
 	}
 }
 
+func (s *shotDescStats) incEscalated() {
+	if s != nil {
+		s.escalated.Add(1)
+	}
+}
+
+func (s *shotDescStats) incEscalationErr() {
+	if s != nil {
+		s.escalationErr.Add(1)
+	}
+}
+
+func (s *shotDescStats) incShotErr() {
+	if s != nil {
+		s.shotErr.Add(1)
+	}
+}
+
+func (s *shotDescStats) incCollapsedInterval() {
+	if s != nil {
+		s.collapsedInterval.Add(1)
+	}
+}
+
 func (s *shotDescStats) String() string {
-	return fmt.Sprintf("%d described, %d retried, %d mismatched (dropped), %d grammar values rejected, %d write errors",
-		s.described.Load(), s.retried.Load(), s.mismatch.Load(), s.rejectedGrammar.Load(), s.writeErr.Load())
+	out := fmt.Sprintf("%d described, %d retried, %d mismatched (dropped), %d grammar values rejected, %d write errors, %d escalated, %d escalation errors",
+		s.described.Load(), s.retried.Load(), s.mismatch.Load(), s.rejectedGrammar.Load(), s.writeErr.Load(), s.escalated.Load(), s.escalationErr.Load())
+	if n := s.shotErr.Load(); n > 0 {
+		out += fmt.Sprintf(", %d shot errors", n)
+	}
+	if n := s.collapsedInterval.Load(); n > 0 {
+		out += fmt.Sprintf(", %d collapsed intervals", n)
+	}
+	return out
 }
 
 // loadSegmentShots reads _derived/shots/<input_file>.json and maps each segment
@@ -467,24 +543,30 @@ type shotDescribeOptions struct {
 }
 
 type segmentShotModeConfig struct {
-	seq              int
-	startLabel       string
-	endLabel         string
-	originMs         int64
-	basePrompt       string
-	segShots         *SegmentShots
-	utts             []Utterance
-	shotsCfg         cloud.Shots
-	stats            *shotDescStats
-	generateVideo    func(prompt string, withShotsSchema bool) (string, error)
-	resolveMediaPath func() (string, error)
-	extractFrame     frameExtractor
-	generateChunk    func(parts []*genai.Part) (string, error)
+	seq                 int
+	startLabel          string
+	endLabel            string
+	originMs            int64
+	videoURI            string
+	videoOriginMs       int64
+	videoMaxEndOffsetMs int64
+	basePrompt          string
+	segShots            *SegmentShots
+	utts                []Utterance
+	shotsCfg            cloud.Shots
+	stats               *shotDescStats
+	makeShotClip        shotClipMaker
+	videoSem            chan struct{}
+	generateVideo       func(prompt string, withShotsSchema bool) (string, error)
+	resolveMediaPath    func() (string, error)
+	extractFrame        frameExtractor
+	generateChunk       func(parts []*genai.Part) (string, error)
+	generateSingleShot  func(parts []*genai.Part) (string, error)
 }
 
 // runSegmentShotDescription dispatches shot description generation according to
-// shots.describe_mode ("frames" by default, or "video" for the legacy
-// single-call prompt).
+// shots.describe_mode ("frames" by default, "video" for the legacy single-call
+// prompt, or "video_per_shot" for one short video+audio call per shot).
 func runSegmentShotDescription(ctx context.Context, cfg segmentShotModeConfig) (string, *SegmentShotDescriptions, error) {
 	resolved, err := validateShotDescribeConfig(cfg.shotsCfg)
 	if err != nil {
@@ -515,6 +597,26 @@ func runSegmentShotDescription(ctx context.Context, cfg segmentShotModeConfig) (
 		if jerr2 := json.Unmarshal([]byte(compact), &seg); jerr2 != nil {
 			return "", nil, fmt.Errorf("parse segment %d response: %w", cfg.seq, jerr2)
 		}
+	}
+	if resolved.mode == describeModeVideoPerShot {
+		desc, err := describeSegmentShotsVideoPerShot(ctx, cfg.segShots.Shots, videoPerShotOptions{
+			seq:                 cfg.seq,
+			videoURI:            cfg.videoURI,
+			videoOriginMs:       cfg.videoOriginMs,
+			videoMaxEndOffsetMs: cfg.videoMaxEndOffsetMs,
+			segmentScript:       seg.Script,
+			utts:                cfg.utts,
+			fps:                 cfg.shotsCfg.DescribeVideoFPS,
+			concurrency:         cfg.shotsCfg.DescribeConcurrency,
+			makeShotClip:        cfg.makeShotClip,
+			videoSem:            cfg.videoSem,
+			stats:               cfg.stats,
+			generate:            cfg.generateSingleShot,
+		})
+		if err != nil {
+			return "", nil, err
+		}
+		return compact, desc, nil
 	}
 	localPath, err := cfg.resolveMediaPath()
 	if err != nil {

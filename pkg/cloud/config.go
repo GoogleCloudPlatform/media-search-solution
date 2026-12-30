@@ -185,7 +185,9 @@ type Shots struct {
 	Describe bool `toml:"describe"`
 	// DescribeMode selects how shots are described when Describe is true:
 	// "frames" (default when empty; decoupled segment summary followed by
-	// frame-anchored shot chunks) or "video" (legacy single-call video prompt).
+	// frame-anchored shot chunks), "video" (legacy single-call whole-segment
+	// prompt), or "video_per_shot" (experimental, for benchmarking: one short
+	// re-encoded video+audio clip per shot at describe_video_fps).
 	DescribeMode string `toml:"describe_mode"`
 	// DescribeFrames selects how many frames are sampled per shot in "frames"
 	// mode: "adaptive" (default when empty), "tri" (first, middle, last), or
@@ -211,6 +213,25 @@ type Shots struct {
 	// in media and segment responses. Defaults to false (omitted from API
 	// responses unless explicitly enabled).
 	ExposeInferredNames bool `toml:"expose_inferred_names"`
+	// DescribeEscalation controls optional follow-up escalation of flagged
+	// shots: "off" (default when empty) or "flagged".
+	DescribeEscalation string `toml:"describe_escalation"`
+	// DescribeEscalationMaxPerSegment caps the number of flagged shots
+	// escalated to a single-shot video request per segment. Defaults to 5 when <= 0.
+	DescribeEscalationMaxPerSegment int `toml:"describe_escalation_max_per_segment"`
+	// DescribeVideoFPS sets VideoMetadata.FPS for single-shot video requests
+	// (both flagged escalation and experimental "video_per_shot" mode; defaults
+	// to 4.0 when <= 0 and clamped to 24.0).
+	DescribeVideoFPS float64 `toml:"describe_video_fps"`
+	// DescribeConcurrency sets the number of concurrent per-shot calls per
+	// segment in experimental "video_per_shot" mode. Values <= 1 run
+	// sequentially per segment so each shot receives the previous shot's 1-line
+	// description for continuity and same_shot_as_previous, while segments still
+	// run concurrently. Values > 1 run a bounded worker pool capped at 4 per
+	// segment (using the Pass 1 segment script snippet only and forcing
+	// same_shot_as_previous to false), subject to a job-wide cap on simultaneous
+	// single-shot video calls across all segment workers.
+	DescribeConcurrency int `toml:"describe_concurrency"`
 	// DropRepeatedFrames has the cut pass also score the frames left after
 	// dropping single repeated frames (24 fps film in 29.97 fps video repeats
 	// one frame in five), and cuts shots on those scores. Unset means true.
