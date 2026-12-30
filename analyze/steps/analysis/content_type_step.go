@@ -60,11 +60,13 @@ func getContentTypLogicFunc(config *common.GenaiStepConfig) func() (string, erro
 			StartOffset:       CONTENT_TYPE_ANALYSIS_START_OFFSET,
 			EndOffset:         CONTENT_TYPE_ANALYSIS_END_OFFSET,
 		}
+		outcome := useClip(config.GenaiRunConfig, generateContentConfig, "content_type",
+			CONTENT_TYPE_ANALYSIS_START_OFFSET*1000, CONTENT_TYPE_ANALYSIS_END_OFFSET*1000, anyLeadIn)
+		defer cleanupClip(&config.GenaiRunConfig.BasicRunConfig, "content_type", outcome)
 
 		out, err := config.GenerateContentWithClippingInterval(generateContentConfig)
-
 		if err != nil {
-			log.Fatal(err)
+			return "", err
 		}
 
 		out = strings.TrimSpace(out)

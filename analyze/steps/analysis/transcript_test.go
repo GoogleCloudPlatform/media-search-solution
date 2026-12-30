@@ -225,17 +225,45 @@ func TestFormatClock(t *testing.T) {
 
 func TestTranscriptPromptBlock(t *testing.T) {
 	u := []Utterance{{StartMs: 61_500, EndMs: 62_000, Speaker: "spk:1", Text: "Hi"}, {StartMs: 119_000, EndMs: 125_000, Text: "Bye"}}
-	got := transcriptPromptBlock(u, 60_000, 120_000, false)
+	got := transcriptPromptBlock(u, 60_000, 60_000, 120_000, false)
 	for _, want := range []string{"[00:01.500-00:02.000] spk:1: Hi", "[00:59.000-01:00.000] spk: Bye", "never end a scene"} {
 		if !strings.Contains(got, want) {
-			t.Errorf("transcriptPromptBlock(..., 60000, 120000, false) = %q, want it to contain %q", got, want)
+			t.Errorf("transcriptPromptBlock(..., 60000, 60000, 120000, false) = %q, want it to contain %q", got, want)
 		}
 	}
-	if got := transcriptPromptBlock(u, 60_000, 120_000, true); !strings.Contains(got, "quote spoken lines") {
+	if got := transcriptPromptBlock(u, 60_000, 60_000, 120_000, true); !strings.Contains(got, "quote spoken lines") {
 		t.Errorf("transcriptPromptBlock(..., forSegment=true) = %q, want the segment instruction", got)
 	}
-	if got := transcriptPromptBlock(nil, 0, 10, true); !strings.Contains(got, "no speech detected") {
+	if got := transcriptPromptBlock(nil, 0, 0, 10, true); !strings.Contains(got, "no speech detected") {
 		t.Errorf("transcriptPromptBlock(nil, ...) = %q, want the no-speech marker", got)
+	}
+}
+
+// TestTranscriptPromptBlockTimeOrigin checks transcript times for requests sent
+// as clips, whose model times count from the clip's keyframe K.
+func TestTranscriptPromptBlockTimeOrigin(t *testing.T) {
+	u := []Utterance{
+		{StartMs: 236_000, EndMs: 237_000, Text: "before"},
+		{StartMs: 237_500, EndMs: 238_500, Text: "across"},
+		{StartMs: 250_000, EndMs: 251_500, Text: "inside"},
+	}
+	// A window [240 s, 540 s) sent as a clip from K = 236.5 s: the speech from K, timed from K.
+	got := transcriptPromptBlock(u, 236_500, 236_500, 540_000, false)
+	for _, want := range []string{"[00:00.000-00:00.500] spk: before", "[00:01.000-00:02.000] spk: across", "[00:13.500-00:15.000] spk: inside"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("window from K: transcriptPromptBlock(...) = %q, want it to contain %q", got, want)
+		}
+	}
+	// A segment [238 s, 260 s) sent as a clip from K = 237.2 s (0.8 s lead-in):
+	// only the segment's speech, timed from K.
+	got = transcriptPromptBlock(u, 237_200, 238_000, 260_000, true)
+	for _, want := range []string{"[00:00.300-00:01.300] spk: across", "[00:12.800-00:14.300] spk: inside"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("segment from K: transcriptPromptBlock(...) = %q, want it to contain %q", got, want)
+		}
+	}
+	if strings.Contains(got, "before") {
+		t.Errorf("segment from K: transcriptPromptBlock(...) = %q, want no speech from before the segment start", got)
 	}
 }
 

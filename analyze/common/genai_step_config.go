@@ -51,7 +51,17 @@ type GenerateContentConfig struct {
 	// EndOffsetMs > 0, for frame-accurate clipping intervals.
 	StartOffsetMs int64
 	EndOffsetMs   int64
-	Schema        *genai.Schema
+	// FileURI is the video the clipping interval refers to. Empty means the
+	// analyzed media file; a clip cut from it sets its own URI, and the offsets
+	// are then relative to the start of the clip.
+	FileURI string
+	// TimeOriginMs is the media time that the model's timestamps count from in
+	// this request: the start of the clipping interval inside the analyzed
+	// media, or the clip's first frame for a clip sent from its start. It isn't
+	// sent; callers use it to convert times between the prompt, the response
+	// and the media.
+	TimeOriginMs int64
+	Schema       *genai.Schema
 }
 
 // clipInterval returns the clipping interval of the request.
@@ -81,14 +91,6 @@ func NewGenaiStepConfig(stepKey string, genaiRunConfig *GenaiRunConfig, stepLogi
 
 func getContentCacheMetaDataKey(modelName string, systemInstructionCacheId string) string {
 	return fmt.Sprintf("%s_%s_%s", "ims_genai_cache", modelName, systemInstructionCacheId)
-}
-
-func getContentCacheMetaDataKeyWithChunk(modelName string, systemInstructionCacheId string, start time.Duration, end time.Duration) string {
-	if start%time.Second == 0 && end%time.Second == 0 {
-		// Whole seconds keep the key format of earlier releases.
-		return fmt.Sprintf("%s_%s_%s_%d_%d", "ims_genai_cache", modelName, systemInstructionCacheId, int(start.Seconds()), int(end.Seconds()))
-	}
-	return fmt.Sprintf("%s_%s_%s_%dms_%dms", "ims_genai_cache", modelName, systemInstructionCacheId, start.Milliseconds(), end.Milliseconds())
 }
 
 func getSystemInstructionCacheId(systemInstruction *genai.Content) string {
@@ -144,40 +146,6 @@ func (config *GenaiStepConfig) persistGenaiContentCache(cachedContent *genai.Cac
 		}); err != nil {
 		return
 	}
-}
-
-func (config *GenaiStepConfig) getGenaiContentCacheWithChunk(modelName string, systemInstruction *genai.Content, startOffset time.Duration, endOffset time.Duration) (*genai.CachedContent, error) {
-	systemInstructionCacheId := getSystemInstructionCacheId(systemInstruction)
-	cacheMetaDataKey := getContentCacheMetaDataKeyWithChunk(modelName, systemInstructionCacheId, startOffset, endOffset)
-	cachedContent := config.loadGenaiContentCacheFromMetadata(cacheMetaDataKey)
-	if cachedContent != nil {
-		return cachedContent, nil
-	}
-
-	contents := []*genai.Content{
-		{Parts: []*genai.Part{
-			{
-				FileData: &genai.FileData{
-					FileURI:  config.GenaiRunConfig.GetInputFileGCSURI(),
-					MIMEType: GENAI_INPUT_FILE_TYPE,
-				},
-				VideoMetadata: &genai.VideoMetadata{
-					StartOffset: startOffset,
-					EndOffset:   endOffset,
-				},
-			},
-		},
-			Role: genai.RoleUser},
-	}
-
-	genaiContentCache, err := config.createGenaiContentCache(modelName, contents, systemInstruction)
-	if err != nil {
-		return nil, err
-	}
-
-	config.persistGenaiContentCache(genaiContentCache, cacheMetaDataKey)
-
-	return genaiContentCache, nil
 }
 
 func (config *GenaiStepConfig) getGenaiContentCache(modelName string, systemInstruction *genai.Content) (*genai.CachedContent, error) {
@@ -245,40 +213,18 @@ func (config *GenaiStepConfig) GenerateContent(generateContentConfig *GenerateCo
 		generateContentConfig.Schema)
 
 }
+
+// GenerateContentWithClippingInterval calls the model on part of a video: the
+// clipping interval inside generateContentConfig.FileURI (a clip cut from the
+// analyzed media) or, when FileURI is empty, inside the analyzed media file.
+// It doesn't create a context cache: each interval is requested once, so a
+// cache would only add a request and storage charges.
 func (config *GenaiStepConfig) GenerateContentWithClippingInterval(generateContentConfig *GenerateContentConfig) (string, error) {
-	contents := []*genai.Content{
-		{Parts: []*genai.Part{
-			genai.NewPartFromText(generateContentConfig.Prompt),
-		},
-			Role: genai.RoleUser},
+	fileURI := generateContentConfig.FileURI
+	if fileURI == "" {
+		fileURI = config.GenaiRunConfig.GetInputFileGCSURI()
 	}
-
 	startOffset, endOffset := generateContentConfig.clipInterval()
-	genaiContentCache, _ := config.getGenaiContentCacheWithChunk(
-		generateContentConfig.ModelName,
-		genai.NewContentFromText(generateContentConfig.SystemInstruction, genai.RoleUser),
-		startOffset,
-		endOffset)
-
-	var contentCacheName string
-	var systemInstruction string
-	if genaiContentCache != nil {
-		contentCacheName = genaiContentCache.Name
-		systemInstruction = ""
-	} else {
-		contents[0].Parts = append(contents[0].Parts, &genai.Part{
-			FileData: &genai.FileData{
-				FileURI:  config.GenaiRunConfig.GetInputFileGCSURI(),
-				MIMEType: GENAI_INPUT_FILE_TYPE,
-			},
-			VideoMetadata: &genai.VideoMetadata{
-				StartOffset: startOffset,
-				EndOffset:   endOffset,
-			},
-		})
-		contentCacheName = ""
-		systemInstruction = generateContentConfig.SystemInstruction
-	}
 
 	return cloud.GenerateMultiModalResponse(
 		config.BasicRunConfig.Ctx,
@@ -286,8 +232,22 @@ func (config *GenaiStepConfig) GenerateContentWithClippingInterval(generateConte
 		config.Counters.OutputCounter,
 		config.Counters.RetryCounter,
 		config.GenaiRunConfig.AgentModels[generateContentConfig.ModelName],
-		systemInstruction,
-		contentCacheName,
-		contents,
+		generateContentConfig.SystemInstruction,
+		"", // no context cache
+		clippedContents(generateContentConfig.Prompt, fileURI, startOffset, endOffset),
 		generateContentConfig.Schema)
+}
+
+// clippedContents is the request for a prompt about [start, end] of the video at fileURI.
+func clippedContents(prompt, fileURI string, start, end time.Duration) []*genai.Content {
+	return []*genai.Content{{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{
+			genai.NewPartFromText(prompt),
+			{
+				FileData:      &genai.FileData{FileURI: fileURI, MIMEType: GENAI_INPUT_FILE_TYPE},
+				VideoMetadata: &genai.VideoMetadata{StartOffset: start, EndOffset: end},
+			},
+		},
+	}}
 }

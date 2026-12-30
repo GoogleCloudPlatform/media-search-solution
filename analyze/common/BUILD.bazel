@@ -45,4 +45,5 @@ go_test(
         "genai_step_config_test.go",
     ],
     embed = [":common"],
+    deps = ["@org_golang_google_genai//:genai"],
 )
