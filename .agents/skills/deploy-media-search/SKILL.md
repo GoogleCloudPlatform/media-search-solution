@@ -32,16 +32,20 @@ and sections 5–7) rather than copying it.
   `monitoring.googleapis.com` and `cloudtrace.googleapis.com`.
 - **Configured models:** Read the active model IDs from `configs/.env.toml` (and, on an existing deployment,
   `gs://<config_bucket>/.env.toml`) under `[transcription]`, `[agent_models.*]` and `[embedding_models.*]`. Do not
-  assume or hard-code model versions. `pkg/cloud/state.go` calls Vertex AI on the `global` location (not `var.region` or
-  `[application].location`); confirm each configured model is available on `global` in the target project before
-  deploying.
+  assume or hard-code model versions. `NewCloudServiceClients` in `pkg/cloud/state.go` calls Vertex AI on the `global`
+  location (not `var.region` or `[application].location`); confirm each configured model is available on `global` in the
+  target project before deploying.
 - **Fixed locations to note upfront:** `build/terraform/modules/bigquery/main.tf` sets the `media_ds` dataset location
   to `US` regardless of `var.region`, and `pkg/cloud/state.go` calls Vertex AI on `global`.
-- **Cloud Build machine size:** Neither `build/terraform/main.tf` (lines 112–157) nor `cloudbuild.yaml` sets a machine
-  type, so Terraform submits all three Bazel-based Docker builds on the default `e2-standard-2` (2 vCPUs) workers,
-  where compiling protobuf and Go dependencies from scratch takes roughly 18–31 minutes per image. When running manual
-  `gcloud builds submit` calls, pass `--machine-type=e2-highcpu-8` (about 2–3× faster at roughly the same cost per
-  build; free-tier build minutes apply only to `e2-standard-2`). See `references/troubleshooting.md`.
+- **Config editing rule:** Always edit `configs/.env.toml` locally, then upload it. Never edit only in `config_bucket`,
+  because `build/terraform/main.tf` manages `.env.toml` as `google_storage_bucket_object.configuration_env_file` and the
+  next `terraform apply` overwrites the bucket from the local file.
+- **Cloud Build machine size:** Neither `gcloud_build_app`, `proxy_generator_container` and `media_analysis_container`
+  in `build/terraform/main.tf` nor `cloudbuild.yaml` sets a machine type, so Terraform submits all three Bazel-based
+  Docker builds on the default `e2-standard-2` (2 vCPUs) workers, where compiling protobuf and Go dependencies from
+  scratch takes roughly 18–31 minutes per image. When running manual `gcloud builds submit` calls, pass
+  `--machine-type=e2-highcpu-8` (about 2–3× faster at roughly the same cost per build; free-tier build minutes apply
+  only to `e2-standard-2`). See `references/troubleshooting.md`.
 
 ## Fresh deployment
 
@@ -117,18 +121,22 @@ Run every repository command from the repository root.
    scripts/deploy_media_search.sh
    ```
 
-   Warn the operator before running it: the script **deletes and recreates** any existing `media-search` Cloud Run
-   service, re-uploads local `configs/.env.toml` and `configs/.env.local.toml`, enables IAP on Cloud Run (Preview; see
-   `README.md` for the load-balancer alternative), and prompts interactively via `/dev/tty` for IAP and bucket IAM
-   bindings (each loop adds at most one `user` or `domain`, or `quit` to skip). Note that IAP permission changes can
-   take up to 7 minutes to propagate.
+   Warn the operator before running it: the script **deletes and recreates** any existing Cloud Run service
+   (`cloud_run_service_name`), re-uploads local `configs/.env.toml` and `configs/.env.local.toml`, enables IAP on Cloud
+   Run (Preview; see `README.md` for the load-balancer alternative), and prompts interactively via `/dev/tty` for IAP and
+   bucket IAM bindings (each loop adds at most one `user` or `domain`, or `quit` to skip). Note that IAP permission
+   changes can take up to 7 minutes to propagate.
 
 8. **Record deployed versions.** Save the Terraform outputs, the Cloud Run service URL and active revision, and the
-   Artifact Registry digests (`@sha256:...`) for all three images (`media-search`, `proxy-generator`, `media-analysis`)
-   under `${REGION}-docker.pkg.dev/${PROJECT}/media-search-repo/`.
+   Artifact Registry digests (`@sha256:...`) for all three images (`$SERVICE`, `proxy-generator`, `media-analysis`)
+   under `${REGION}-docker.pkg.dev/${PROJECT}/media-search-repo/`:
 
    ```bash
-   for img in media-search proxy-generator media-analysis; do
+   PROJECT="${PROJECT:-$(terraform -chdir=build/terraform output -raw project_id)}"
+   REGION="${REGION:-$(terraform -chdir=build/terraform output -raw cloud_run_region 2>/dev/null || echo us-central1)}"
+   SERVICE="${SERVICE:-$(terraform -chdir=build/terraform output -raw cloud_run_service_name 2>/dev/null || echo media-search)}"
+
+   for img in "$SERVICE" proxy-generator media-analysis; do
      echo "$img $(gcloud artifacts docker images describe \
        "${REGION}-docker.pkg.dev/${PROJECT}/media-search-repo/${img}:latest" \
        --project="$PROJECT" --format='value(image_summary.digest)')"
@@ -140,15 +148,21 @@ Run every repository command from the repository root.
 ## Upgrading an existing deployment
 
 1. **Read release notes and snapshot current state.** Check `CHANGELOG.md` and `README.md` section 7 for the target
-   release. Record the current image digests, the active `media-search` revision, the current env vars on
-   `media-analysis-job` (`GCP_CONFIG_PREFIX`, `TASK_MAX_RETRIES`) and `generate-proxy-job` (`OUTPUT_FOLDER`), and
-   `media-search` (`GCP_CONFIG_PREFIX`). Download a local backup of `gs://<config_bucket>/.env.toml` (outside the repo)
-   and diff it against `configs/.env.toml`.
+   release. Resolve `PROJECT`, `REGION` and `SERVICE` from Terraform outputs (`cloud_run_region`,
+   `cloud_run_service_name`). Record the current image digests, the active `$SERVICE` revision, the current env vars on
+   `media-analysis-job` (`GCP_CONFIG_PREFIX`, `TASK_MAX_RETRIES`), `generate-proxy-job` (`OUTPUT_FOLDER`), and
+   `$SERVICE` (`GCP_CONFIG_PREFIX`). Download a local backup of `gs://<config_bucket>/.env.toml` (outside the repo) and
+   diff it against `configs/.env.toml`.
 
 2. **Plan and apply Terraform first.** Always apply infrastructure changes **before** pointing `media-analysis-job` at a
    newer image: an updated analysis image cannot write to a `media` table missing new columns (adding nullable columns
-   does not alter existing rows), and `analyze-workflow` must keep the `^_derived/` skip rule and updated job retry/timeout
-   settings (`max_retries = 3`, `TASK_MAX_RETRIES`, `timeout = 10800s`).
+   does not alter existing rows), and `analyze-workflow` must keep the `^_derived/` skip rule and updated job
+   retry/timeout settings (`max_retries = 3`, `TASK_MAX_RETRIES`, `timeout = 10800s`).
+
+   When #49, #52, #54–#60 merge, run `terraform apply` before updating images. Those PRs add BigQuery tables and columns
+   (`segments.shots`, `shot_embeddings`, per-shot transcript fields, the `ontology` dataset, `asset_profile.run_id`, the
+   `asset_concepts` view) and a `_derived/clips/` lifecycle rule. All of it is additive, so rolling images back
+   afterwards is safe.
 
    Run `terraform -chdir=build/terraform plan -out=/tmp/media-search.tfplan`, call out any destroys/replacements and any
    `google_storage_bucket_object` overwrite of `.env.toml` (reconcile live customizations first; `config_bucket` also
@@ -158,11 +172,14 @@ Run every repository command from the repository root.
    so `terraform apply` does **not** rebuild images on source edits alone.
 
 3. **Rebuild changed images with `e2-highcpu-8`.** Ask for explicit approval before starting builds, and rebuild only
-   the images whose code changed. Read `PROJECT` and `REGION` from `terraform -chdir=build/terraform output` (or the
-   environment), and reuse the Terraform-managed Cloud Build service account (`cloud-build@${PROJECT}.iam.gserviceaccount.com`)
-   and `--default-buckets-behavior=regional-user-owned-bucket`:
+   the images whose code changed. Read `PROJECT`, `REGION` and `SERVICE` from `terraform -chdir=build/terraform output`
+   (or the environment), and reuse the Terraform-managed Cloud Build service account
+   (`cloud-build@${PROJECT}.iam.gserviceaccount.com`) and `--default-buckets-behavior=regional-user-owned-bucket`:
 
    ```bash
+   PROJECT="${PROJECT:-$(terraform -chdir=build/terraform output -raw project_id)}"
+   REGION="${REGION:-$(terraform -chdir=build/terraform output -raw cloud_run_region 2>/dev/null || echo us-central1)}"
+   SERVICE="${SERVICE:-$(terraform -chdir=build/terraform output -raw cloud_run_service_name 2>/dev/null || echo media-search)}"
    CB_SA="projects/${PROJECT}/serviceAccounts/cloud-build@${PROJECT}.iam.gserviceaccount.com"
 
    # Analysis job (analyze/steps/analysis/Dockerfile)
@@ -189,7 +206,7 @@ Run every repository command from the repository root.
      --machine-type=e2-highcpu-8 \
      --default-buckets-behavior=regional-user-owned-bucket \
      --service-account="$CB_SA" \
-     --tag="${REGION}-docker.pkg.dev/${PROJECT}/media-search-repo/media-search"
+     --tag="${REGION}-docker.pkg.dev/${PROJECT}/media-search-repo/${SERVICE}"
    ```
 
    Resolve and record the pushed `@sha256:...` digest for each rebuilt image using
@@ -207,30 +224,32 @@ Run every repository command from the repository root.
    gcloud run jobs update generate-proxy-job \
      --project="$PROJECT" --region="$REGION" --image="${REPO}/proxy-generator@${PROXY_DIGEST}"
 
-   gcloud run services update media-search \
-     --project="$PROJECT" --region="$REGION" --image="${REPO}/media-search@${APP_DIGEST}"
+   gcloud run services update "$SERVICE" \
+     --project="$PROJECT" --region="$REGION" --image="${REPO}/${SERVICE}@${APP_DIGEST}"
    ```
 
    Updating `--image` alone keeps existing env vars, mounts, IAP and IAM. If you also need to adjust an env var, use
    `--update-env-vars` — **never** `--set-env-vars` without listing every existing variable, or `GCP_CONFIG_PREFIX`,
    `TASK_MAX_RETRIES` or `OUTPUT_FOLDER` will be dropped.
 
-5. **Upload `.env.toml` (if changed outside Terraform).** After approval:
+5. **Upload `.env.toml` (if changed outside Terraform).** Edit `configs/.env.toml` locally first (never edit only in
+   `config_bucket`, because the next `terraform apply` overwrites the bucket from the local file), then upload after
+   approval:
 
    ```bash
-   CONFIG_BUCKET="$(terraform -chdir=build/terraform output -raw config_bucket)"
+   CONFIG_BUCKET="${CONFIG_BUCKET:-$(terraform -chdir=build/terraform output -raw config_bucket)}"
    gcloud storage cp configs/.env.toml "gs://${CONFIG_BUCKET}/.env.toml" --project="$PROJECT"
    ```
 
    `media-analysis-job` reads `.env.toml` and `.env.local.toml` once at startup, so new executions pick up changes
-   automatically. `media-search` subscribes to `media_config_update_events_subscription` and reloads config and
-   templates, **except** `searchService.ModelName` and `EmbedConfig`, which are read once at startup
-   (`web/apps/api_server/setup.go`); if `[embedding_models.multi-lingual]` changed, also update or restart
-   `media-search`.
+   automatically. `$SERVICE` subscribes to `media_config_update_events_subscription` and reloads config and templates,
+   **except** `searchService.ModelName` and `EmbedConfig`, which are read once at startup (`InitState` in
+   `web/apps/api_server/setup.go`); if `[embedding_models.multi-lingual]` changed, also update or restart `$SERVICE`.
 
-6. **Backfill embeddings if the embedding model or dimensionality changed.** `pkg/services/search.go` filters
-   `VECTOR_SEARCH` by both `model_name` and `dims`, so previously processed media won't appear in search until
-   re-embedded. Check `README.md` section 7 and (after explicit approval) run:
+6. **Backfill embeddings if the embedding model or dimensionality changed.** `QrySequenceKnn` (`pkg/services/queries.go`)
+   and `FindSegments` (`pkg/services/search.go`) filter `VECTOR_SEARCH` by both `model_name` and `dims`, so previously
+   processed media won't appear in search until re-embedded. Check `README.md` section 7 and (after explicit approval)
+   run:
 
    ```bash
    go run ./tools/reembed -project="$PROJECT" -dry-run \
@@ -240,8 +259,7 @@ Run every repository command from the repository root.
    ```
 
    Read `EMBED_MODEL` and `EMBED_DIMS` from `[embedding_models.multi-lingual]` in `configs/.env.toml`. (If the task is
-   evaluating or choosing a new model rather than applying a release upgrade, stop and use the model-management workflow
-   instead.)
+   evaluating or choosing a new model rather than applying a release upgrade, stop and use `manage-models` instead.)
 
 7. **Run the smoke test** (below). Confirm existing BigQuery rows were untouched.
 
@@ -260,8 +278,8 @@ Use the 1-clip `smoke` set from the open reference corpus (`test/corpus/open_cor
    steps.
 
    ```bash
-   HIRES="$(terraform -chdir=build/terraform output -raw high_res_bucket)"
-   LOWRES="$(terraform -chdir=build/terraform output -raw low_res_bucket)"
+   HIRES="${HIRES:-$(terraform -chdir=build/terraform output -raw high_res_bucket)}"
+   LOWRES="${LOWRES:-$(terraform -chdir=build/terraform output -raw low_res_bucket)}"
    OBJ="googlework_short__smoke_$(date -u +%Y%m%d_%H%M%S).mp4"
    gcloud storage cp /tmp/open_corpus_smoke/googlework_short.mp4 "gs://${HIRES}/${OBJ}" --project="$PROJECT"
    ```
@@ -295,20 +313,22 @@ Use the 1-clip `smoke` set from the open reference corpus (`test/corpus/open_cor
 
      ```bash
      bq query --project_id="$PROJECT" --use_legacy_sql=false \
+       --parameter="suffix:STRING:/${OBJ}" \
        "SELECT id, title, category, length_in_seconds, frame_rate, transcript_status, transcript_coverage,
                ARRAY_LENGTH(segments) AS seg_count
         FROM \`${PROJECT}.media_ds.media\`
-        WHERE ENDS_WITH(media_url, '${OBJ}')"
+        WHERE ENDS_WITH(media_url, @suffix)"
 
      bq query --project_id="$PROJECT" --use_legacy_sql=false \
+       --parameter="suffix:STRING:/${OBJ}" \
        "SELECT e.model_name, COUNT(*) AS embed_rows, ARRAY_LENGTH(ANY_VALUE(e.embeddings)) AS dims
         FROM \`${PROJECT}.media_ds.segment_embeddings\` e
         JOIN \`${PROJECT}.media_ds.media\` m ON m.id = e.media_id
-        WHERE ENDS_WITH(m.media_url, '${OBJ}')
+        WHERE ENDS_WITH(m.media_url, @suffix)
         GROUP BY e.model_name"
      ```
 
-   - **Search (`GET /api/v1/media`):** Open the deployed `media-search` URL (or send an IAP-authenticated `GET` to
+   - **Search (`GET /api/v1/media`):** Open the deployed `$SERVICE` URL (or send an IAP-authenticated `GET` to
      `/api/v1/media?s=<term>&count=5` using a distinct word from the smoke clip's title or segment summary) and verify
      the response includes the smoke clip's `id`. If IAP access was just granted, wait up to 7 minutes for propagation.
      If the operator cannot run an authenticated browser or IAP request from this environment, report the search hop as
@@ -336,24 +356,29 @@ Always ask for explicit approval before rolling back.
   ```
 
   Repeat for `generate-proxy-job` if it changed.
-- **Web app (`media-search`):** Route 100% of traffic back to the previous revision (or re-update `--image` to
+- **Web app (`$SERVICE`):** Route 100% of traffic back to the previous revision (or re-update `--image` to
   `${PREV_DIGEST}`):
 
   ```bash
-  gcloud run services update-traffic media-search \
+  SERVICE="${SERVICE:-$(terraform -chdir=build/terraform output -raw cloud_run_service_name 2>/dev/null || echo media-search)}"
+  gcloud run services update-traffic "$SERVICE" \
     --project="$PROJECT" --region="$REGION" --to-revisions="${PREV_REVISION}=100"
   ```
 
 - **Configuration (`.env.toml`):** List object generations in `config_bucket` (versioning is enabled in
-  `build/terraform/modules/config_res/main.tf`) and restore the prior generation (or your local backup):
+  `build/terraform/modules/config_res/main.tf`) and restore the prior generation to **both** the bucket and local
+  `configs/.env.toml` — because `build/terraform/main.tf` re-uploads local `configs/.env.toml` on the next
+  `terraform apply`, which would undo a GCS-only rollback:
 
   ```bash
   gcloud storage ls -a "gs://${CONFIG_BUCKET}/.env.toml" --project="$PROJECT"
   gcloud storage cp "gs://${CONFIG_BUCKET}/.env.toml#<PREV_GENERATION>" \
     "gs://${CONFIG_BUCKET}/.env.toml" --project="$PROJECT"
+  gcloud storage cp "gs://${CONFIG_BUCKET}/.env.toml#<PREV_GENERATION>" \
+    configs/.env.toml --project="$PROJECT"
   ```
 
-  If the embedding model changed, also restart or update `media-search`.
+  If the embedding model changed, also restart or update `$SERVICE`.
 - **Terraform and BigQuery:** Do not run `terraform destroy` to roll back (all three GCS buckets have
   `force_destroy = true`). Revert the Terraform change, run `terraform plan`, inspect carefully and apply only after
   approval. Additive nullable BigQuery columns are safe to leave in place.
@@ -365,24 +390,25 @@ See `references/troubleshooting.md` for full details and fixes. The most common 
 - **Default Cloud Build workers are slow** (`e2-standard-2`); pass `--machine-type=e2-highcpu-8` for manual builds.
 - **Parallel first-run builds can race** to create the regional Cloud Build bucket.
 - **`terraform apply` does not rebuild images** on source changes, and **does overwrite** `.env.toml` and
-  `.env.local.toml` in `config_bucket` with local files.
+  `.env.local.toml` in `config_bucket` with local files (always edit `configs/.env.toml` locally before uploading).
 - **Run `terraform apply` before deploying a new `media-analysis` image** so BigQuery columns, `analyze-workflow`'s
   `^_derived/` skip rule and `TASK_MAX_RETRIES` are in place.
 - **`--set-env-vars` replaces all env vars** on Cloud Run updates; use `--update-env-vars` instead.
-- **`scripts/deploy_media_search.sh` deletes and recreates** `media-search` and prompts interactively via `/dev/tty`.
+- **`scripts/deploy_media_search.sh` deletes and recreates** `$SERVICE` and prompts interactively via `/dev/tty`.
 - **Eventarc IAM propagation** can still fail transiently on the first apply; wait a few minutes and re-run.
-- **Config reload vs restart:** `media-search` caches `searchService.ModelName` and `EmbedConfig` at startup.
+- **Config reload vs restart:** `$SERVICE` caches `searchService.ModelName` and `EmbedConfig` at startup.
 - **Reusing object names skips work** because step state lives in GCS custom metadata.
 
 ## Output
 
 Write a short deployment report covering:
 
-- Project ID, region, BigQuery location (`US`), Vertex AI location (`global`), and deployed release/commit.
+- Project ID, region, service name, BigQuery location (`US`), Vertex AI location (`global`), and deployed
+  release/commit.
 - Preflight findings (including the active model roles read from `.env.toml`).
 - Terraform plan summary (adds, changes, destroys, and whether `.env.toml` was updated) and confirmation of approval.
-- Image digests (before and after on an upgrade) for `media-search`, `proxy-generator` and `media-analysis`, plus the
-  `media-search` URL and revision.
+- Image digests (before and after on an upgrade) for `$SERVICE`, `proxy-generator` and `media-analysis`, plus the
+  `$SERVICE` URL and revision.
 - Smoke-test table with one row per hop (upload, proxy, analysis, `_derived/` skip, BigQuery row/embeddings, search),
   each marked `pass`, `fail` or `not verified`, with the exact execution name, object URI, row counts or query evidence.
 - Any warnings, re-embed status or follow-ups.

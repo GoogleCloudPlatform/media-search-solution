@@ -11,8 +11,9 @@ All three Dockerfiles (`Dockerfile`, `analyze/steps/proxy/Dockerfile`, `analyze/
 `bazel build ... --config=linux` from scratch inside `golang:1.26-bookworm` without a remote cache, compiling protobuf
 and Go dependencies (and the web app frontend for `Dockerfile`).
 
-`build/terraform/main.tf` (lines 112–157) does not pass `--machine-type`, and `cloudbuild.yaml` sets no
-`options.machineType`, so Terraform runs all three builds on the default `e2-standard-2` (2 vCPUs). Typical build times:
+Neither the build modules (`gcloud_build_app`, `proxy_generator_container` and `media_analysis_container`) in
+`build/terraform/main.tf` nor `cloudbuild.yaml` sets a machine type (`options.machineType`), so Terraform runs all three
+builds on the default `e2-standard-2` (2 vCPUs). Typical build times:
 
 - `media-analysis`: ~18 min on `e2-standard-2` vs ~8–9 min on `e2-highcpu-8`
 - `media-search`: ~31 min on `e2-standard-2` vs ~9 min on `e2-highcpu-8`
@@ -108,21 +109,24 @@ Both `terraform apply` (via `google_storage_bucket_object.configuration_env_file
 captures both `gcloud storage objects list --stat` output and `echo $?` and compares the combined string to `0`, so it
 takes the upload branch even when the object already exists.)
 
-`build/terraform/modules/config_res/main.tf` enables object versioning on `config_bucket`. To inspect or recover an
-earlier version:
+Always edit `configs/.env.toml` locally before uploading — never edit only in `config_bucket`, because the next
+`terraform apply` overwrites the bucket from the local file. `build/terraform/modules/config_res/main.tf` enables object
+versioning on `config_bucket`. To inspect or recover an earlier version (to both GCS and local `configs/.env.toml`):
 
 ```bash
 gcloud storage ls -a "gs://${CONFIG_BUCKET}/.env.toml" --project="$PROJECT"
 gcloud storage cp "gs://${CONFIG_BUCKET}/.env.toml#<GENERATION>" \
   "gs://${CONFIG_BUCKET}/.env.toml" --project="$PROJECT"
+gcloud storage cp "gs://${CONFIG_BUCKET}/.env.toml#<GENERATION>" \
+  configs/.env.toml --project="$PROJECT"
 ```
 
 ### Hot reload vs restart
 
-- `media-analysis-job` (`analyze/common/genai_run_config.go`) sets `GCP_RUNTIME=local` when unset and loads `.env.toml`
-  plus `.env.local.toml` once at startup. Every new job execution reads the latest file from the mounted config bucket;
-  running executions keep their starting config.
-- `media-search` (`web/apps/api_server/setup.go` and `listeners.go`) subscribes to
+- `media-analysis-job` (`NewGenaiRunConfig` in `analyze/common/genai_run_config.go`) sets `GCP_RUNTIME=local` when unset
+  and loads `.env.toml` plus `.env.local.toml` once at startup. Every new job execution reads the latest file from the
+  mounted config bucket; running executions keep their starting config.
+- `media-search` (`InitState` in `web/apps/api_server/setup.go` and `SetupListeners` in `listeners.go`) subscribes to
   `media_config_update_events_subscription` (`ConfigTopic`) and reloads config and templates via
   `MediaConfigUpdateCommand` (`pkg/commands/media_config_update.go`). However, it copies `searchService.ModelName` and
   `EmbedConfig` once at startup, so changing `[embedding_models.multi-lingual]` requires updating or restarting the
@@ -130,7 +134,7 @@ gcloud storage cp "gs://${CONFIG_BUCKET}/.env.toml#<GENERATION>" \
 
 ### Key name in `configs/example_.env.local.toml` vs `configs/.env.toml`
 
-`pkg/cloud/config.go` reads `[storage].high_res_input_bucket` (matching the template
+`Storage` in `pkg/cloud/config.go` reads `[storage].high_res_input_bucket` (matching the template
 `configs/example_.env.local.toml`). The base `configs/.env.toml` still contains a blank `hires_input_bucket` key that is
 ignored; rely on the Terraform-generated `.env.local.toml` (or set `high_res_input_bucket` explicitly).
 
@@ -143,17 +147,17 @@ When updating a Cloud Run job or service with `gcloud run jobs update` or `gclou
 
 - `media-analysis-job` requires `GCP_CONFIG_PREFIX=/mnt/<config_bucket>` and `TASK_MAX_RETRIES=3`.
 - `generate-proxy-job` requires `OUTPUT_FOLDER=<low_res_bucket>`.
-- `media-search` requires `GCP_CONFIG_PREFIX=/mnt/<config_bucket>`.
+- `media-search` (`cloud_run_service_name`) requires `GCP_CONFIG_PREFIX=/mnt/<config_bucket>`.
 
 Updating only `--image` preserves existing env vars. When adding or changing an env var, use `--update-env-vars`.
 
 ### `scripts/deploy_media_search.sh` on an existing deployment
 
-On re-run, `scripts/deploy_media_search.sh` calls `gcloud run services delete media-search --quiet` before deploying
-(causing downtime), re-uploads local `.env.toml` and `.env.local.toml`, and reads IAP and Storage IAM bindings
+On re-run, `scripts/deploy_media_search.sh` calls `gcloud run services delete "$CLOUD_RUN_SERVICE_NAME" --quiet` before
+deploying (causing downtime), re-uploads local `.env.toml` and `.env.local.toml`, and reads IAP and Storage IAM bindings
 interactively from `/dev/tty`. Each `while true` loop breaks after adding a **single** `user` or `domain` (enter `quit`
-to skip). For routine upgrades, use `gcloud run services update --image=...` in place instead, and grant extra IAP or
-bucket members directly with `gcloud beta iap web add-iam-policy-binding` or
+to skip). For routine upgrades, use `gcloud run services update "$SERVICE" --image=...` in place instead, and grant
+extra IAP or bucket members directly with `gcloud beta iap web add-iam-policy-binding` or
 `gcloud storage buckets add-iam-policy-binding`.
 
 ### IAP propagation and Preview status
@@ -175,30 +179,32 @@ bucket members directly with `gcloud beta iap web add-iam-policy-binding` or
 
 - `build/terraform/modules/bigquery/main.tf` hard-codes `location = "US"` on `media_ds` even though `var.region` is
   passed to the module.
-- `pkg/cloud/state.go` hard-codes `Location: "global"` for the Vertex AI client (not `var.region` or
-  `[application].location`). Confirm every model configured in `configs/.env.toml` is served on `global` (in particular,
-  the transcription model is served on `global`, `us` and `eu`, not `us-central1`). If a project returns HTTP 404 for a
-  model, verify availability in `global` before re-deploying.
+- `NewCloudServiceClients` in `pkg/cloud/state.go` hard-codes `Location: "global"` for the Vertex AI client (not
+  `var.region` or `[application].location`). Confirm every model configured in `configs/.env.toml` is served on `global`
+  (in particular, the transcription model is served on `global`, `us` and `eu`, not `us-central1`). If a project returns
+  HTTP 404 for a model, verify availability in `global` before re-deploying.
 
 ### Embedding-model changes hide older media
 
-`pkg/services/search.go` restricts `VECTOR_SEARCH` to rows matching both the configured `model_name` and `dims`. After
-an upgrade that changes `[embedding_models.multi-lingual]`, search returns no results for previously processed media
-until you run `tools/reembed` (idempotent; leaves existing rows intact). Pass `-model` and `-output-dimensionality`
-matching `configs/.env.toml`.
+`QrySequenceKnn` (`pkg/services/queries.go`) and `FindSegments` (`pkg/services/search.go`) restrict `VECTOR_SEARCH` to
+rows matching both the configured `model_name` and `dims`. After an upgrade that changes
+`[embedding_models.multi-lingual]`, search returns no results for previously processed media until you run
+`tools/reembed` (idempotent; leaves existing rows intact). Pass `-model` and `-output-dimensionality` matching
+`configs/.env.toml`.
 
 ## Smoke test and cleanup
 
 ### Checking proxy width and faststart (`moov` before `mdat`)
 
-`analyze/steps/proxy/generate_proxy.go` scales with `scale=w=trunc(min(iw\,740)/2)*2:h=-2` (never upscaling narrower
-sources) and writes `-movflags +faststart` so the MP4 index (`moov`) sits at the start of the file. After downloading
-the smoke proxy to `/tmp/smoke_proxy.mp4`, you can verify both:
+`DefaultArgsStringTemplate` in `analyze/steps/proxy/generate_proxy.go` scales with
+`scale=w=trunc(min(iw\,740)/2)*2:h=-2` (never upscaling narrower sources) and writes `-movflags +faststart` so the MP4
+index (`moov`) sits at the start of the file. After downloading the smoke proxy to `/tmp/smoke_proxy.mp4`, you can
+verify both:
 
 ```bash
 ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 /tmp/smoke_proxy.mp4
-python3 - <<'EOF'
-import struct
+python3 -B - <<'EOF'
+import struct, sys
 with open('/tmp/smoke_proxy.mp4', 'rb') as f:
     pos = {}
     while len(pos) < 2:
@@ -210,12 +216,20 @@ with open('/tmp/smoke_proxy.mp4', 'rb') as f:
         if name in ('moov', 'mdat'):
             pos[name] = f.tell() - 8
         if size == 1:
-            size = struct.unpack('>Q', f.read(8))[0] - 16
+            ext = f.read(8)
+            if len(ext) < 8:
+                sys.exit(f'ERROR: truncated extended MP4 box header for {name!r}')
+            ext_size = struct.unpack('>Q', ext)[0]
+            if ext_size < 16:
+                sys.exit(f'ERROR: invalid extended MP4 box size {ext_size} for {name!r}')
+            payload = ext_size - 16
         elif size == 0:
             break
+        elif size < 8:
+            sys.exit(f'ERROR: invalid MP4 box size {size} for {name!r}')
         else:
-            size -= 8
-        f.seek(size, 1)
+            payload = size - 8
+        f.seek(payload, 1)
 print(pos, 'faststart ok' if pos.get('moov', 1 << 60) < pos.get('mdat', -1) else 'moov NOT before mdat')
 EOF
 ```
