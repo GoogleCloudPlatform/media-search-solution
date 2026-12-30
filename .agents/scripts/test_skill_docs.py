@@ -26,7 +26,10 @@ import os
 import pathlib
 import re
 import subprocess
+import sys
+import types
 import unittest
+from unittest import mock
 
 try:
     import yaml  # type: ignore
@@ -70,7 +73,10 @@ def parse_frontmatter(text: str) -> dict[str, str]:
 
     raw_block = "\n".join(lines[1:end_idx])
     if yaml is not None:
-        parsed_yaml = yaml.safe_load(raw_block)
+        try:
+            parsed_yaml = yaml.safe_load(raw_block)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"frontmatter is not valid YAML: {exc}") from exc
         if not isinstance(parsed_yaml, dict):
             raise ValueError("SKILL.md frontmatter must parse as a YAML mapping")
 
@@ -214,8 +220,62 @@ class SkillDocValidatorSelfTest(unittest.TestCase):
             "description: Handles pipeline: ingesting files. Use when needed. Don't use otherwise.\n"
             "---\n"
         )
-        with self.assertRaisesRegex(ValueError, "unquoted ': '"):
+        with self.assertRaisesRegex(ValueError, r"frontmatter is not valid YAML|unquoted ': '"):
             validate_skill_frontmatter(pathlib.Path("/tmp/demo"), bad)
+
+    def test_frontmatter_stdlib_fallback_path(self):
+        bad = (
+            "---\n"
+            "name: demo\n"
+            "description: Handles pipeline: ingesting files. Use when needed. Don't use otherwise.\n"
+            "---\n"
+        )
+        good = (
+            "---\n"
+            "name: demo\n"
+            'description: "Handles pipeline: ingesting files. Use when needed. Don\'t use otherwise."\n'
+            "---\n"
+        )
+        with mock.patch.object(sys.modules[__name__], "yaml", None):
+            with self.assertRaisesRegex(ValueError, "unquoted ': '"):
+                validate_skill_frontmatter(pathlib.Path("/tmp/demo"), bad)
+            fields = validate_skill_frontmatter(pathlib.Path("/tmp/demo"), good)
+            self.assertEqual(fields["name"], "demo")
+
+    def test_frontmatter_pyyaml_path(self):
+        bad = (
+            "---\n"
+            "name: demo\n"
+            "description: Handles pipeline: ingesting files. Use when needed. Don't use otherwise.\n"
+            "---\n"
+        )
+        good = (
+            "---\n"
+            "name: demo\n"
+            'description: "Handles pipeline: ingesting files. Use when needed. Don\'t use otherwise."\n'
+            "---\n"
+        )
+        if yaml is not None:
+            with self.assertRaisesRegex(ValueError, "frontmatter is not valid YAML"):
+                validate_skill_frontmatter(pathlib.Path("/tmp/demo"), bad)
+            fields = validate_skill_frontmatter(pathlib.Path("/tmp/demo"), good)
+            self.assertEqual(fields["name"], "demo")
+            return
+
+        class FakeYAMLError(Exception):
+            pass
+
+        def fake_safe_load(raw: str):
+            if "pipeline: ingesting" in raw and '"Handles pipeline:' not in raw:
+                raise FakeYAMLError("mapping values are not allowed here")
+            return {"name": "demo", "description": "ok"}
+
+        fake_yaml = types.SimpleNamespace(YAMLError=FakeYAMLError, safe_load=fake_safe_load)
+        with mock.patch.object(sys.modules[__name__], "yaml", fake_yaml):
+            with self.assertRaisesRegex(ValueError, "frontmatter is not valid YAML"):
+                validate_skill_frontmatter(pathlib.Path("/tmp/demo"), bad)
+            fields = validate_skill_frontmatter(pathlib.Path("/tmp/demo"), good)
+            self.assertEqual(fields["name"], "demo")
 
     def test_accepts_quoted_colon_space_in_frontmatter(self):
         good = (
