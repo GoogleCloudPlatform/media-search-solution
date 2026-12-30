@@ -313,17 +313,49 @@ func TestClipSegments(t *testing.T) {
 }
 
 // TestFromClipStart checks the request for a clip: sent from its first frame
-// (start offset 0) to the span end, timed from the clip's keyframe, with stale
-// whole-file second offsets cleared.
+// (start offset 0) to the span end rounded up to a whole second (capped at the
+// clip duration), timed from the clip's keyframe, with stale whole-file second
+// offsets cleared.
 func TestFromClipStart(t *testing.T) {
-	// The measured probe: S = 2901.68 s, keyframe K = 2893.72 s, a 14 s span.
-	req := common.GenerateContentConfig{StartOffset: 2901, EndOffset: 2916, StartOffsetMs: 2_901_680, EndOffsetMs: 2_915_680, TimeOriginMs: 2_901_680}
-	c := clip{URI: "gs://low-res/_derived/clips/charade.mp4/41.mp4", OriginMicros: 2_893_720_000, DurationMicros: 22_960_000}
-	fromClipStart(&req, c, 2_915_680)
-	want := common.GenerateContentConfig{FileURI: c.URI, StartOffsetMs: 0, EndOffsetMs: 21_960, TimeOriginMs: 2_893_720}
-	if req != want {
-		t.Errorf("fromClipStart(...) = %+v, want %+v", req, want)
-	}
+	t.Run("clears stale whole-file offsets and rounds end up", func(t *testing.T) {
+		// The measured probe: S = 2901.68 s, keyframe K = 2893.72 s, a 14 s span (21.96 s in clip).
+		req := common.GenerateContentConfig{StartOffset: 2901, EndOffset: 2916, StartOffsetMs: 2_901_680, EndOffsetMs: 2_915_680, TimeOriginMs: 2_901_680}
+		c := clip{URI: "gs://low-res/_derived/clips/charade.mp4/41.mp4", OriginMicros: 2_893_720_000, DurationMicros: 22_960_000}
+		fromClipStart(&req, c, 2_915_680)
+		want := common.GenerateContentConfig{FileURI: c.URI, StartOffsetMs: 0, EndOffsetMs: 22_000, TimeOriginMs: 2_893_720}
+		if req != want {
+			t.Errorf("fromClipStart(...) = %+v, want %+v", req, want)
+		}
+	})
+
+	t.Run("sub-second end at 12.3 s rounds up to 13000 ms", func(t *testing.T) {
+		var req common.GenerateContentConfig
+		c := clip{URI: "gs://low-res/_derived/clips/sample.mp4/1.mp4", OriginMicros: 10_000_000, DurationMicros: 13_300_000}
+		fromClipStart(&req, c, 22_300)
+		want := common.GenerateContentConfig{FileURI: c.URI, StartOffsetMs: 0, EndOffsetMs: 13_000, TimeOriginMs: 10_000}
+		if req != want {
+			t.Errorf("fromClipStart(12.3 s end) = %+v, want %+v", req, want)
+		}
+	})
+
+	t.Run("exact whole-second end stays unchanged", func(t *testing.T) {
+		var req common.GenerateContentConfig
+		c := clip{URI: "gs://low-res/_derived/clips/sample.mp4/2.mp4", OriginMicros: 10_000_000, DurationMicros: 13_000_000}
+		fromClipStart(&req, c, 22_000)
+		if req.EndOffsetMs != 12_000 {
+			t.Errorf("fromClipStart(12.0 s end) EndOffsetMs = %d, want 12000", req.EndOffsetMs)
+		}
+	})
+
+	t.Run("rounded end past clip duration is capped at clip duration", func(t *testing.T) {
+		var req common.GenerateContentConfig
+		c := clip{URI: "gs://low-res/_derived/clips/sample.mp4/3.mp4", OriginMicros: 10_000_000, DurationMicros: 12_600_000}
+		fromClipStart(&req, c, 22_300)
+		want := common.GenerateContentConfig{FileURI: c.URI, StartOffsetMs: 0, EndOffsetMs: 12_600, TimeOriginMs: 10_000}
+		if req != want {
+			t.Errorf("fromClipStart(capped) = %+v, want %+v", req, want)
+		}
+	})
 }
 
 func TestCleanupClipNoOpWhenNotSent(t *testing.T) {
