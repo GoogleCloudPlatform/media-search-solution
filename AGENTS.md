@@ -9,9 +9,10 @@ approval before anything that costs money or changes infrastructure.
 
 | Task | Skill |
 | --- | --- |
+| Edit prompts, content types, categories, transcription or segmentation settings safely | `configure-media-analysis` |
 | Test a PR, release or configuration change on the reference corpus and report it against a baseline | `evaluate-pipeline-quality` |
 
-More skills (configuration, models, deployment, operations) will be added one PR at a time.
+More skills (models, deployment, operations) will be added one PR at a time.
 
 ## Conventions
 
