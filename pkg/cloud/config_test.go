@@ -265,8 +265,8 @@ func TestShotsEmbedConfig(t *testing.T) {
 		}
 		if cfg.BigQueryDataSource.ShotEmbeddingTable != "shot_embeddings" ||
 			!cfg.Shots.Embed || cfg.Shots.VisualEmbedding != "frames" || cfg.Shots.EmbedConcurrency != 8 ||
-			cfg.EmbeddingModels["multi-lingual"].MaxRequestsPerMinute != 100 ||
-			cfg.EmbeddingModels["en-us"].MaxRequestsPerMinute != 100 {
+			cfg.EmbeddingModels["multi-lingual"].MaxRequestsPerMinute != 300 ||
+			cfg.EmbeddingModels["en-us"].MaxRequestsPerMinute != 300 {
 			t.Errorf("repo defaults mismatch: table=%q shots=%+v multiRPM=%d enRPM=%d",
 				cfg.BigQueryDataSource.ShotEmbeddingTable, cfg.Shots,
 				cfg.EmbeddingModels["multi-lingual"].MaxRequestsPerMinute,

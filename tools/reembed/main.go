@@ -120,7 +120,7 @@ func main() {
 	flag.StringVar(&o.target, "target", targetSegments, "what to embed: segments, shots (shot text only; visual embeddings use the analysis pipeline), or both")
 	flag.StringVar(&o.model, "model", "gemini-embedding-2", "target embedding model (must match embedding_models.multi-lingual.model)")
 	flag.IntVar(&o.dims, "output-dimensionality", 768, "embedding size (must match embedding_models.multi-lingual.output_dimensionality; 0 = model default)")
-	flag.IntVar(&o.rpm, "rpm", 100, "max embedding requests per minute")
+	flag.IntVar(&o.rpm, "rpm", 300, "max embedding requests per minute")
 	flag.IntVar(&o.limit, "limit", 0, "process at most N items per target (0 = all)")
 	flag.BoolVar(&o.dryRun, "dry-run", false, "only report how many items would be embedded")
 	flag.Parse()
