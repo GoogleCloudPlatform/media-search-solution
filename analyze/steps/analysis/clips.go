@@ -182,10 +182,19 @@ func cleanupClip(cfg *common.BasicRunConfig, name string, outcome clipOutcome) {
 // fromClipStart points req at clip c, sent from its first frame: offsets from 0
 // to the span end endMs, and the clip's keyframe as the time origin. Whole-file
 // second offsets are cleared so clipInterval can never fall back to them.
+//
+// go-genai v1.79.1 serializes VideoMetadata offsets with %.0fs
+// (googleapis/go-genai#1160), so nearest-second rounding could stop a clipped
+// request up to 0.5 s before the span ends. Because clips run clipTailMs (1 s)
+// past the span end, rounding end up to the next whole second (capped at the
+// clip's duration) keeps the whole span inside the request. Whole-file range
+// requests are left as-is (pre-existing v1.2.0 behaviour).
 func fromClipStart(req *common.GenerateContentConfig, c clip, endMs int64) {
 	req.FileURI = c.URI
 	req.StartOffset, req.EndOffset = 0, 0
-	req.StartOffsetMs, req.EndOffsetMs = 0, c.endOffsetMs(endMs)
+	end := c.endOffsetMs(endMs)
+	end = min((end+999)/1000*1000, c.DurationMicros/1000)
+	req.StartOffsetMs, req.EndOffsetMs = 0, end
 	req.TimeOriginMs = c.originMs()
 }
 
