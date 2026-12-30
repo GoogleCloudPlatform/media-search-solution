@@ -100,6 +100,9 @@ unchanged. Probes on the Jun 28, 1962 newsreel hold for both ia12 and ia12r.
 Each row records its rights basis (public domain, CC BY, US government work, or Google sample media) and the source
 page it was checked against. In particular:
 
+- **Google Cloud sample clips** (gs01-gs11): published by Google for its Cloud documentation. `animals.mp4` (gs08)
+  includes excerpts of third-party studio animation, so treat it as a test input only: don't redistribute it or publish
+  clips, frames or descriptions derived from it.
 - **Blender films** (bl01r, bl02r, bl03): CC BY 3.0. Credit the Blender Foundation wherever they are shown.
 - **NASA footage** (na01, na02l, na03r): US government works, but NASA's media guidelines don't allow any use that
   implies NASA's endorsement.
