@@ -136,6 +136,17 @@ func getSegmentSummariesLogicFunc(config *common.GenaiStepConfig) func() (string
 		const maxConcurrent = 10
 		semaphore := make(chan struct{}, maxConcurrent)
 		var clipUse clipStats
+		var shotStats shotDescStats
+		describeShots := shotDescribeEnabled(config.GenaiRunConfig.CloudConfig)
+		var shotsBySeq map[int]*SegmentShots
+		if describeShots && len(segmentsToProcess) > 0 {
+			if _, err := validateShotDescribeConfig(config.GenaiRunConfig.CloudConfig.Shots); err != nil {
+				close(resultsChan)
+				updateWg.Wait()
+				return "", err
+			}
+			shotsBySeq = loadSegmentShots(config.BasicRunConfig)
+		}
 
 		for _, segmentIndex := range segmentsToProcess {
 			wg.Add(1)
@@ -148,7 +159,7 @@ func getSegmentSummariesLogicFunc(config *common.GenaiStepConfig) func() (string
 				}()
 				stepKey := getSegmentSummaryStepKey(segmentIndex)
 				log.Printf("Generating summary for segment %d", segmentIndex+1)
-				output, err := get_segment_summary(config.GenaiRunConfig, contentSummaryObj, inputValues[common.CONTENT_TYPE_STEP], segmentIndex, utts, &clipUse)
+				output, err := get_segment_summary(config.GenaiRunConfig, contentSummaryObj, inputValues[common.CONTENT_TYPE_STEP], segmentIndex, utts, &clipUse, shotsBySeq[segmentIndex+1], &shotStats)
 				resultsChan <- result{stepKey: stepKey, output: output, err: err}
 			}(segmentIndex)
 		}
@@ -157,6 +168,9 @@ func getSegmentSummariesLogicFunc(config *common.GenaiStepConfig) func() (string
 		updateWg.Wait() // Wait for the final metadata update to complete
 		if len(segmentsToProcess) > 0 {
 			log.Printf("Segment requests: %v", &clipUse)
+			if describeShots {
+				log.Printf("Shot descriptions: %v", &shotStats)
+			}
 		}
 
 		var anyErr error

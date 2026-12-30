@@ -60,8 +60,20 @@ type GenerateContentConfig struct {
 	// media, or the clip's first frame for a clip sent from its start. It isn't
 	// sent; callers use it to convert times between the prompt, the response
 	// and the media.
-	TimeOriginMs int64
-	Schema       *genai.Schema
+	TimeOriginMs    int64
+	Schema          *genai.Schema
+	MediaResolution genai.MediaResolution
+	ThinkingLevel   genai.ThinkingLevel
+}
+
+func (c *GenerateContentConfig) contentOptions() *cloud.GenerateContentOptions {
+	if c == nil || (c.MediaResolution == "" && c.ThinkingLevel == "") {
+		return nil
+	}
+	return &cloud.GenerateContentOptions{
+		MediaResolution: c.MediaResolution,
+		ThinkingLevel:   c.ThinkingLevel,
+	}
 }
 
 // clipInterval returns the clipping interval of the request.
@@ -236,6 +248,30 @@ func (config *GenaiStepConfig) GenerateContentWithClippingInterval(generateConte
 		"", // no context cache
 		clippedContents(generateContentConfig.Prompt, fileURI, startOffset, endOffset),
 		generateContentConfig.Schema)
+}
+
+// GenerateContentWithParts calls the model with caller-supplied user parts
+// (such as interleaved text labels, inline image frames, or video references)
+// without creating a context cache.
+func (config *GenaiStepConfig) GenerateContentWithParts(cfg *GenerateContentConfig, parts []*genai.Part) (string, error) {
+	return cloud.GenerateMultiModalResponseWithOptions(
+		config.BasicRunConfig.Ctx,
+		config.Counters.InputCounter,
+		config.Counters.OutputCounter,
+		config.Counters.RetryCounter,
+		config.GenaiRunConfig.AgentModels[cfg.ModelName],
+		cfg.SystemInstruction,
+		"", // no context cache
+		userPartsContents(parts),
+		cfg.Schema,
+		cfg.contentOptions())
+}
+
+func userPartsContents(parts []*genai.Part) []*genai.Content {
+	return []*genai.Content{{
+		Role:  genai.RoleUser,
+		Parts: parts,
+	}}
 }
 
 // clippedContents is the request for a prompt about [start, end] of the video at fileURI.

@@ -143,3 +143,97 @@ func deref(b *bool) any {
 	}
 	return *b
 }
+
+func TestShotsDescribe(t *testing.T) {
+	tests := []struct {
+		name  string
+		files []string
+		want  bool
+	}{
+		{"omitted defaults to false", []string{"[shots]\nenabled = true\n"}, false},
+		{"explicit true", []string{"[shots]\nenabled = true\ndescribe = true\n"}, true},
+		{"overlay turns it off", []string{"[shots]\ndescribe = true\n", "[shots]\ndescribe = false\n"}, false},
+		{"overlay without key keeps base value", []string{"[shots]\ndescribe = true\n", "[shots]\nenabled = true\n"}, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := NewConfig()
+			for _, f := range tc.files {
+				if _, err := toml.Decode(f, cfg); err != nil {
+					t.Fatalf("toml.Decode(%q) error: %v", f, err)
+				}
+			}
+			if cfg.Shots.Describe != tc.want {
+				t.Errorf("Shots.Describe = %v, want %v", cfg.Shots.Describe, tc.want)
+			}
+		})
+	}
+}
+
+func TestShotsDescribeOptions(t *testing.T) {
+	t.Run("omitted leaves zero values", func(t *testing.T) {
+		cfg := NewConfig()
+		if _, err := toml.Decode("[shots]\nenabled = true\ndescribe = true\n", cfg); err != nil {
+			t.Fatal(err)
+		}
+		s := cfg.Shots
+		if s.DescribeMode != "" || s.DescribeFrames != "" || s.DescribeChunkSize != 0 ||
+			s.DescribeMaxFrames != 0 || s.DescribeMediaResolution != "" ||
+			s.DescribeThinkingLevel != "" || s.ExposeInferredNames {
+			t.Errorf("unexpected non-zero defaults: %+v", s)
+		}
+	})
+
+	t.Run("repo env.toml defaults", func(t *testing.T) {
+		cfg := NewConfig()
+		if _, err := toml.DecodeFile(filepath.Join("..", "..", "configs", ".env.toml"), cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Shots.DescribeMediaResolution != "low" || cfg.Shots.DescribeThinkingLevel != "low" || cfg.Shots.ExposeInferredNames {
+			t.Errorf("repo defaults = (media_resolution=%q, thinking_level=%q, expose_inferred_names=%v), want (low, low, false)",
+				cfg.Shots.DescribeMediaResolution, cfg.Shots.DescribeThinkingLevel, cfg.Shots.ExposeInferredNames)
+		}
+	})
+
+	t.Run("explicit values and overlay", func(t *testing.T) {
+		cfg := NewConfig()
+		base := `
+[shots]
+describe_mode = "frames"
+describe_frames = "adaptive"
+describe_chunk_size = 10
+describe_max_frames = 6
+describe_media_resolution = "low"
+describe_thinking_level = "low"
+expose_inferred_names = false
+`
+		overlay := `
+[shots]
+describe_mode = "video"
+describe_frames = "tri"
+describe_chunk_size = 8
+describe_max_frames = 4
+describe_media_resolution = "high"
+describe_thinking_level = "default"
+expose_inferred_names = true
+`
+		if _, err := toml.Decode(base, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Shots.DescribeMode != "frames" || cfg.Shots.DescribeFrames != "adaptive" ||
+			cfg.Shots.DescribeChunkSize != 10 || cfg.Shots.DescribeMaxFrames != 6 ||
+			cfg.Shots.DescribeMediaResolution != "low" || cfg.Shots.DescribeThinkingLevel != "low" ||
+			cfg.Shots.ExposeInferredNames {
+			t.Fatalf("base mismatch: %+v", cfg.Shots)
+		}
+		if _, err := toml.Decode(overlay, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Shots.DescribeMode != "video" || cfg.Shots.DescribeFrames != "tri" ||
+			cfg.Shots.DescribeChunkSize != 8 || cfg.Shots.DescribeMaxFrames != 4 ||
+			cfg.Shots.DescribeMediaResolution != "high" || cfg.Shots.DescribeThinkingLevel != "default" ||
+			!cfg.Shots.ExposeInferredNames {
+			t.Errorf("overlay mismatch: %+v", cfg.Shots)
+		}
+	})
+}

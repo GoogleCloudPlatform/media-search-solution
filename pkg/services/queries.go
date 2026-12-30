@@ -29,5 +29,5 @@ const (
 	// more than one model or output_dimensionality after an upgrade.
 	QrySequenceKnn   = "SELECT base.media_id, base.sequence_number FROM VECTOR_SEARCH((SELECT * FROM `%s` WHERE model_name = @model_name AND ARRAY_LENGTH(embeddings) = @dims), 'embeddings', (SELECT [ %s ] as embed), top_k => %d, distance_type => 'EUCLIDEAN') ORDER BY distance asc"
 	QryFindMediaById = "SELECT * FROM `%s` WHERE id = @id"
-	QryGetSegment    = "SELECT sequence, start, `end`, script FROM `%s`, UNNEST(segments) as s WHERE id = @id AND s.sequence = @sequence"
+	QryGetSegment    = "SELECT sequence, start, `end`, script, shots FROM `%s`, UNNEST(segments) as s WHERE id = @id AND s.sequence = @sequence"
 )

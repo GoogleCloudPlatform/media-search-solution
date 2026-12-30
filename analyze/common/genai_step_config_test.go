@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/media-search-solution/pkg/cloud"
 	"google.golang.org/genai"
 )
 
@@ -56,5 +57,47 @@ func TestClippedContents(t *testing.T) {
 	}
 	if m := video.VideoMetadata; m == nil || m.StartOffset != 1_300*time.Millisecond || m.EndOffset != 5_700*time.Millisecond {
 		t.Errorf("clippedContents(...) video metadata = %+v, want offsets 1.3s-5.7s", m)
+	}
+}
+
+func TestUserPartsContents(t *testing.T) {
+	parts := []*genai.Part{
+		genai.NewPartFromText("Shot 1"),
+		genai.NewPartFromBytes([]byte{0xff, 0xd8}, "image/jpeg"),
+	}
+	got := userPartsContents(parts)
+	if len(got) != 1 || got[0].Role != genai.RoleUser || len(got[0].Parts) != 2 {
+		t.Fatalf("userPartsContents(...) = %+v, want one user content with 2 parts", got)
+	}
+	if got[0].Parts[0].Text != "Shot 1" {
+		t.Errorf("part 0 text = %q, want %q", got[0].Parts[0].Text, "Shot 1")
+	}
+	if got[0].Parts[1].InlineData == nil || got[0].Parts[1].InlineData.MIMEType != "image/jpeg" {
+		t.Errorf("part 1 inline data = %+v, want image/jpeg", got[0].Parts[1].InlineData)
+	}
+}
+
+func TestGenerateContentConfigOptions(t *testing.T) {
+	var nilCfg *GenerateContentConfig
+	if got := nilCfg.contentOptions(); got != nil {
+		t.Errorf("nil.contentOptions() = %+v, want nil", got)
+	}
+	if got := (&GenerateContentConfig{}).contentOptions(); got != nil {
+		t.Errorf("empty.contentOptions() = %+v, want nil", got)
+	}
+	want := cloud.GenerateContentOptions{
+		MediaResolution: genai.MediaResolutionLow,
+		ThinkingLevel:   genai.ThinkingLevelLow,
+	}
+	got := (&GenerateContentConfig{
+		MediaResolution: genai.MediaResolutionLow,
+		ThinkingLevel:   genai.ThinkingLevelLow,
+	}).contentOptions()
+	if got == nil || *got != want {
+		t.Errorf("contentOptions() = %+v, want %+v", got, want)
+	}
+	onlyThinking := (&GenerateContentConfig{ThinkingLevel: genai.ThinkingLevelHigh}).contentOptions()
+	if onlyThinking == nil || onlyThinking.MediaResolution != "" || onlyThinking.ThinkingLevel != genai.ThinkingLevelHigh {
+		t.Errorf("onlyThinking = %+v, want ThinkingLevelHigh only", onlyThinking)
 	}
 }

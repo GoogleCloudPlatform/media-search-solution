@@ -106,11 +106,16 @@ main() {
   fi
 
   # Derived data written by the analysis job (transcript chunks, transcript, boundary candidates,
-  # shot list, and clips that a failed job left behind)
+  # shot list, per-segment shot descriptions, and clips that a failed job left behind)
   local chunks_uri="gs://${low_res_bucket}/_derived/transcripts/${media_file_name}/"
   if gcloud storage ls "${chunks_uri}" >/dev/null 2>&1; then
     info "Deleting transcript chunks: ${chunks_uri}"
     gcloud storage rm -r "${chunks_uri}"
+  fi
+  local shot_descriptions_uri="gs://${low_res_bucket}/_derived/shot_descriptions/${media_file_name}/"
+  if gcloud storage ls "${shot_descriptions_uri}" >/dev/null 2>&1; then
+    info "Deleting shot descriptions: ${shot_descriptions_uri}"
+    gcloud storage rm -r "${shot_descriptions_uri}"
   fi
   local clips_uri="gs://${low_res_bucket}/_derived/clips/${media_file_name}/"
   if gcloud storage ls "${clips_uri}" >/dev/null 2>&1; then

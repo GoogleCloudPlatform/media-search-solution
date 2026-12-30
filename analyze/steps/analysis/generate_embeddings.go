@@ -65,13 +65,22 @@ func generateEmbeddingsLogicFunc(config *common.GenaiStepConfig) func() (string,
 			return "", fmt.Errorf("error reading from BigQuery: %w", err)
 		}
 
-		var media model.Media
-		err = it.Next(&media)
+		// Shadow ShotGrammarVocab with NullString so rows persisted before the
+		// column was added (where BigQuery stores NULL) still scan on retry.
+		var row struct {
+			model.Media
+			ShotGrammarVocab bigquery.NullString `bigquery:"shot_grammar_vocab"`
+		}
+		err = it.Next(&row)
 		if errors.Is(err, iterator.Done) {
 			return "", fmt.Errorf("media with ID %s not found in BigQuery", mediaID)
 		}
 		if err != nil {
 			return "", fmt.Errorf("error iterating BigQuery results: %w", err)
+		}
+		media := row.Media
+		if row.ShotGrammarVocab.Valid {
+			media.ShotGrammarVocab = row.ShotGrammarVocab.StringVal
 		}
 
 		// 2. Generate embeddings for each segment

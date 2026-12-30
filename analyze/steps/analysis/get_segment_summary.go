@@ -26,25 +26,28 @@ import (
 
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
+	"google.golang.org/genai"
 )
 
 const (
 	SEGMENT_SUMMARY_STEP_MODEL = "creative-flash"
 )
 
-func get_segment_summary(genaiRunConfig *common.GenaiRunConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats) (string, error) {
+func get_segment_summary(genaiRunConfig *common.GenaiRunConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats, segShots *SegmentShots, shotStats *shotDescStats) (string, error) {
 	stepConfig, err := common.NewGenaiStepConfig(getSegmentSummaryStepKey(segmentSequenceNumber), genaiRunConfig, nil)
 	if err != nil {
 		return "", err
 	}
 
-	stepConfig.StepLogic = getSegmentSummaryLogicFunc(stepConfig, mediaSummary, contentType, segmentSequenceNumber, utts, clipUse)
+	stepConfig.StepLogic = getSegmentSummaryLogicFunc(stepConfig, mediaSummary, contentType, segmentSequenceNumber, utts, clipUse, segShots, shotStats)
 	return stepConfig.StepLogic()
 }
 
 // getSegmentSummaryLogicFunc describes one segment. clipUse counts how the
-// segment's request was sent.
-func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats) func() (string, error) {
+// segment's request was sent. When segShots is non-empty, the model also
+// describes each shot; shot descriptions are written under
+// _derived/shot_descriptions/ before returning the compact segment JSON.
+func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *model.MediaSummary, contentType string, segmentSequenceNumber int, utts []Utterance, clipUse *clipStats, segShots *SegmentShots, shotStats *shotDescStats) func() (string, error) {
 
 	return func() (string, error) {
 		prompt, err := generateSegmentSummaryPrompt(config, mediaSummary, contentType, segmentSequenceNumber)
@@ -79,15 +82,70 @@ func getSegmentSummaryLogicFunc(config *common.GenaiStepConfig, mediaSummary *mo
 			generateContentConfig.EndOffsetMs = endMs
 		}
 		generateContentConfig.TimeOriginMs = startMs
-		// Send the segment as its own clip, named after its sequence number, when
-		// the clip starts at most maxSegmentLeadInMs before it; the model then
-		// counts time from the clip's keyframe.
+		// Send the segment as its own clip from frame 0, named after its sequence
+		// number, when the clip starts at most maxSegmentLeadInMs before it; the
+		// model then counts time from the clip's keyframe (see clips.go). Do not
+		// trim sub-second lead-ins with VideoMetadata.StartOffset: go-genai v1.79.1
+		// rounds offsets with %.0fs (googleapis/go-genai#1160), so a 0.5-1.0 s
+		// lead-in would round to 1s and hide up to 0.5 s of the segment's start.
 		clipName := strconv.Itoa(segmentSequenceNumber + 1)
 		outcome := useClip(config.GenaiRunConfig, generateContentConfig, clipName, startMs, endMs, maxSegmentLeadInMs)
 		defer cleanupClip(&config.GenaiRunConfig.BasicRunConfig, clipName, outcome)
 		clipUse.add(outcome)
 		if utts != nil {
 			generateContentConfig.Prompt += transcriptPromptBlock(utts, generateContentConfig.TimeOriginMs, startMs, endMs, true)
+		}
+
+		if segShots != nil && len(segShots.Shots) > 0 {
+			seq := segmentSequenceNumber + 1
+			shotsCfg := config.GenaiRunConfig.CloudConfig.Shots
+			resolved, err := validateShotDescribeConfig(shotsCfg)
+			if err != nil {
+				return "", err
+			}
+			compact, desc, err := runSegmentShotDescription(config.BasicRunConfig.Ctx, segmentShotModeConfig{
+				seq:        seq,
+				startLabel: segmentTimeSpan.Start,
+				endLabel:   segmentTimeSpan.End,
+				originMs:   generateContentConfig.TimeOriginMs,
+				basePrompt: generateContentConfig.Prompt,
+				segShots:   segShots,
+				utts:       utts,
+				shotsCfg:   shotsCfg,
+				stats:      shotStats,
+				generateVideo: func(p string, withShotsSchema bool) (string, error) {
+					req := *generateContentConfig
+					req.Prompt = p
+					if withShotsSchema {
+						req.Schema = model.NewSegmentExtractorWithShotsSchema()
+					}
+					return config.GenerateContentWithClippingInterval(&req)
+				},
+				resolveMediaPath: func() (string, error) {
+					return inputPath(config.BasicRunConfig)
+				},
+				extractFrame: extractFrameJPEG,
+				generateChunk: func(parts []*genai.Part) (string, error) {
+					chunkCfg := &common.GenerateContentConfig{
+						ModelName:         SEGMENT_SUMMARY_STEP_MODEL,
+						SystemInstruction: generateContentConfig.SystemInstruction,
+						Schema:            model.NewShotDescriptionsChunkSchema(),
+						MediaResolution:   resolved.mediaResolution,
+						ThinkingLevel:     resolved.thinkingLevel,
+					}
+					return config.GenerateContentWithParts(chunkCfg, parts)
+				},
+			})
+			if err != nil {
+				return "", err
+			}
+			// Persist the derived shot descriptions before returning compact JSON
+			// so StepCompleted is only written once the derived file is durable.
+			saveSegmentShotDescriptions(seq, desc, shotStats, func(d *SegmentShotDescriptions) error {
+				_, werr := writeDerived(config.BasicRunConfig, shotDescriptionsObject(config.BasicRunConfig, seq), d)
+				return werr
+			})
+			return compact, nil
 		}
 
 		return config.GenerateContentWithClippingInterval(generateContentConfig)

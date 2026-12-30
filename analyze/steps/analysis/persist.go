@@ -19,6 +19,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -26,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"cloud.google.com/go/storage"
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
 )
@@ -44,6 +46,7 @@ type InputObjects struct {
 	// TranscriptStatus is ok, partial, failed or no_audio ("" when transcription is off).
 	TranscriptStatus   string
 	TranscriptCoverage float64
+	ShotGrammarVocab   string
 }
 
 func persist_analysis_result(genaiRunConfig *common.GenaiRunConfig) {
@@ -114,6 +117,7 @@ func createPersistObj(inputObjects *InputObjects) *model.Media {
 	media.TranscriptURI = inputObjects.TranscriptURI
 	media.TranscriptStatus = inputObjects.TranscriptStatus
 	media.TranscriptCoverage = inputObjects.TranscriptCoverage
+	media.ShotGrammarVocab = inputObjects.ShotGrammarVocab
 	return media
 }
 
@@ -170,6 +174,20 @@ func getInputObjects(config *common.GenaiRunConfig) (*InputObjects, error) {
 			continue
 		}
 		segments = append(segments, segment)
+	}
+	if shotDescribeEnabled(config.CloudConfig) {
+		shotsBySeq := loadSegmentShots(&config.BasicRunConfig)
+		inpubObjects.ShotGrammarVocab = applySegmentShots(segments, shotsBySeq, func(seq int) (*SegmentShotDescriptions, error) {
+			var desc SegmentShotDescriptions
+			err := readDerived(&config.BasicRunConfig, shotDescriptionsObject(&config.BasicRunConfig, seq), &desc)
+			if err != nil {
+				if !errors.Is(err, storage.ErrObjectNotExist) {
+					log.Printf("Warning: could not read shot descriptions for segment %d: %v", seq, err)
+				}
+				return nil, err
+			}
+			return &desc, nil
+		})
 	}
 	inpubObjects.Segments = segments
 

@@ -202,6 +202,83 @@ resource "google_bigquery_table" "media_ds_media" {
                 "name": "transcript",
                 "type": "STRING",
                 "mode": "NULLABLE"
+            },
+            {
+                "name": "shots",
+                "type": "RECORD",
+                "mode": "REPEATED",
+                "fields": [
+                    {
+                        "name": "index",
+                        "type": "INTEGER",
+                        "mode": "NULLABLE"
+                    },
+                    {
+                        "name": "start_ms",
+                        "type": "INTEGER",
+                        "mode": "NULLABLE"
+                    },
+                    {
+                        "name": "end_ms",
+                        "type": "INTEGER",
+                        "mode": "NULLABLE"
+                    },
+                    {
+                        "name": "transition_in",
+                        "type": "STRING",
+                        "mode": "NULLABLE"
+                    },
+                    {
+                        "name": "transition_out",
+                        "type": "STRING",
+                        "mode": "NULLABLE"
+                    },
+                    {
+                        "name": "transition_in_reason",
+                        "type": "STRING",
+                        "mode": "NULLABLE"
+                    },
+                    {
+                        "name": "transition_out_reason",
+                        "type": "STRING",
+                        "mode": "NULLABLE"
+                    },
+                    {
+                        "name": "description",
+                        "type": "STRING",
+                        "mode": "NULLABLE"
+                    },
+                    {
+                        "name": "shot_size",
+                        "type": "STRING",
+                        "mode": "NULLABLE"
+                    },
+                    {
+                        "name": "camera_angle",
+                        "type": "STRING",
+                        "mode": "NULLABLE"
+                    },
+                    {
+                        "name": "camera_movement",
+                        "type": "STRING",
+                        "mode": "NULLABLE"
+                    },
+                    {
+                        "name": "on_screen_text",
+                        "type": "STRING",
+                        "mode": "NULLABLE"
+                    },
+                    {
+                        "name": "people",
+                        "type": "STRING",
+                        "mode": "REPEATED"
+                    },
+                    {
+                        "name": "inferred_names",
+                        "type": "STRING",
+                        "mode": "REPEATED"
+                    }
+                ]
             }
         ]
     },
@@ -223,6 +300,11 @@ resource "google_bigquery_table" "media_ds_media" {
     {
         "name": "transcript_coverage",
         "type": "FLOAT",
+        "mode": "NULLABLE"
+    },
+    {
+        "name": "shot_grammar_vocab",
+        "type": "STRING",
         "mode": "NULLABLE"
     }
 ]

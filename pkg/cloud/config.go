@@ -179,6 +179,38 @@ type Segmentation struct {
 // scene scores. Segment boundaries keep using segmentation.scene_threshold.
 type Shots struct {
 	Enabled bool `toml:"enabled"` // Build the shot list after segmentation (windowed mode only).
+	// Describe asks the per-segment model call to describe each detected shot
+	// and stores the results under _derived/shot_descriptions/ and in BigQuery.
+	// Requires Enabled and windowed segmentation; defaults to false when omitted.
+	Describe bool `toml:"describe"`
+	// DescribeMode selects how shots are described when Describe is true:
+	// "frames" (default when empty; decoupled segment summary followed by
+	// frame-anchored shot chunks) or "video" (legacy single-call video prompt).
+	DescribeMode string `toml:"describe_mode"`
+	// DescribeFrames selects how many frames are sampled per shot in "frames"
+	// mode: "adaptive" (default when empty), "tri" (first, middle, last), or
+	// "middle" (single midpoint frame).
+	DescribeFrames string `toml:"describe_frames"`
+	// DescribeChunkSize is the maximum number of shots sent per frame-anchored
+	// description request. Defaults to 10 when <= 0.
+	DescribeChunkSize int `toml:"describe_chunk_size"`
+	// DescribeMaxFrames caps the frames sampled for a single shot in "adaptive"
+	// mode. Defaults to 6 when <= 0.
+	DescribeMaxFrames int `toml:"describe_max_frames"`
+	// DescribeMediaResolution sets mediaResolution on inline JPEG still frames
+	// in "frames" mode: "low" (default when empty), "medium", or "high". Inline
+	// frames are extracted at 512 px width, so "low" preserves readability at a
+	// fraction of the token cost; raise to "medium" or "high" for dense small
+	// text.
+	DescribeMediaResolution string `toml:"describe_media_resolution"`
+	// DescribeThinkingLevel sets thinkingConfig.thinkingLevel for
+	// frame-anchored shot description calls: "low" (default when empty),
+	// "medium", "high", or "default" (leaves the configured model default unset).
+	DescribeThinkingLevel string `toml:"describe_thinking_level"`
+	// ExposeInferredNames controls whether the API returns Shot.InferredNames
+	// in media and segment responses. Defaults to false (omitted from API
+	// responses unless explicitly enabled).
+	ExposeInferredNames bool `toml:"expose_inferred_names"`
 	// DropRepeatedFrames has the cut pass also score the frames left after
 	// dropping single repeated frames (24 fps film in 29.97 fps video repeats
 	// one frame in five), and cuts shots on those scores. Unset means true.

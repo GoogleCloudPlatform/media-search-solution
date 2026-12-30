@@ -15,7 +15,7 @@
 # Author: rrmcguinness (Ryan McGuinness)
 #         kingman (Charlie Wang)
 
-load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "services",
@@ -36,5 +36,16 @@ go_library(
         "@com_google_cloud_go_bigquery//:bigquery",
         "@org_golang_google_api//iterator",
         "@org_golang_google_genai//:genai",
+    ],
+)
+
+go_test(
+    name = "services_test",
+    srcs = ["media_test.go"],
+    embed = [":services"],
+    deps = [
+        "//pkg/model",
+        "@com_google_cloud_go_bigquery//:bigquery",
+        "@org_golang_google_api//option",
     ],
 )
