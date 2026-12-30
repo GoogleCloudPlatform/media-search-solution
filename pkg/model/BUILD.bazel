@@ -24,6 +24,7 @@ go_library(
         "persistent.go",
         "schemas.go",
         "shot_grammar.go",
+        "thumbnail.go",
         "transient.go",
     ],
     importpath = "github.com/GoogleCloudPlatform/media-search-solution/pkg/model",
@@ -36,6 +37,9 @@ go_library(
 
 go_test(
     name = "model_test",
-    srcs = ["shot_grammar_test.go"],
+    srcs = [
+        "shot_grammar_test.go",
+        "thumbnail_test.go",
+    ],
     embed = [":model"],
 )

@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/bigquery"
+	"cloud.google.com/go/storage"
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/batch"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/cloud"
@@ -43,6 +44,10 @@ const (
 	defaultShotEmbedRPM         = 100
 	defaultShotEmbedCallTimeout = 60 * time.Second
 	shotTableCheckTimeout       = 30 * time.Second
+	shotThumbnailUploadTimeout  = 30 * time.Second
+	// shotThumbnailChunkSize caps storage.Writer's per-upload buffer at GCS's
+	// 256 KiB chunk multiple instead of the 16 MiB default (thumbnails are ~20-40 KB).
+	shotThumbnailChunkSize = 256 * 1024
 )
 
 // defaultShotEmbedRetryPolicy bounds retries for transient 408/429/5xx,
@@ -58,12 +63,16 @@ type contentEmbedder interface {
 	EmbedContent(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error)
 }
 
+type thumbnailWriter func(ctx context.Context, seq, shotIdx int, jpeg []byte) error
+
 type shotEmbedStats struct {
-	text    int
-	visual  int
-	skipped int
-	failed  int
-	mode    string
+	text            int
+	visual          int
+	skipped         int
+	failed          int
+	thumbnailsSaved int
+	thumbnailErrors int
+	mode            string
 }
 
 type shotEmbedTask struct {
@@ -77,16 +86,17 @@ type shotEmbedTask struct {
 }
 
 type shotEmbedOptions struct {
-	embedder     contentEmbedder
-	extractFrame frameExtractor
-	modelName    string
-	embedCfg     *genai.EmbedContentConfig
-	expectedDims int
-	rpm          int
-	concurrency  int
-	callTimeout  time.Duration
-	retryPolicy  cloud.RetryPolicy
-	logf         func(string, ...any)
+	embedder      contentEmbedder
+	extractFrame  frameExtractor
+	saveThumbnail thumbnailWriter
+	modelName     string
+	embedCfg      *genai.EmbedContentConfig
+	expectedDims  int
+	rpm           int
+	concurrency   int
+	callTimeout   time.Duration
+	retryPolicy   cloud.RetryPolicy
+	logf          func(string, ...any)
 }
 
 // shotEmbedEnabled reports whether shot embedding generation is enabled.
@@ -253,14 +263,16 @@ func runShotEmbeddingTasks(ctx context.Context, tasks []shotEmbedTask, opts shot
 	close(jobs)
 
 	var (
-		mu       sync.Mutex
-		rows     = make([]*model.ShotEmbedding, 0, len(tasks))
-		fatalErr error
-		lastErr  error
-		textCnt  atomic.Int64
-		visCnt   atomic.Int64
-		failCnt  atomic.Int64
-		wg       sync.WaitGroup
+		mu            sync.Mutex
+		rows          = make([]*model.ShotEmbedding, 0, len(tasks))
+		fatalErr      error
+		lastErr       error
+		textCnt       atomic.Int64
+		visCnt        atomic.Int64
+		failCnt       atomic.Int64
+		thumbSavedCnt atomic.Int64
+		thumbErrCnt   atomic.Int64
+		wg            sync.WaitGroup
 	)
 	setFatal := func(err error) {
 		mu.Lock()
@@ -294,6 +306,19 @@ func runShotEmbeddingTasks(ctx context.Context, tasks []shotEmbedTask, opts shot
 					opts.logf("Warning: segment %d shot %d (%s): %v; skipping", task.seq, task.shotIdx, task.kind, err)
 					recordFail(err)
 					continue
+				}
+				if opts.saveThumbnail != nil && task.kind == model.ShotEmbeddingKindFrameMiddle {
+					if jpeg := inlineJPEGBytes(contents); len(jpeg) > 0 {
+						if err := opts.saveThumbnail(workCtx, task.seq, task.shotIdx, jpeg); err != nil {
+							if workCtx.Err() != nil {
+								return
+							}
+							opts.logf("Warning: segment %d shot %d thumbnail write failed: %v", task.seq, task.shotIdx, err)
+							thumbErrCnt.Add(1)
+						} else {
+							thumbSavedCnt.Add(1)
+						}
+					}
 				}
 
 				var values []float32
@@ -356,6 +381,8 @@ func runShotEmbeddingTasks(ctx context.Context, tasks []shotEmbedTask, opts shot
 	stats.text = int(textCnt.Load())
 	stats.visual = int(visCnt.Load())
 	stats.failed = int(failCnt.Load())
+	stats.thumbnailsSaved = int(thumbSavedCnt.Load())
+	stats.thumbnailErrors = int(thumbErrCnt.Load())
 
 	if fatalErr != nil {
 		return nil, stats, fatalErr
@@ -487,8 +514,7 @@ func generateShotEmbeddingsLogicFunc(config *common.GenaiStepConfig) func() (str
 		if err != nil {
 			return "", err
 		}
-		log.Printf("Shot embeddings: text=%d visual=%d skipped=%d failed=%d mode=%s",
-			stats.text, stats.visual, stats.skipped, stats.failed, stats.mode)
+		log.Print(formatShotEmbedStats(stats, shotsCfg.SaveThumbnails))
 
 		if len(shotRows) > 0 {
 			savers, err := shotEmbeddingSavers(shotRows)
@@ -532,22 +558,101 @@ func generateShotEmbeddings(
 	}
 
 	rows, runStats, err := runShotEmbeddingTasks(config.BasicRunConfig.Ctx, tasks, shotEmbedOptions{
-		embedder:     config.GenaiRunConfig.GenAIEmbedding,
-		extractFrame: extractFrameJPEG,
-		modelName:    embeddingCfg.Model,
-		embedCfg:     embeddingCfg.EmbedContentConfig(),
-		expectedDims: int(embeddingCfg.OutputDimensionality),
-		rpm:          embeddingCfg.MaxRequestsPerMinute,
-		concurrency:  shotsCfg.EmbedConcurrency,
-		callTimeout:  defaultShotEmbedCallTimeout,
-		retryPolicy:  defaultShotEmbedRetryPolicy,
-		logf:         log.Printf,
+		embedder:      config.GenaiRunConfig.GenAIEmbedding,
+		extractFrame:  extractFrameJPEG,
+		saveThumbnail: newShotThumbnailWriter(config.BasicRunConfig, shotsCfg.SaveThumbnails, mode),
+		modelName:     embeddingCfg.Model,
+		embedCfg:      embeddingCfg.EmbedContentConfig(),
+		expectedDims:  int(embeddingCfg.OutputDimensionality),
+		rpm:           embeddingCfg.MaxRequestsPerMinute,
+		concurrency:   shotsCfg.EmbedConcurrency,
+		callTimeout:   defaultShotEmbedCallTimeout,
+		retryPolicy:   defaultShotEmbedRetryPolicy,
+		logf:          log.Printf,
 	})
 	stats.text = runStats.text
 	stats.visual = runStats.visual
 	stats.failed = runStats.failed
+	stats.thumbnailsSaved = runStats.thumbnailsSaved
+	stats.thumbnailErrors = runStats.thumbnailErrors
 	if err != nil {
 		return nil, stats, err
 	}
 	return rows, stats, nil
+}
+
+func inlineJPEGBytes(contents []*genai.Content) []byte {
+	if len(contents) == 0 || len(contents[0].Parts) == 0 || contents[0].Parts[0].InlineData == nil {
+		return nil
+	}
+	return contents[0].Parts[0].InlineData.Data
+}
+
+// newShotThumbnailWriter returns a best-effort GCS thumbnail writer when
+// save_thumbnails is enabled in "frames" mode, or nil otherwise. The storage
+// client is resolved once under sync.Once because worker goroutines run
+// concurrently and BasicRunConfig.GetStorageClient is not synchronized.
+func newShotThumbnailWriter(cfg *common.BasicRunConfig, save bool, mode string) thumbnailWriter {
+	if !save || mode != visualEmbedFrames {
+		return nil
+	}
+	var (
+		once   sync.Once
+		client *storage.Client
+	)
+	return func(ctx context.Context, seq, shotIdx int, jpeg []byte) error {
+		if cfg == nil {
+			return errors.New("missing run config for thumbnail upload")
+		}
+		obj := model.ShotThumbnailRelPath(cfg.InputFile, seq, shotIdx)
+		if obj == "" {
+			return fmt.Errorf("invalid thumbnail path for input %q seg %d shot %d", cfg.InputFile, seq, shotIdx)
+		}
+		once.Do(func() {
+			client = cfg.GetStorageClient()
+		})
+		return writeShotThumbnail(ctx, client, cfg.InputBucket, obj, jpeg)
+	}
+}
+
+// writeShotThumbnail writes JPEG bytes to gs://<bucket>/<object> via the Cloud
+// Storage client (matching writeDerived and uploadFile) with a per-upload
+// timeout. Cancelling the writer context before Close on a Write error prevents
+// finalizing a partial object.
+func writeShotThumbnail(ctx context.Context, client *storage.Client, bucket, object string, data []byte) error {
+	if client == nil {
+		return errors.New("storage client unavailable")
+	}
+	if bucket == "" {
+		return errors.New("empty thumbnail bucket")
+	}
+	if object == "" {
+		return errors.New("empty thumbnail object path")
+	}
+	if len(data) == 0 {
+		return errors.New("empty thumbnail JPEG data")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	wCtx, cancel := context.WithTimeout(ctx, shotThumbnailUploadTimeout)
+	defer cancel()
+	w := client.Bucket(bucket).Object(object).NewWriter(wCtx)
+	w.ContentType = "image/jpeg"
+	w.ChunkSize = shotThumbnailChunkSize
+	if _, err := w.Write(data); err != nil {
+		cancel()
+		_ = w.Close()
+		return err
+	}
+	return w.Close()
+}
+
+func formatShotEmbedStats(stats shotEmbedStats, saveThumbnails bool) string {
+	base := fmt.Sprintf("Shot embeddings: text=%d visual=%d skipped=%d failed=%d mode=%s",
+		stats.text, stats.visual, stats.skipped, stats.failed, stats.mode)
+	if saveThumbnails || stats.thumbnailsSaved > 0 || stats.thumbnailErrors > 0 {
+		return fmt.Sprintf("%s thumbnails_saved=%d thumbnail_errors=%d", base, stats.thumbnailsSaved, stats.thumbnailErrors)
+	}
+	return base
 }
