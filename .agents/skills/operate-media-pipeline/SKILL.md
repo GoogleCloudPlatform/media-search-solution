@@ -213,17 +213,37 @@ done
 # gcloud storage ls "gs://${HIRES}/<orig-file-name>" --project="$PROJECT"
 ```
 
-Show the exact list to the operator and wait for an explicit yes. Once approved, run the repository cleanup script from
-the repository root:
+Show the exact list to the operator and wait for an explicit yes.
 
-```bash
-scripts/cleanup_media_file.sh "$FILE"
-```
+**Hard gate before running `scripts/cleanup_media_file.sh`:**
 
-**Important caveats on `scripts/cleanup_media_file.sh`:**
+- Run `scripts/cleanup_media_file.sh "$FILE"` **only** if the `SELECT` preview returns **exactly one** `media` row and
+  its `media_url` is the intended object. Why: the script matches with `WHERE media_url LIKE '%<arg>'` — a substring
+  match where `_` and `%` act as SQL wildcards (for example `cat.mp4` also matches `wildcat.mp4`).
 
-- **SQL `LIKE` wildcard matching:** The script runs `WHERE media_url LIKE '%<arg>'`. In SQL, `_` matches any single
-  character and a short suffix can match multiple files — always inspect the `SELECT` preview above first.
+  ```bash
+  scripts/cleanup_media_file.sh "$FILE"
+  ```
+
+- If the preview returns **more than one row**, **stop** — do **not** run `scripts/cleanup_media_file.sh`. Either delete
+  the single intended row by exact `media_id` (below, after explicit approval) or wait for #56 (`ENDS_WITH`):
+
+  ```bash
+  MEDIA_ID="<media_id>"
+
+  bq query --project_id="$PROJECT" --use_legacy_sql=false \
+    --parameter="id:STRING:${MEDIA_ID}" \
+    "DELETE FROM \`${PROJECT}.media_ds.segment_embeddings\` WHERE media_id = @id"
+
+  bq query --project_id="$PROJECT" --use_legacy_sql=false \
+    --parameter="id:STRING:${MEDIA_ID}" \
+    "DELETE FROM \`${PROJECT}.media_ds.media\` WHERE id = @id"
+  ```
+
+  Then remove only the GCS objects listed in the preview (after explicit approval).
+
+**Other caveats on `scripts/cleanup_media_file.sh`:**
+
 - **Non-MP4 source uploads:** The script takes a single filename for both buckets. If the original upload was
   `clip.avi` (proxy `clip.mp4`), pass `clip.mp4` to remove BigQuery rows, proxy, and `_derived/*`, then confirm and
   delete `gs://${HIRES}/clip.avi` separately.
