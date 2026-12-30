@@ -400,6 +400,11 @@ resource "google_bigquery_table" "media_ds_asset_profile" {
         "mode": "NULLABLE"
     },
     {
+        "name": "run_id",
+        "type": "STRING",
+        "mode": "NULLABLE"
+    },
+    {
         "name": "created_at",
         "type": "TIMESTAMP",
         "mode": "REQUIRED"
@@ -553,4 +558,45 @@ resource "google_bigquery_table" "media_ds_grounding_rejects" {
     }
 ]
 EOF
+}
+
+# trunk-ignore(checkov/CKV_GCP_80)
+resource "google_bigquery_table" "media_ds_asset_concepts" {
+  dataset_id          = google_bigquery_dataset.media_ds.dataset_id
+  table_id            = "asset_concepts"
+  deletion_protection = false
+  depends_on = [
+    google_bigquery_table.media_ds_asset_profile,
+    google_bigquery_table.media_ds_segment_concepts,
+  ]
+  view {
+    use_legacy_sql = false
+    query          = <<EOF
+WITH latest_runs AS (
+  SELECT
+    media_id,
+    run_id
+  FROM `${google_bigquery_table.media_ds_asset_profile.project}.${google_bigquery_table.media_ds_asset_profile.dataset_id}.${google_bigquery_table.media_ds_asset_profile.table_id}`
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY media_id
+    ORDER BY created_at DESC, run_id DESC
+  ) = 1
+)
+SELECT
+  sc.media_id,
+  sc.axis,
+  sc.scheme,
+  sc.scheme_version,
+  sc.concept_id,
+  COUNT(DISTINCT sc.sequence_number) AS segment_count,
+  AVG(sc.confidence) AS avg_confidence,
+  MAX(sc.confidence) AS max_confidence,
+  MAX(sc.created_at) AS last_grounded_at
+FROM `${google_bigquery_table.media_ds_segment_concepts.project}.${google_bigquery_table.media_ds_segment_concepts.dataset_id}.${google_bigquery_table.media_ds_segment_concepts.table_id}` AS sc
+JOIN latest_runs AS lr
+  ON sc.media_id = lr.media_id
+  AND (sc.run_id = lr.run_id OR (sc.run_id IS NULL AND lr.run_id IS NULL))
+GROUP BY sc.media_id, sc.axis, sc.scheme, sc.scheme_version, sc.concept_id
+EOF
+  }
 }

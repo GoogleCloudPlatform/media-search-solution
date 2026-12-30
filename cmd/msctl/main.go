@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Command msctl manages ontology vocabularies for media-search-solution.
+// Command msctl manages ontology vocabularies and grounding profiles for
+// media-search-solution.
 //
 //	go run ./cmd/msctl ontology validate -scheme=all
 //	go run ./cmd/msctl ontology load -scheme=km_trailer -project=my-project -dry-run
+//	go run ./cmd/msctl profile lint
 package main
 
 import (
@@ -46,6 +48,8 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer, deps c
 		return nil
 	case "ontology":
 		return runOntologyCommand(ctx, args[1:], stdout, stderr, deps)
+	case "profile":
+		return runProfileCommand(args[1:], stdout, stderr)
 	default:
 		printRootUsage(stderr)
 		return fmt.Errorf("unknown command %q", args[0])
@@ -58,4 +62,5 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "Commands:")
 	fmt.Fprintln(w, "  ontology load      Load, validate, optionally embed, and insert ontology schemes into BigQuery.")
 	fmt.Fprintln(w, "  ontology validate  Parse and validate ontology schemes locally without contacting Google Cloud.")
+	fmt.Fprintln(w, "  profile lint       Resolve and validate ontology grounding profiles against the catalog.")
 }

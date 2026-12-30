@@ -1,0 +1,75 @@
+# Copyright 2026 Google, LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Starter ontology grounding profiles for cmd/msctl and the analysis pipeline.
+#
+# Every axis pins a (scheme, scheme_version) registered in catalog.toml.
+# Child profiles inherit from a parent via `extends`; entries in `axes` or
+# `axes_add` with the same `axis` override the parent's entry in place, while
+# new axes are appended in order.
+#
+# Validate changes locally with:
+#   go run ./cmd/msctl profile lint
+
+[[profiles]]
+id = "base"
+version = "1.0"
+axes = [
+  { axis = "topic", scheme = "iptc_mediatopic", scheme_version = "2026-09-30", method = "retrieve_verify", top_k = 25, max_picks = 3, min_confidence = 0.5 },
+  { axis = "suitability", scheme = "brand_safety_matrix", scheme_version = "1.0", method = "enum", max_picks = 4, min_confidence = 0.5 },
+  { axis = "genre", scheme = "iptc_genre", scheme_version = "2024-02-13", method = "enum", max_picks = 2, min_confidence = 0.5 },
+]
+
+[[profiles]]
+id = "film"
+version = "1.0"
+extends = "base"
+segmentation_unit = "scene"
+
+[[profiles]]
+id = "trailer_promo"
+version = "1.0"
+extends = "base"
+segmentation_unit = "beat"
+axes_add = [
+  { axis = "key_moments", scheme = "km_trailer", scheme_version = "1.0", method = "enum", max_picks = 5, min_confidence = 0.5 },
+]
+
+# Bundled-only example profile using only the Tier 1 vocabularies committed in
+# this repository (no external fetch required). Selectable via
+# ims_profile_hint = "bundled_only" on the analyzed low-res proxy object or via
+# category_map when media.category is "bundled_only". Swap km_trailer for
+# km_episodic for episodic content.
+[[profiles]]
+id = "bundled_only"
+version = "1.0"
+axes = [
+  { axis = "suitability", scheme = "brand_safety_matrix", scheme_version = "1.0", method = "enum", max_picks = 4, min_confidence = 0.5 },
+  { axis = "key_moments", scheme = "km_trailer", scheme_version = "1.0", method = "enum", max_picks = 5, min_confidence = 0.5 },
+  { axis = "shot_grammar", scheme = "movielabs_creative_vocabulary", scheme_version = "1.0", method = "enum", max_picks = 3, min_confidence = 0.5 },
+]
+
+# Optional Tier 2 example (disabled by default; keep commented unless you have
+# reviewed the upstream license, enabled `enable_restricted_ontology = true` in
+# Terraform, loaded the scheme into `ontology_restricted` with
+# `msctl ontology load -include-tier2`, and set `[ontology] include_restricted = true`
+# in your runtime config):
+#
+# [[profiles]]
+# id = "film_restricted"
+# version = "1.0"
+# extends = "film"
+# axes_add = [
+#   { axis = "topic", scheme = "iab_content", scheme_version = "3.1", method = "retrieve_verify", top_k = 25, max_picks = 3, min_confidence = 0.5 },
+# ]

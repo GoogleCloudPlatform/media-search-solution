@@ -41,13 +41,14 @@ const (
 
 	defaultShotEmbedConcurrency = 8
 	defaultShotEmbedRPM         = 100
-	defaultShotEmbedCallTimeout = 60 * time.Second
+	defaultEmbedCallTimeout     = 60 * time.Second
 	shotTableCheckTimeout       = 30 * time.Second
 )
 
-// defaultShotEmbedRetryPolicy bounds retries for transient 408/429/5xx,
-// timeout, network, and empty-response errors from EmbedContent.
-var defaultShotEmbedRetryPolicy = cloud.RetryPolicy{
+// embedRetryPolicy bounds retries for transient 408/429/5xx, timeout, network,
+// and empty-response errors from EmbedContent across shot embedding and
+// segment grounding.
+var embedRetryPolicy = cloud.RetryPolicy{
 	Initial:     2 * time.Second,
 	Max:         time.Minute,
 	Budget:      3 * time.Minute,
@@ -189,7 +190,7 @@ func planShotEmbeddingTasks(media *model.Media, mode, localPath string) ([]shotE
 	return tasks, stats
 }
 
-func shotEmbedLimiter(rpm, concurrency int) *rate.Limiter {
+func embedLimiter(rpm, concurrency int) *rate.Limiter {
 	if rpm <= 0 {
 		rpm = defaultShotEmbedRPM
 	}
@@ -235,13 +236,13 @@ func runShotEmbeddingTasks(ctx context.Context, tasks []shotEmbedTask, opts shot
 	}
 	callTimeout := opts.callTimeout
 	if callTimeout <= 0 {
-		callTimeout = defaultShotEmbedCallTimeout
+		callTimeout = defaultEmbedCallTimeout
 	}
 	policy := opts.retryPolicy
 	if policy.Initial <= 0 && policy.Max <= 0 && policy.Budget <= 0 && policy.MaxAttempts <= 0 {
-		policy = defaultShotEmbedRetryPolicy
+		policy = embedRetryPolicy
 	}
-	limiter := shotEmbedLimiter(opts.rpm, concurrency)
+	limiter := embedLimiter(opts.rpm, concurrency)
 
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -539,8 +540,8 @@ func generateShotEmbeddings(
 		expectedDims: int(embeddingCfg.OutputDimensionality),
 		rpm:          embeddingCfg.MaxRequestsPerMinute,
 		concurrency:  shotsCfg.EmbedConcurrency,
-		callTimeout:  defaultShotEmbedCallTimeout,
-		retryPolicy:  defaultShotEmbedRetryPolicy,
+		callTimeout:  defaultEmbedCallTimeout,
+		retryPolicy:  embedRetryPolicy,
 		logf:         log.Printf,
 	})
 	stats.text = runStats.text

@@ -611,6 +611,7 @@ func TestOntologyAndGroundingBigQuerySchemas(t *testing.T) {
 				Confidence:     0.95,
 				Evidence:       bigquery.NullJSON{JSONVal: `{"source":"sidecar"}`, Valid: true},
 				Candidates:     bigquery.NullJSON{JSONVal: `["film"]`, Valid: true},
+				RunID:          "run-1",
 				CreatedAt:      now,
 			},
 		},
@@ -657,5 +658,44 @@ func TestOntologyAndGroundingBigQuerySchemas(t *testing.T) {
 		if _, _, err := (&bigquery.StructSaver{Struct: tc.sample, Schema: tfSchema}).Save(); err != nil {
 			t.Fatalf("StructSaver.Save(%s) failed: %v", tc.resource, err)
 		}
+	}
+}
+
+func TestAssetConceptsViewSelectsLatestRunFromAssetProfile(t *testing.T) {
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tfPath string
+	for {
+		cand := filepath.Join(dir, "build", "terraform", "modules", "bigquery", "main.tf")
+		if _, err := os.Stat(cand); err == nil {
+			tfPath = cand
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatal("could not locate build/terraform/modules/bigquery/main.tf")
+		}
+		dir = parent
+	}
+	raw, err := os.ReadFile(tfPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	re := regexp.MustCompile(`(?s)resource\s+"google_bigquery_table"\s+"media_ds_asset_concepts"\s*\{.*`)
+	m := re.FindString(string(raw))
+	if m == "" {
+		t.Fatalf("could not locate media_ds_asset_concepts resource in %s", tfPath)
+	}
+	for _, want := range []string{
+		"google_bigquery_table.media_ds_asset_profile",
+		"google_bigquery_table.media_ds_segment_concepts",
+		"FROM `${google_bigquery_table.media_ds_asset_profile.project}.${google_bigquery_table.media_ds_asset_profile.dataset_id}.${google_bigquery_table.media_ds_asset_profile.table_id}`",
+		"ORDER BY created_at DESC, run_id DESC",
+		"JOIN latest_runs AS lr",
+		"sc.run_id = lr.run_id",
+	} {
+		assert.Contains(t, m, want, "media_ds_asset_concepts must select each asset's latest run from asset_profile and join segment_concepts on run_id")
 	}
 }
