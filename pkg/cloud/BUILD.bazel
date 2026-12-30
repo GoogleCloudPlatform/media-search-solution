@@ -51,7 +51,6 @@ go_test(
     srcs = [
         "config_test.go",
         "retry_test.go",
-        "shot_thumbnails_test.go",
         "utils_test.go",
     ],
     data = ["//configs:.env.toml"],

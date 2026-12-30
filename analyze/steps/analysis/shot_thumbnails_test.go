@@ -28,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/storage"
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
@@ -100,19 +101,21 @@ func TestShotThumbnailRelPath(t *testing.T) {
 		{name: "dot filename", fileName: ".", seq: 1, shotIdx: 1, want: ""},
 		{name: "dotdot filename", fileName: "..", seq: 1, shotIdx: 1, want: ""},
 		{name: "root slash", fileName: "/", seq: 1, shotIdx: 1, want: ""},
+		{name: "non-positive sequence", fileName: "clip_01.mp4", seq: 0, shotIdx: 1, want: ""},
+		{name: "non-positive shot index", fileName: "clip_01.mp4", seq: 1, shotIdx: 0, want: ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := shotThumbnailRelPath(tc.fileName, tc.seq, tc.shotIdx)
+			got := model.ShotThumbnailRelPath(tc.fileName, tc.seq, tc.shotIdx)
 			if got != tc.want {
-				t.Errorf("shotThumbnailRelPath(%q, %d, %d) = %q, want %q",
+				t.Errorf("model.ShotThumbnailRelPath(%q, %d, %d) = %q, want %q",
 					tc.fileName, tc.seq, tc.shotIdx, got, tc.want)
 			}
 			if got != "" {
 				if !strings.HasPrefix(got, common.DerivedPrefix) {
 					t.Errorf("path %q missing derived prefix %q", got, common.DerivedPrefix)
 				}
-				cfg := &common.BasicRunConfig{InputFile: "clip_01.mp4"}
+				cfg := &common.BasicRunConfig{InputFile: tc.fileName}
 				if strings.HasPrefix(got, clipPrefix(cfg)) {
 					t.Errorf("path %q overlaps clipPrefix %q", got, clipPrefix(cfg))
 				}
@@ -137,7 +140,10 @@ func TestNewShotThumbnailWriterGating(t *testing.T) {
 	}
 	badCfg := &common.BasicRunConfig{InputBucket: "sample-bucket", InputFile: ".."}
 	if err := newShotThumbnailWriter(badCfg, true, visualEmbedFrames)(context.Background(), 1, 1, []byte("x")); err == nil {
-		t.Error("expected error for invalid InputFile basename")
+		t.Error("expected error for invalid InputFile path")
+	}
+	if err := newShotThumbnailWriter(cfg, true, visualEmbedFrames)(context.Background(), 0, 1, []byte("x")); err == nil {
+		t.Error("expected error for non-positive segment sequence")
 	}
 }
 
@@ -176,7 +182,7 @@ func TestRunShotEmbeddingTasksThumbnails(t *testing.T) {
 			saved = make(map[string][]byte)
 		)
 		writer := func(_ context.Context, seq, shotIdx int, jpeg []byte) error {
-			key := shotThumbnailRelPath("v.mp4", seq, shotIdx)
+			key := model.ShotThumbnailRelPath("v.mp4", seq, shotIdx)
 			mu.Lock()
 			saved[key] = append([]byte(nil), jpeg...)
 			mu.Unlock()
@@ -219,6 +225,59 @@ func TestRunShotEmbeddingTasksThumbnails(t *testing.T) {
 		}
 	})
 
+	t.Run("short shot under 350 ms saves thumbnail end-to-end through planner", func(t *testing.T) {
+		media := &model.Media{
+			Id: "m-short",
+			Segments: []*model.Segment{{
+				SequenceNumber: 1,
+				Shots: []*model.Shot{
+					{Index: 1, StartMs: 1000, EndMs: 1200, Description: "Quick flash."}, // 200 ms -> 1 frame (frame_middle)
+					{Index: 2, StartMs: 1200, EndMs: 3200, Description: "Longer shot."}, // 2000 ms -> 3 frames
+				},
+			}},
+		}
+		tasks, _ := planShotEmbeddingTasks(media, visualEmbedFrames, "/mnt/b/short.mp4")
+		// 2 text + 1 short visual + 3 normal visual = 6 tasks
+		if len(tasks) != 6 {
+			t.Fatalf("len(tasks) = %d, want 6", len(tasks))
+		}
+		var (
+			mu           sync.Mutex
+			saved        = make(map[string][]byte)
+			extractCalls atomic.Int32
+		)
+		rows, stats, err := runShotEmbeddingTasks(context.Background(), tasks, shotEmbedOptions{
+			embedder: okEmbedder,
+			extractFrame: func(_ context.Context, _ string, tsMs int64) ([]byte, error) {
+				extractCalls.Add(1)
+				return []byte(fmt.Sprintf("jpg-%d", tsMs)), nil
+			},
+			saveThumbnail: func(_ context.Context, seq, shotIdx int, jpeg []byte) error {
+				mu.Lock()
+				saved[model.ShotThumbnailRelPath("short.mp4", seq, shotIdx)] = append([]byte(nil), jpeg...)
+				mu.Unlock()
+				return nil
+			},
+			modelName:    "test-embed-model",
+			expectedDims: 2,
+			rpm:          60000,
+			concurrency:  4,
+			retryPolicy:  fastRetryPolicy(),
+		})
+		if err != nil {
+			t.Fatalf("runShotEmbeddingTasks error = %v", err)
+		}
+		if len(rows) != 6 || extractCalls.Load() != 4 || stats.thumbnailsSaved != 2 || stats.thumbnailErrors != 0 {
+			t.Fatalf("len(rows)=%d extractCalls=%d stats=%+v", len(rows), extractCalls.Load(), stats)
+		}
+		if got := string(saved["_derived/thumbnails/short.mp4/seg_1_shot_1.jpg"]); got != "jpg-1100" {
+			t.Errorf("short shot thumbnail = %q, want jpg-1100", got)
+		}
+		if got := string(saved["_derived/thumbnails/short.mp4/seg_1_shot_2.jpg"]); got != "jpg-2200" {
+			t.Errorf("normal shot thumbnail = %q, want jpg-2200", got)
+		}
+	})
+
 	t.Run("disabled writes zero thumbnails", func(t *testing.T) {
 		tasks := []shotEmbedTask{
 			{mediaID: "m1", seq: 1, shotIdx: 1, kind: model.ShotEmbeddingKindFrameMiddle, framePath: "/mnt/b/v.mp4", frameTimeMs: 500},
@@ -242,16 +301,21 @@ func TestRunShotEmbeddingTasksThumbnails(t *testing.T) {
 		}
 	})
 
-	t.Run("write error is best-effort and still returns embeddings", func(t *testing.T) {
+	t.Run("write error and upload timeout are best-effort and still return embeddings", func(t *testing.T) {
 		tasks := []shotEmbedTask{
 			{mediaID: "m1", seq: 1, shotIdx: 1, kind: model.ShotEmbeddingKindFrameMiddle, framePath: "/mnt/b/v.mp4", frameTimeMs: 500},
 			{mediaID: "m1", seq: 1, shotIdx: 2, kind: model.ShotEmbeddingKindFrameMiddle, framePath: "/mnt/b/v.mp4", frameTimeMs: 1500},
+			{mediaID: "m1", seq: 1, shotIdx: 3, kind: model.ShotEmbeddingKindFrameMiddle, framePath: "/mnt/b/v.mp4", frameTimeMs: 2500},
 		}
 		writer := func(_ context.Context, _, shotIdx int, _ []byte) error {
-			if shotIdx == 1 {
+			switch shotIdx {
+			case 1:
 				return errors.New("permission denied")
+			case 2:
+				return context.DeadlineExceeded
+			default:
+				return nil
 			}
-			return nil
 		}
 		var (
 			logMu sync.Mutex
@@ -275,14 +339,57 @@ func TestRunShotEmbeddingTasksThumbnails(t *testing.T) {
 		if err != nil {
 			t.Fatalf("runShotEmbeddingTasks error = %v, want nil (best-effort)", err)
 		}
-		if len(rows) != 2 {
-			t.Fatalf("len(rows) = %d, want 2 (embedding must still succeed)", len(rows))
+		if len(rows) != 3 {
+			t.Fatalf("len(rows) = %d, want 3 (embeddings must still succeed)", len(rows))
 		}
-		if stats.visual != 2 || stats.failed != 0 || stats.thumbnailsSaved != 1 || stats.thumbnailErrors != 1 {
-			t.Errorf("stats = %+v, want visual=2 failed=0 thumbnailsSaved=1 thumbnailErrors=1", stats)
+		if stats.visual != 3 || stats.failed != 0 || stats.thumbnailsSaved != 1 || stats.thumbnailErrors != 2 {
+			t.Errorf("stats = %+v, want visual=3 failed=0 thumbnailsSaved=1 thumbnailErrors=2", stats)
 		}
-		if len(logs) != 1 || !strings.Contains(logs[0], "thumbnail write failed") {
-			t.Errorf("logs = %v, want 1 thumbnail warning", logs)
+		if len(logs) != 2 {
+			t.Errorf("logs = %v, want 2 thumbnail warnings", logs)
+		}
+		for _, msg := range logs {
+			if !strings.Contains(msg, "thumbnail write failed") {
+				t.Errorf("unexpected log message %q", msg)
+			}
+		}
+	})
+
+	t.Run("task cancellation during thumbnail write returns ctx.Err with no warning or error count", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		tasks := []shotEmbedTask{
+			{mediaID: "m1", seq: 1, shotIdx: 1, kind: model.ShotEmbeddingKindFrameMiddle, framePath: "/mnt/b/v.mp4", frameTimeMs: 500},
+		}
+		var (
+			logMu sync.Mutex
+			logs  []string
+		)
+		_, stats, err := runShotEmbeddingTasks(ctx, tasks, shotEmbedOptions{
+			embedder:     okEmbedder,
+			extractFrame: func(_ context.Context, _ string, _ int64) ([]byte, error) { return []byte("jpeg"), nil },
+			saveThumbnail: func(wctx context.Context, _, _ int, _ []byte) error {
+				cancel()
+				return wctx.Err()
+			},
+			modelName:    "test-embed-model",
+			expectedDims: 2,
+			rpm:          60000,
+			concurrency:  1,
+			retryPolicy:  fastRetryPolicy(),
+			logf: func(format string, args ...any) {
+				logMu.Lock()
+				logs = append(logs, fmt.Sprintf(format, args...))
+				logMu.Unlock()
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if len(logs) != 0 {
+			t.Errorf("logs = %v, want no thumbnail warnings on cancellation", logs)
+		}
+		if stats.thumbnailsSaved != 0 || stats.thumbnailErrors != 0 {
+			t.Errorf("stats = %+v, want zero thumbnail counts on cancellation", stats)
 		}
 	})
 
@@ -414,6 +521,24 @@ func TestWriteShotThumbnailGCS(t *testing.T) {
 		defer errClient.Close()
 		if err := writeShotThumbnail(ctx, errClient, "sample-bucket", "_derived/thumbnails/sample.mp4/seg_1_shot_1.jpg", wantPayload); err == nil {
 			t.Error("expected error on HTTP 403 upload response")
+		}
+	})
+
+	t.Run("respects context deadline on stalled upload", func(t *testing.T) {
+		stallClient, err := storage.NewClient(ctx, option.WithHTTPClient(&http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}),
+		}), option.WithoutAuthentication())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stallClient.Close()
+		tctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		if err := writeShotThumbnail(tctx, stallClient, "sample-bucket", "_derived/thumbnails/sample.mp4/seg_1_shot_1.jpg", wantPayload); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("stalled upload err = %v, want context.DeadlineExceeded", err)
 		}
 	})
 

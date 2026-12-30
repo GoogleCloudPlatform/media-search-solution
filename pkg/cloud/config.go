@@ -241,10 +241,11 @@ type Shots struct {
 	// EmbedConcurrency limits parallel shot-embedding requests (default 8 when <= 0).
 	EmbedConcurrency int `toml:"embed_concurrency"`
 	// SaveThumbnails persists each shot's extracted frame_middle JPEG to
-	// _derived/thumbnails/<basename>/seg_<seq>_shot_<index>.jpg in the analyzed
-	// media bucket when Embed is true and VisualEmbedding is "frames". Writes are
-	// best-effort and reuse the already-extracted frame without extra ffmpeg
-	// passes; defaults to false when omitted.
+	// _derived/thumbnails/<file>/seg_<seq>_shot_<index>.jpg (preserving
+	// normalized subdirectory prefixes via model.ShotThumbnailRelPath) in the
+	// analyzed media bucket when Embed is true and VisualEmbedding is "frames".
+	// Writes are best-effort and reuse the already-extracted frame without extra
+	// ffmpeg passes; defaults to false when omitted.
 	SaveThumbnails bool `toml:"save_thumbnails"`
 }
 

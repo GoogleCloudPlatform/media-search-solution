@@ -308,3 +308,61 @@ embed_concurrency = 4
 		}
 	})
 }
+
+func TestShotsSaveThumbnailsConfig(t *testing.T) {
+	t.Run("repo env.toml defaults", func(t *testing.T) {
+		cfg := NewConfig()
+		if _, err := toml.DecodeFile(filepath.Join("..", "..", "configs", ".env.toml"), cfg); err != nil {
+			t.Fatal(err)
+		}
+		if !cfg.Shots.SaveThumbnails {
+			t.Error("configs/.env.toml Shots.SaveThumbnails = false, want true")
+		}
+	})
+
+	tests := []struct {
+		name  string
+		files []string
+		want  bool
+	}{
+		{
+			name:  "omitted defaults to false",
+			files: []string{"[shots]\nenabled = true\nembed = true\n"},
+			want:  false,
+		},
+		{
+			name:  "explicit true",
+			files: []string{"[shots]\nsave_thumbnails = true\n"},
+			want:  true,
+		},
+		{
+			name: "overlay overrides true to false",
+			files: []string{
+				"[shots]\nsave_thumbnails = true\n",
+				"[shots]\nsave_thumbnails = false\n",
+			},
+			want: false,
+		},
+		{
+			name: "overlay without key keeps base value",
+			files: []string{
+				"[shots]\nsave_thumbnails = true\n",
+				"[shots]\nembed = true\n",
+			},
+			want: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := NewConfig()
+			for _, src := range tc.files {
+				if _, err := toml.Decode(src, cfg); err != nil {
+					t.Fatalf("toml.Decode(%q) error: %v", src, err)
+				}
+			}
+			if cfg.Shots.SaveThumbnails != tc.want {
+				t.Errorf("Shots.SaveThumbnails = %v, want %v", cfg.Shots.SaveThumbnails, tc.want)
+			}
+		})
+	}
+}

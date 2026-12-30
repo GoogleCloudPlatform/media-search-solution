@@ -20,9 +20,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"path"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,6 +44,10 @@ const (
 	defaultShotEmbedRPM         = 100
 	defaultShotEmbedCallTimeout = 60 * time.Second
 	shotTableCheckTimeout       = 30 * time.Second
+	shotThumbnailUploadTimeout  = 30 * time.Second
+	// shotThumbnailChunkSize caps storage.Writer's per-upload buffer at GCS's
+	// 256 KiB chunk multiple instead of the 16 MiB default (thumbnails are ~20-40 KB).
+	shotThumbnailChunkSize = 256 * 1024
 )
 
 // defaultShotEmbedRetryPolicy bounds retries for transient 408/429/5xx,
@@ -579,29 +581,6 @@ func generateShotEmbeddings(
 	return rows, stats, nil
 }
 
-// shotThumbnailRelPath returns the deterministic derived GCS object path for a
-// shot's frame_middle JPEG: _derived/thumbnails/<file>/seg_<seq>_shot_<shotIdx>.jpg.
-// Subdirectory prefixes are preserved so identically named files in different
-// folders do not collide. Leading slashes are stripped, paths are normalized
-// with path.Clean, and empty, ".", "..", trailing-slash, or any path containing
-// a ".." traversal segment returns an empty string.
-func shotThumbnailRelPath(fileName string, seq, shotIdx int) string {
-	for _, seg := range strings.Split(fileName, "/") {
-		if seg == ".." {
-			return ""
-		}
-	}
-	trimmed := strings.TrimLeft(fileName, "/")
-	if trimmed == "" || strings.HasSuffix(trimmed, "/") {
-		return ""
-	}
-	cleaned := path.Clean(trimmed)
-	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") || strings.HasSuffix(cleaned, "/..") {
-		return ""
-	}
-	return fmt.Sprintf("%sthumbnails/%s/seg_%d_shot_%d.jpg", common.DerivedPrefix, cleaned, seq, shotIdx)
-}
-
 func inlineJPEGBytes(contents []*genai.Content) []byte {
 	if len(contents) == 0 || len(contents[0].Parts) == 0 || contents[0].Parts[0].InlineData == nil {
 		return nil
@@ -625,9 +604,9 @@ func newShotThumbnailWriter(cfg *common.BasicRunConfig, save bool, mode string) 
 		if cfg == nil {
 			return errors.New("missing run config for thumbnail upload")
 		}
-		obj := shotThumbnailRelPath(cfg.InputFile, seq, shotIdx)
+		obj := model.ShotThumbnailRelPath(cfg.InputFile, seq, shotIdx)
 		if obj == "" {
-			return fmt.Errorf("invalid input file name %q for thumbnail path", cfg.InputFile)
+			return fmt.Errorf("invalid thumbnail path for input %q seg %d shot %d", cfg.InputFile, seq, shotIdx)
 		}
 		once.Do(func() {
 			client = cfg.GetStorageClient()
@@ -637,8 +616,9 @@ func newShotThumbnailWriter(cfg *common.BasicRunConfig, save bool, mode string) 
 }
 
 // writeShotThumbnail writes JPEG bytes to gs://<bucket>/<object> via the Cloud
-// Storage client (matching writeDerived and uploadFile). Cancelling the writer
-// context before Close on a Write error prevents finalizing a partial object.
+// Storage client (matching writeDerived and uploadFile) with a per-upload
+// timeout. Cancelling the writer context before Close on a Write error prevents
+// finalizing a partial object.
 func writeShotThumbnail(ctx context.Context, client *storage.Client, bucket, object string, data []byte) error {
 	if client == nil {
 		return errors.New("storage client unavailable")
@@ -652,10 +632,14 @@ func writeShotThumbnail(ctx context.Context, client *storage.Client, bucket, obj
 	if len(data) == 0 {
 		return errors.New("empty thumbnail JPEG data")
 	}
-	wCtx, cancel := context.WithCancel(ctx)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	wCtx, cancel := context.WithTimeout(ctx, shotThumbnailUploadTimeout)
 	defer cancel()
 	w := client.Bucket(bucket).Object(object).NewWriter(wCtx)
 	w.ContentType = "image/jpeg"
+	w.ChunkSize = shotThumbnailChunkSize
 	if _, err := w.Write(data); err != nil {
 		cancel()
 		_ = w.Close()
