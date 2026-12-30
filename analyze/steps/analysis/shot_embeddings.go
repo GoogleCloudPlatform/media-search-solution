@@ -42,6 +42,7 @@ const (
 	defaultShotEmbedConcurrency = 8
 	defaultShotEmbedRPM         = 100
 	defaultShotEmbedCallTimeout = 60 * time.Second
+	shotTableCheckTimeout       = 30 * time.Second
 )
 
 // defaultShotEmbedRetryPolicy bounds retries for transient 408/429/5xx,
@@ -408,7 +409,12 @@ func isBigQueryNotFound(err error) bool {
 }
 
 func shotEmbeddingTableExists(ctx context.Context, bq *bigquery.Client, dataset, table string) (bool, error) {
-	if _, err := bq.Dataset(dataset).Table(table).Metadata(ctx); err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tctx, cancel := context.WithTimeout(ctx, shotTableCheckTimeout)
+	defer cancel()
+	if _, err := bq.Dataset(dataset).Table(table).Metadata(tctx); err != nil {
 		if isBigQueryNotFound(err) {
 			return false, nil
 		}
@@ -458,7 +464,12 @@ func generateShotEmbeddingsLogicFunc(config *common.GenaiStepConfig) func() (str
 
 		exists, err := shotEmbeddingTableExists(config.BasicRunConfig.Ctx, bqClient, bqDataset, bqShotEmbeddingTable)
 		if err != nil {
-			return "", fmt.Errorf("checking shot embedding table %s.%s: %w", bqDataset, bqShotEmbeddingTable, err)
+			if config.BasicRunConfig.Ctx != nil && config.BasicRunConfig.Ctx.Err() != nil {
+				return "", config.BasicRunConfig.Ctx.Err()
+			}
+			log.Printf("Warning: could not check BigQuery table %s.%s (%v); skipping shot embeddings",
+				bqDataset, bqShotEmbeddingTable, err)
+			return "skipped shot embeddings: table check failed", nil
 		}
 		if !exists {
 			log.Printf("Warning: BigQuery table %s.%s not found (run terraform apply before enabling shots.embed); skipping shot embeddings",

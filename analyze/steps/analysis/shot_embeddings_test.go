@@ -182,8 +182,25 @@ func TestShotEmbeddingTableExistsAndSavers(t *testing.T) {
 		t.Errorf("404 -> (%v, %v), want (false, nil)", ok, err)
 	}
 	statusCode.Store(http.StatusInternalServerError)
-	if ok, err := shotEmbeddingTableExists(ctx, client, "media_ds", "shot_embeddings"); err == nil || ok {
+	errCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if ok, err := shotEmbeddingTableExists(errCtx, client, "media_ds", "shot_embeddings"); err == nil || ok {
 		t.Errorf("500 -> (%v, %v), want (false, non-nil err)", ok, err)
+	}
+
+	// Verify generateShotEmbeddingsLogicFunc skips with nil error on 404 (missing) and non-404 errors (e.g. 403).
+	cfg := cloud.NewConfig()
+	cfg.BigQueryDataSource.DatasetName = "media_ds"
+	cfg.BigQueryDataSource.ShotEmbeddingTable = "shot_embeddings"
+	stepCfg := &common.GenaiStepConfig{
+		BasicStepConfig: common.BasicStepConfig{BasicRunConfig: &common.BasicRunConfig{Ctx: ctx}},
+		GenaiRunConfig:  &common.GenaiRunConfig{CloudConfig: cfg, BigQueryClient: client},
+	}
+	for _, code := range []int32{http.StatusNotFound, http.StatusForbidden} {
+		statusCode.Store(code)
+		if out, err := generateShotEmbeddingsLogicFunc(stepCfg)(); err != nil || !strings.Contains(out, "skipped") {
+			t.Errorf("status %d logic -> (%q, %v), want skipped without error", code, out, err)
+		}
 	}
 
 	savers, err := shotEmbeddingSavers([]*model.ShotEmbedding{
