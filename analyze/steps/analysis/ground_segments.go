@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"log"
 	"math"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -36,7 +35,6 @@ import (
 
 	"cloud.google.com/go/bigquery"
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
-	"github.com/GoogleCloudPlatform/media-search-solution/pkg/batch"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/cloud"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/ontology"
@@ -56,9 +54,15 @@ const (
 	defaultCatalogPath          = "configs/ontologies/catalog.toml"
 	defaultProfilesPath         = "configs/ontologies/profiles.toml"
 	defaultVerifyModelKey       = "critical-flash"
+	defaultVerifyThinkingLevel  = "low"
 	defaultGroundingConcurrency = 6
 	defaultVerifyRateLimit      = 60
+	defaultVerifyCallTimeout    = 120 * time.Second
+	groundingStagePrefix        = "_grounding_staging"
 
+	// profileHintMetadataKey is read from custom metadata on the analyzed
+	// low-res proxy GCS object. Note: the proxy step does not currently copy
+	// custom metadata from the high-res upload object.
 	profileHintMetadataKey = "ims_profile_hint"
 
 	// Trailers longer than 10 minutes are treated as misclassified by
@@ -86,10 +90,8 @@ const (
 	qryLoadSegmentEmbeddings        = "SELECT sequence_number, embeddings FROM `%s` WHERE media_id = @media_id AND model_name = @model_name AND ARRAY_LENGTH(embeddings) = @dims"
 	qryLoadSegmentEmbeddingsAnyDims = "SELECT sequence_number, embeddings FROM `%s` WHERE media_id = @media_id AND model_name = @model_name AND ARRAY_LENGTH(embeddings) > 0"
 	qryConceptKnn                   = "SELECT base.concept_id FROM VECTOR_SEARCH((SELECT concept_id, embedding FROM `%s` WHERE scheme = @scheme AND scheme_version = @scheme_version AND status = 'active' AND embedding_model = @model_name AND ARRAY_LENGTH(embedding) = @dims), 'embedding', (SELECT [ %s ] AS embed), top_k => %d, distance_type => 'EUCLIDEAN') ORDER BY distance ASC"
-	qryConceptKnnWithRoot           = "SELECT base.concept_id FROM VECTOR_SEARCH((SELECT concept_id, embedding FROM `%s` WHERE scheme = @scheme AND scheme_version = @scheme_version AND status = 'active' AND embedding_model = @model_name AND ARRAY_LENGTH(embedding) = @dims AND (concept_id IN UNNEST(@subtree_ids) OR @root IN UNNEST(path))), 'embedding', (SELECT [ %s ] AS embed), top_k => %d, distance_type => 'EUCLIDEAN') ORDER BY distance ASC"
+	qryConceptKnnWithRoot           = "SELECT base.concept_id FROM VECTOR_SEARCH((SELECT concept_id, embedding FROM `%s` WHERE scheme = @scheme AND scheme_version = @scheme_version AND status = 'active' AND embedding_model = @model_name AND ARRAY_LENGTH(embedding) = @dims AND concept_id IN UNNEST(@subtree_ids)), 'embedding', (SELECT [ %s ] AS embed), top_k => %d, distance_type => 'EUCLIDEAN') ORDER BY distance ASC"
 )
-
-var groundingBQIdentRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 var lexicalStopwords = map[string]struct{}{
 	"and": {}, "are": {}, "but": {}, "for": {}, "from": {}, "had": {},
@@ -111,13 +113,20 @@ type conceptSearchRequest struct {
 	TopK          int
 }
 
+type groundingCommitRequest struct {
+	MediaID      string
+	RunID        string
+	ReplaceRun   bool
+	AssetProfile ontology.AssetProfile
+	Assertions   []ontology.SegmentConcept
+	Rejects      []ontology.GroundingReject
+}
+
 type groundingStore interface {
 	LoadActiveConcepts(ctx context.Context, dataset, scheme, schemeVersion string) ([]ontology.Concept, error)
 	LoadSegmentEmbeddings(ctx context.Context, mediaID, modelName string, dims int) (map[int][]float64, error)
 	VectorSearchConcepts(ctx context.Context, req conceptSearchRequest) ([]string, error)
-	InsertAssetProfile(ctx context.Context, row ontology.AssetProfile) error
-	InsertSegmentConcepts(ctx context.Context, rows []ontology.SegmentConcept) error
-	InsertGroundingRejects(ctx context.Context, rows []ontology.GroundingReject) error
+	CommitGroundingRun(ctx context.Context, req groundingCommitRequest) error
 }
 
 type segmentVerifier interface {
@@ -132,14 +141,15 @@ type groundingStats struct {
 }
 
 type groundingOptions struct {
-	store        groundingStore
-	verifier     segmentVerifier
-	modelName    string
-	embedder     contentEmbedder
-	embeddingCfg cloud.VertexAiEmbeddingModel
-	retryPolicy  cloud.RetryPolicy
-	now          func() time.Time
-	logf         func(string, ...any)
+	store            groundingStore
+	verifier         segmentVerifier
+	modelName        string
+	embedder         contentEmbedder
+	embeddingCfg     cloud.VertexAiEmbeddingModel
+	embedCallTimeout time.Duration
+	retryPolicy      cloud.RetryPolicy
+	now              func() time.Time
+	logf             func(string, ...any)
 }
 
 type conceptTokens struct {
@@ -177,7 +187,8 @@ func groundSegmentsLogicFunc(config *common.GenaiStepConfig) func() (string, err
 		ctx := config.BasicRunConfig.Ctx
 		now := time.Now().UTC()
 
-		ontCfg, err := normalizeOntologyConfig(config.GenaiRunConfig.CloudConfig.Ontology, now)
+		rawOntCfg := config.GenaiRunConfig.CloudConfig.Ontology
+		ontCfg, err := normalizeOntologyConfig(rawOntCfg, now)
 		if err != nil {
 			return "", err
 		}
@@ -201,7 +212,7 @@ func groundSegmentsLogicFunc(config *common.GenaiStepConfig) func() (string, err
 			return "", err
 		}
 
-		verifyModel, modelName, err := buildVerifyModel(config.GenaiRunConfig, ontCfg.VerifyModel)
+		verifyModel, modelName, err := buildVerifyModel(config.GenaiRunConfig, ontCfg.VerifyModel, ontCfg.VerifyThinkingLevel)
 		if err != nil {
 			return "", err
 		}
@@ -232,20 +243,24 @@ func groundSegmentsLogicFunc(config *common.GenaiStepConfig) func() (string, err
 			groundingRejectsTable: ontCfg.GroundingRejectsTable,
 		}
 		verifier := &geminiSegmentVerifier{
-			model:    verifyModel,
-			counters: config.Counters,
+			model:       verifyModel,
+			counters:    config.Counters,
+			callTimeout: defaultVerifyCallTimeout,
 		}
 
 		embeddingCfg := config.GenaiRunConfig.CloudConfig.EmbeddingModels["multi-lingual"]
-		resolved, assetProfile, stats, err := runGrounding(ctx, media, objMetadata, ontCfg, cat, pf, groundingOptions{
-			store:        store,
-			verifier:     verifier,
-			modelName:    modelName,
-			embedder:     config.GenaiRunConfig.GenAIEmbedding,
-			embeddingCfg: embeddingCfg,
-			retryPolicy:  defaultShotEmbedRetryPolicy,
-			now:          func() time.Time { return time.Now().UTC() },
-			logf:         log.Printf,
+		// Pass rawOntCfg so runGrounding knows whether RunID was pinned by
+		// config (fixed run_id triggers DELETE+INSERT in the transaction).
+		resolved, assetProfile, stats, err := runGrounding(ctx, media, objMetadata, rawOntCfg, cat, pf, groundingOptions{
+			store:            store,
+			verifier:         verifier,
+			modelName:        modelName,
+			embedder:         config.GenaiRunConfig.GenAIEmbedding,
+			embeddingCfg:     embeddingCfg,
+			embedCallTimeout: defaultEmbedCallTimeout,
+			retryPolicy:      embedRetryPolicy,
+			now:              func() time.Time { return time.Now().UTC() },
+			logf:             log.Printf,
 		})
 		if err != nil {
 			return "", err
@@ -254,39 +269,70 @@ func groundSegmentsLogicFunc(config *common.GenaiStepConfig) func() (string, err
 		log.Printf("Grounding: profile=%s (%s) segments=%d assertions=%d rejects=%d failed=%d",
 			resolved.ID, assetProfile.Method, stats.segments, stats.assertions, stats.rejects, stats.failed)
 		return fmt.Sprintf("profile=%s segments=%d assertions=%d rejects=%d failed=%d run_id=%s",
-			resolved.ID, stats.segments, stats.assertions, stats.rejects, stats.failed, ontCfg.RunID), nil
+			resolved.ID, stats.segments, stats.assertions, stats.rejects, stats.failed, assetProfile.RunID), nil
+	}
+}
+
+func resolveVerifyThinkingLevel(v string) (genai.ThinkingLevel, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "low":
+		return genai.ThinkingLevelLow, nil
+	case "medium":
+		return genai.ThinkingLevelMedium, nil
+	case "high":
+		return genai.ThinkingLevelHigh, nil
+	case "default":
+		return "", nil
+	default:
+		return "", fmt.Errorf("invalid ontology.verify_thinking_level %q: must be \"low\", \"medium\", \"high\", or \"default\"", v)
 	}
 }
 
 func normalizeOntologyConfig(cfg cloud.Ontology, now time.Time) (cloud.Ontology, error) {
-	if strings.TrimSpace(cfg.Dataset) == "" {
+	cfg.Dataset = strings.TrimSpace(cfg.Dataset)
+	if cfg.Dataset == "" {
 		cfg.Dataset = defaultOntologyDataset
 	}
-	if strings.TrimSpace(cfg.RestrictedDataset) == "" {
+	cfg.RestrictedDataset = strings.TrimSpace(cfg.RestrictedDataset)
+	if cfg.RestrictedDataset == "" {
 		cfg.RestrictedDataset = defaultRestrictedDataset
 	}
-	if strings.TrimSpace(cfg.AssetProfileTable) == "" {
+	cfg.AssetProfileTable = strings.TrimSpace(cfg.AssetProfileTable)
+	if cfg.AssetProfileTable == "" {
 		cfg.AssetProfileTable = defaultAssetProfileTable
 	}
-	if strings.TrimSpace(cfg.SegmentConceptsTable) == "" {
+	cfg.SegmentConceptsTable = strings.TrimSpace(cfg.SegmentConceptsTable)
+	if cfg.SegmentConceptsTable == "" {
 		cfg.SegmentConceptsTable = defaultSegmentConceptsTable
 	}
-	if strings.TrimSpace(cfg.GroundingRejectsTable) == "" {
+	cfg.GroundingRejectsTable = strings.TrimSpace(cfg.GroundingRejectsTable)
+	if cfg.GroundingRejectsTable == "" {
 		cfg.GroundingRejectsTable = defaultGroundingRejectTable
 	}
-	if strings.TrimSpace(cfg.CatalogPath) == "" {
+	cfg.CatalogPath = strings.TrimSpace(cfg.CatalogPath)
+	if cfg.CatalogPath == "" {
 		cfg.CatalogPath = defaultCatalogPath
 	}
-	if strings.TrimSpace(cfg.ProfilesPath) == "" {
+	cfg.ProfilesPath = strings.TrimSpace(cfg.ProfilesPath)
+	if cfg.ProfilesPath == "" {
 		cfg.ProfilesPath = defaultProfilesPath
 	}
-	if strings.TrimSpace(cfg.VerifyModel) == "" {
+	cfg.VerifyModel = strings.TrimSpace(cfg.VerifyModel)
+	if cfg.VerifyModel == "" {
 		cfg.VerifyModel = defaultVerifyModelKey
+	}
+	cfg.VerifyThinkingLevel = strings.ToLower(strings.TrimSpace(cfg.VerifyThinkingLevel))
+	if cfg.VerifyThinkingLevel == "" {
+		cfg.VerifyThinkingLevel = defaultVerifyThinkingLevel
+	}
+	if _, err := resolveVerifyThinkingLevel(cfg.VerifyThinkingLevel); err != nil {
+		return cloud.Ontology{}, err
 	}
 	if cfg.Concurrency <= 0 {
 		cfg.Concurrency = defaultGroundingConcurrency
 	}
-	if strings.TrimSpace(cfg.RunID) == "" {
+	cfg.RunID = strings.TrimSpace(cfg.RunID)
+	if cfg.RunID == "" {
 		if now.IsZero() {
 			now = time.Now().UTC()
 		}
@@ -300,7 +346,7 @@ func normalizeOntologyConfig(cfg cloud.Ontology, now time.Time) (cloud.Ontology,
 		"segment_concepts_table":  cfg.SegmentConceptsTable,
 		"grounding_rejects_table": cfg.GroundingRejectsTable,
 	} {
-		if !groundingBQIdentRe.MatchString(ident) {
+		if !ontology.ValidBQIdent(ident) {
 			return cloud.Ontology{}, fmt.Errorf("invalid ontology.%s identifier %q", name, ident)
 		}
 	}
@@ -311,12 +357,17 @@ func normalizeOntologyConfig(cfg cloud.Ontology, now time.Time) (cloud.Ontology,
 }
 
 // buildVerifyModel returns a fresh QuotaAwareGenerativeAIModel based on the
-// configured agent model key with Temperature pinned to 0.0 and JSON output.
+// configured agent model key with Temperature pinned to 0.0, JSON output, and
+// ThinkingLevel set (with ThinkingBudget cleared so Vertex AI accepts it).
 // A new wrapper is constructed rather than copying the struct by value because
 // QuotaAwareGenerativeAIModel embeds a rate.Limiter (containing a mutex).
-func buildVerifyModel(runCfg *common.GenaiRunConfig, modelKey string) (*cloud.QuotaAwareGenerativeAIModel, string, error) {
+func buildVerifyModel(runCfg *common.GenaiRunConfig, modelKey, thinkingLevel string) (*cloud.QuotaAwareGenerativeAIModel, string, error) {
 	if runCfg == nil {
 		return nil, "", errors.New("genai run config must not be nil")
+	}
+	tl, err := resolveVerifyThinkingLevel(thinkingLevel)
+	if err != nil {
+		return nil, "", err
 	}
 	base, ok := runCfg.AgentModels[modelKey]
 	if !ok || base == nil {
@@ -330,6 +381,16 @@ func buildVerifyModel(runCfg *common.GenaiRunConfig, modelKey string) (*cloud.Qu
 	genCfg.ResponseMIMEType = "application/json"
 	genCfg.SystemInstruction = nil
 	genCfg.Tools = []*genai.Tool{}
+	if tl != "" {
+		var tc genai.ThinkingConfig
+		if genCfg.ThinkingConfig != nil {
+			tc = *genCfg.ThinkingConfig
+		}
+		tc.ThinkingLevel = tl
+		// Vertex AI rejects requests that set both ThinkingLevel and ThinkingBudget.
+		tc.ThinkingBudget = nil
+		genCfg.ThinkingConfig = &tc
+	}
 
 	var (
 		modelCfg  cloud.VertexAiLLMModel
@@ -366,10 +427,32 @@ func datasetForScheme(m ontology.SchemeManifest, cfg cloud.Ontology) (string, er
 	}
 }
 
+func formatMissingConceptsRemediation(m ontology.SchemeManifest) string {
+	if strings.TrimSpace(m.DefaultSource) != "" {
+		return fmt.Sprintf("go run ./cmd/msctl ontology load -scheme=%s -project=$PROJECT_ID", m.Scheme)
+	}
+	defName := strings.TrimSpace(m.Options["default_filename"])
+	if m.Tier == 2 {
+		srcHint := "/tmp/taxonomies/tier2/"
+		if defName != "" {
+			srcHint += defName
+		}
+		return fmt.Sprintf("scripts/fetch_taxonomies.sh /tmp/taxonomies --include-tier2 --accept-tier2-license && go run ./cmd/msctl ontology load -scheme=%s -source=%s -include-tier2 -project=$PROJECT_ID", m.Scheme, srcHint)
+	}
+	srcHint := "/tmp/taxonomies/tier1/"
+	if strings.HasPrefix(m.Scheme, "iptc_") && defName != "" {
+		srcHint = "/tmp/taxonomies/tier1/iptc/" + defName
+	} else if defName != "" {
+		srcHint += defName
+	}
+	return fmt.Sprintf("scripts/fetch_taxonomies.sh /tmp/taxonomies && go run ./cmd/msctl ontology load -scheme=%s -source=%s -project=$PROJECT_ID (or select the bundled_only profile)", m.Scheme, srcHint)
+}
+
 // routeProfile selects the ontology profile for media using an optional
 // ims_profile_hint GCS metadata value first, then mapping media.Category
 // (movie/film -> film; trailer/trailer_comp -> trailer_promo when duration is
-// unknown or <= 600s, else film when >= 1800s or base; otherwise base).
+// unknown or <= 600s, else film when >= 1800s or base; bundled_only ->
+// bundled_only; otherwise base).
 func routeProfile(pf *profiles.ProfileFile, media *model.Media, objMetadata map[string]string, now time.Time) (*profiles.ResolvedProfile, ontology.AssetProfile, error) {
 	if pf == nil {
 		return nil, ontology.AssetProfile{}, errors.New("profiles file must not be nil")
@@ -423,6 +506,11 @@ func routeProfile(pf *profiles.ProfileFile, media *model.Media, objMetadata map[
 				profileID = "trailer_promo"
 				confidence = 0.8
 			}
+		case "bundled_only":
+			if pf.Has("bundled_only") {
+				profileID = "bundled_only"
+				confidence = 0.8
+			}
 		}
 		if profileID == "" {
 			profileID = "base"
@@ -455,6 +543,9 @@ func runGrounding(
 	pf *profiles.ProfileFile,
 	opts groundingOptions,
 ) (*profiles.ResolvedProfile, ontology.AssetProfile, groundingStats, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, ontology.AssetProfile{}, groundingStats{}, err
+	}
 	if opts.now == nil {
 		opts.now = func() time.Time { return time.Now().UTC() }
 	}
@@ -463,11 +554,12 @@ func runGrounding(
 	}
 	now := opts.now().UTC()
 
+	fixedRunID := strings.TrimSpace(ontCfg.RunID) != ""
 	ontCfg, err := normalizeOntologyConfig(ontCfg, now)
 	if err != nil {
 		return nil, ontology.AssetProfile{}, groundingStats{}, err
 	}
-	if errs := profiles.Lint(pf, cat, ontCfg.IncludeRestricted); len(errs) > 0 {
+	if _, errs := profiles.Lint(pf, cat, profiles.LintOptions{IncludeTier2: ontCfg.IncludeRestricted}); len(errs) > 0 {
 		return nil, ontology.AssetProfile{}, groundingStats{}, fmt.Errorf("ontology profile lint failed: %w", errors.Join(errs...))
 	}
 
@@ -475,6 +567,7 @@ func runGrounding(
 	if err != nil {
 		return nil, ontology.AssetProfile{}, groundingStats{}, err
 	}
+	assetProfile.RunID = ontCfg.RunID
 	if hint := strings.TrimSpace(objMetadata[profileHintMetadataKey]); hint != "" && assetProfile.Method != "hint" {
 		opts.logf("Warning: ignoring unknown %s metadata value %q; routed via %s to %q",
 			profileHintMetadataKey, hint, assetProfile.Method, resolved.ID)
@@ -516,16 +609,32 @@ func runGrounding(
 		filtered := active
 		var subtreeIDs []string
 		if root := strings.TrimSpace(ax.Root); root != "" {
+			if len(active) == 0 {
+				return nil, ontology.AssetProfile{}, groundingStats{}, fmt.Errorf(
+					"axis %q has 0 active concepts for scheme %s in dataset %q; load it first: %s",
+					ax.Axis, manifest.Key(), ds, formatMissingConceptsRemediation(manifest),
+				)
+			}
 			filtered = filterSubtree(active, root)
 			subtreeIDs = make([]string, len(filtered))
 			for i, c := range filtered {
 				subtreeIDs[i] = c.ConceptID
 			}
 			if len(filtered) == 0 {
-				return nil, ontology.AssetProfile{}, groundingStats{}, fmt.Errorf("axis %q root %q matched 0 active concepts in %s.%s@%s (ensure the ontology scheme is loaded before grounding)", ax.Axis, root, ds, ax.Scheme, ax.SchemeVersion)
+				return nil, ontology.AssetProfile{}, groundingStats{}, fmt.Errorf("axis %q root %q matched 0 active concepts in %s.%s", ax.Axis, root, ds, manifest.Key())
 			}
 		} else if len(filtered) == 0 {
-			return nil, ontology.AssetProfile{}, groundingStats{}, fmt.Errorf("axis %q has 0 active concepts in %s.%s@%s (ensure the ontology scheme is loaded before grounding)", ax.Axis, ds, ax.Scheme, ax.SchemeVersion)
+			return nil, ontology.AssetProfile{}, groundingStats{}, fmt.Errorf(
+				"axis %q has 0 active concepts for scheme %s in dataset %q; load it first: %s",
+				ax.Axis, manifest.Key(), ds, formatMissingConceptsRemediation(manifest),
+			)
+		}
+
+		if ax.Method == profiles.MethodEnum && len(filtered) > profiles.MaxEnumConcepts {
+			return nil, ontology.AssetProfile{}, groundingStats{}, fmt.Errorf(
+				"axis %q uses method %q on %s with %d active concepts (max %d; switch to method %q)",
+				ax.Axis, profiles.MethodEnum, manifest.Key(), len(filtered), profiles.MaxEnumConcepts, profiles.MethodRetrieveVerify,
+			)
 		}
 
 		byID := make(map[string]ontology.Concept, len(filtered))
@@ -542,9 +651,7 @@ func runGrounding(
 		}
 		if ax.Method == profiles.MethodRetrieveVerify {
 			ac.lexIndex = buildLexicalIndex(filtered)
-			if len(filtered) > 0 {
-				needsRetrieveVec = true
-			}
+			needsRetrieveVec = true
 		}
 		axes = append(axes, ac)
 	}
@@ -574,9 +681,13 @@ func runGrounding(
 	if len(segs) > 0 && len(axes) > 0 {
 		policy := opts.retryPolicy
 		if policy.Initial <= 0 && policy.Max <= 0 && policy.Budget <= 0 && policy.MaxAttempts <= 0 {
-			policy = defaultShotEmbedRetryPolicy
+			policy = embedRetryPolicy
 		}
-		embedLimiter := shotEmbedLimiter(opts.embeddingCfg.MaxRequestsPerMinute, ontCfg.Concurrency)
+		embedTimeout := opts.embedCallTimeout
+		if embedTimeout <= 0 {
+			embedTimeout = defaultEmbedCallTimeout
+		}
+		limiter := embedLimiter(opts.embeddingCfg.MaxRequestsPerMinute, ontCfg.Concurrency)
 
 		jobs := make(chan *model.Segment, len(segs))
 		for _, s := range segs {
@@ -597,7 +708,7 @@ func runGrounding(
 					segAssertions, segRejects, failed := groundOneSegment(
 						ctx, media.Id, resolved.ID, seg, axes, segEmbeddings,
 						ontCfg.RunID, opts.modelName, opts.embeddingCfg, opts.embedder,
-						embedLimiter, policy, opts.store, opts.verifier, now, opts.logf,
+						limiter, embedTimeout, policy, opts.store, opts.verifier, now, opts.logf,
 					)
 					if ctx.Err() != nil {
 						return
@@ -617,6 +728,11 @@ func runGrounding(
 		wg.Wait()
 		if err := ctx.Err(); err != nil {
 			return nil, ontology.AssetProfile{}, groundingStats{}, err
+		}
+		if int(failedCnt.Load()) == len(segs) {
+			return nil, ontology.AssetProfile{}, groundingStats{}, fmt.Errorf(
+				"all %d segment(s) failed grounding; nothing persisted", len(segs),
+			)
 		}
 	}
 
@@ -645,14 +761,15 @@ func runGrounding(
 		return rejects[i].Payload.JSONVal < rejects[j].Payload.JSONVal
 	})
 
-	if err := opts.store.InsertAssetProfile(ctx, assetProfile); err != nil {
-		return nil, ontology.AssetProfile{}, groundingStats{}, fmt.Errorf("inserting asset_profile: %w", err)
-	}
-	if err := opts.store.InsertSegmentConcepts(ctx, assertions); err != nil {
-		return nil, ontology.AssetProfile{}, groundingStats{}, fmt.Errorf("inserting segment_concepts: %w", err)
-	}
-	if err := opts.store.InsertGroundingRejects(ctx, rejects); err != nil {
-		return nil, ontology.AssetProfile{}, groundingStats{}, fmt.Errorf("inserting grounding_rejects: %w", err)
+	if err := opts.store.CommitGroundingRun(ctx, groundingCommitRequest{
+		MediaID:      media.Id,
+		RunID:        ontCfg.RunID,
+		ReplaceRun:   fixedRunID,
+		AssetProfile: assetProfile,
+		Assertions:   assertions,
+		Rejects:      rejects,
+	}); err != nil {
+		return nil, ontology.AssetProfile{}, groundingStats{}, fmt.Errorf("committing grounding run: %w", err)
 	}
 
 	stats := groundingStats{
@@ -673,7 +790,8 @@ func groundOneSegment(
 	runID, modelName string,
 	embeddingCfg cloud.VertexAiEmbeddingModel,
 	embedder contentEmbedder,
-	embedLimiter *rate.Limiter,
+	limiter *rate.Limiter,
+	embedTimeout time.Duration,
 	retryPolicy cloud.RetryPolicy,
 	store groundingStore,
 	verifier segmentVerifier,
@@ -700,10 +818,12 @@ func groundOneSegment(
 		}
 		var values []float32
 		vecErr = retryPolicy.Do(ctx, func(rctx context.Context) error {
-			if werr := embedLimiter.Wait(rctx); werr != nil {
+			if werr := limiter.Wait(rctx); werr != nil {
 				return werr
 			}
-			resp, err := embedder.EmbedContent(rctx, embeddingCfg.Model, []*genai.Content{genai.NewContentFromText(script, genai.RoleUser)}, embeddingCfg.EmbedContentConfig())
+			callCtx, cancel := context.WithTimeout(rctx, embedTimeout)
+			resp, err := embedder.EmbedContent(callCtx, embeddingCfg.Model, []*genai.Content{genai.NewContentFromText(script, genai.RoleUser)}, embeddingCfg.EmbedContentConfig())
+			cancel()
 			if err != nil {
 				return err
 			}
@@ -735,12 +855,17 @@ func groundOneSegment(
 	candidatesByAxis := make(map[string][]ontology.Concept, len(axes))
 	candidateSets := make(map[string]map[string]struct{}, len(axes))
 	activeAxes := make([]profiles.AxisConfig, 0, len(axes))
-	var rejects []ontology.GroundingReject
+	var (
+		rejects           []ontology.GroundingReject
+		eligibleAxes      int
+		retrievalFailures int
+	)
 
 	for _, ax := range axes {
 		if len(ax.concepts) == 0 {
 			continue
 		}
+		eligibleAxes++
 		var cands []ontology.Concept
 		switch ax.axis.Method {
 		case profiles.MethodEnum:
@@ -751,6 +876,7 @@ func groundOneSegment(
 				if ctx.Err() != nil {
 					return nil, nil, false
 				}
+				retrievalFailures++
 				logf("Warning: segment %d axis %q embedding fallback failed: %v", seg.SequenceNumber, ax.axis.Axis, err)
 				rejects = append(rejects, ontology.GroundingReject{
 					MediaID:        mediaID,
@@ -780,6 +906,7 @@ func groundOneSegment(
 					if ctx.Err() != nil {
 						return nil, nil, false
 					}
+					retrievalFailures++
 					logf("Warning: segment %d axis %q vector search failed: %v", seg.SequenceNumber, ax.axis.Axis, err)
 					rejects = append(rejects, ontology.GroundingReject{
 						MediaID:        mediaID,
@@ -823,7 +950,8 @@ func groundOneSegment(
 	}
 
 	if len(activeAxes) == 0 {
-		return nil, rejects, false
+		allRetrievalFailed := eligibleAxes > 0 && retrievalFailures == eligibleAxes
+		return nil, rejects, allRetrievalFailed
 	}
 
 	schema := buildVerifySchema(activeAxes, candidatesByAxis)
@@ -1088,7 +1216,7 @@ func buildVerifyPrompt(seg *model.Segment, axes []profiles.AxisConfig, candidate
 			continue
 		}
 		fmt.Fprintf(&b, "\nAxis: %s (scheme=%s@%s, max_picks=%d, min_confidence=%.2f)\n",
-			ax.Axis, ax.Scheme, ax.SchemeVersion, ax.MaxPicks, ax.MinConfidence)
+			ax.Axis, ax.Scheme, ax.SchemeVersion, ax.MaxPicks, ax.EffectiveMinConfidence())
 		for _, c := range cands {
 			def := truncateRunes(collapseSpaces(c.Definition), maxDefinitionRunes)
 			if def != "" {
@@ -1099,6 +1227,26 @@ func buildVerifyPrompt(seg *model.Segment, axes []profiles.AxisConfig, candidate
 		}
 	}
 	return b.String()
+}
+
+// stripMarkdownCodeFence removes a leading ```[lang] and trailing ``` Markdown
+// code fence if present. Unclosed fences are returned untouched so JSON
+// unmarshaling fails closed.
+func stripMarkdownCodeFence(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, "```") {
+		return trimmed
+	}
+	rest := trimmed[3:]
+	nl := strings.IndexByte(rest, '\n')
+	if nl < 0 {
+		return trimmed
+	}
+	rest = strings.TrimSpace(rest[nl+1:])
+	if !strings.HasSuffix(rest, "```") {
+		return trimmed
+	}
+	return strings.TrimSpace(rest[:len(rest)-3])
 }
 
 // validateVerifyResponse parses and validates a model verification response
@@ -1114,8 +1262,9 @@ func validateVerifyResponse(
 	modelName, promptHash, schemaHash, runID string,
 	now time.Time,
 ) ([]ontology.SegmentConcept, []ontology.GroundingReject) {
+	cleaned := stripMarkdownCodeFence(rawJSON)
 	var parsed map[string][]verifyPick
-	if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil || parsed == nil {
+	if err := json.Unmarshal([]byte(cleaned), &parsed); err != nil || parsed == nil {
 		errMsg := "response JSON was null"
 		if err != nil {
 			errMsg = err.Error()
@@ -1142,6 +1291,7 @@ func validateVerifyResponse(
 		if len(candSet) == 0 {
 			continue
 		}
+		minConf := ax.axis.EffectiveMinConfidence()
 		picks := parsed[ax.axis.Axis]
 		bestByID := make(map[string]verifyPick, len(picks))
 		for _, pick := range picks {
@@ -1179,7 +1329,7 @@ func validateVerifyResponse(
 				})
 				continue
 			}
-			if pick.Confidence < ax.axis.MinConfidence {
+			if pick.Confidence < minConf {
 				rejects = append(rejects, ontology.GroundingReject{
 					MediaID:        mediaID,
 					SequenceNumber: seg.SequenceNumber,
@@ -1188,7 +1338,7 @@ func validateVerifyResponse(
 					Payload: marshalNullJSON(map[string]any{
 						"concept_id":     pick.ConceptID,
 						"confidence":     pick.Confidence,
-						"min_confidence": ax.axis.MinConfidence,
+						"min_confidence": minConf,
 						"evidence":       pick.Evidence,
 					}),
 					RunID:     runID,
@@ -1274,18 +1424,39 @@ func formatFloatVectorLiteral(vec []float64) (string, error) {
 	return strings.Join(parts, ","), nil
 }
 
+// timeoutContentGenerator wraps a ContentGenerator with a per-attempt deadline
+// applied inside cloud.GenerateMultiModalResponse's retry policy.
+type timeoutContentGenerator struct {
+	inner   cloud.ContentGenerator
+	timeout time.Duration
+}
+
+func (t *timeoutContentGenerator) GenerateContent(ctx context.Context, systemInstruction, cacheName string, contents []*genai.Content, outputSchema *genai.Schema) (*genai.GenerateContentResponse, error) {
+	if t.timeout <= 0 {
+		return t.inner.GenerateContent(ctx, systemInstruction, cacheName, contents, outputSchema)
+	}
+	callCtx, cancel := context.WithTimeout(ctx, t.timeout)
+	defer cancel()
+	return t.inner.GenerateContent(callCtx, systemInstruction, cacheName, contents, outputSchema)
+}
+
 type geminiSegmentVerifier struct {
-	model    cloud.ContentGenerator
-	counters *common.GenAICounter
+	model       cloud.ContentGenerator
+	counters    *common.GenAICounter
+	callTimeout time.Duration
 }
 
 func (g *geminiSegmentVerifier) Verify(ctx context.Context, systemInstruction, prompt string, schema *genai.Schema) (string, error) {
+	timeout := g.callTimeout
+	if timeout <= 0 {
+		timeout = defaultVerifyCallTimeout
+	}
 	return cloud.GenerateMultiModalResponse(
 		ctx,
 		g.counters.InputCounter,
 		g.counters.OutputCounter,
 		g.counters.RetryCounter,
-		g.model,
+		&timeoutContentGenerator{inner: g.model, timeout: timeout},
 		systemInstruction,
 		"",
 		[]*genai.Content{genai.NewContentFromText(prompt, genai.RoleUser)},
@@ -1303,7 +1474,7 @@ type bqGroundingStore struct {
 }
 
 func (s *bqGroundingStore) fqn(dataset, table string) string {
-	return strings.ReplaceAll(s.client.Dataset(dataset).Table(table).FullyQualifiedName(), ":", ".")
+	return ontology.BQFQN(s.client, dataset, table)
 }
 
 func (s *bqGroundingStore) LoadActiveConcepts(ctx context.Context, dataset, scheme, schemeVersion string) ([]ontology.Concept, error) {
@@ -1409,10 +1580,7 @@ func (s *bqGroundingStore) VectorSearchConcepts(ctx context.Context, req concept
 			subtreeIDs = []string{}
 		}
 		sqlText = fmt.Sprintf(qryConceptKnnWithRoot, fqn, vecLiteral, req.TopK)
-		params = append(params,
-			bigquery.QueryParameter{Name: "subtree_ids", Value: subtreeIDs},
-			bigquery.QueryParameter{Name: "root", Value: req.Root},
-		)
+		params = append(params, bigquery.QueryParameter{Name: "subtree_ids", Value: subtreeIDs})
 	} else {
 		sqlText = fmt.Sprintf(qryConceptKnn, fqn, vecLiteral, req.TopK)
 	}
@@ -1439,26 +1607,74 @@ func (s *bqGroundingStore) VectorSearchConcepts(ctx context.Context, req concept
 	return ids, nil
 }
 
-func (s *bqGroundingStore) InsertAssetProfile(ctx context.Context, row ontology.AssetProfile) error {
-	return s.client.Dataset(s.mediaDataset).Table(s.assetProfileTable).Inserter().Put(ctx, []ontology.AssetProfile{row})
-}
+// CommitGroundingRun loads asset_profile, segment_concepts, and
+// grounding_rejects into temporary 1-hour staging tables via NDJSON load jobs
+// and commits all three in one BigQuery multi-statement transaction. When
+// req.ReplaceRun is true (fixed ontology.run_id), any prior rows for
+// (media_id, run_id) are deleted inside the same transaction first.
+func (s *bqGroundingStore) CommitGroundingRun(ctx context.Context, req groundingCommitRequest) error {
+	location := ontology.BQDatasetLocation(ctx, s.client, s.mediaDataset)
 
-func (s *bqGroundingStore) InsertSegmentConcepts(ctx context.Context, rows []ontology.SegmentConcept) error {
-	ins := s.client.Dataset(s.mediaDataset).Table(s.segmentConceptsTable).Inserter()
-	for i, b := range batch.Bounds(len(rows), insertBatchSize) {
-		if err := ins.Put(ctx, rows[b[0]:b[1]]); err != nil {
-			return fmt.Errorf("batch %d: %w", i+1, err)
+	apData, err := ontology.MarshalAssetProfilesNDJSON([]ontology.AssetProfile{req.AssetProfile})
+	if err != nil {
+		return err
+	}
+	apStaged, err := ontology.StageBQNDJSON(ctx, s.client, s.mediaDataset, s.assetProfileTable, groundingStagePrefix, location, apData)
+	if err != nil {
+		return err
+	}
+	defer apStaged.Cleanup()
+
+	var scStaged ontology.StagedTable
+	if len(req.Assertions) > 0 {
+		scData, err := ontology.MarshalSegmentConceptsNDJSON(req.Assertions)
+		if err != nil {
+			return err
+		}
+		scStaged, err = ontology.StageBQNDJSON(ctx, s.client, s.mediaDataset, s.segmentConceptsTable, groundingStagePrefix, location, scData)
+		if err != nil {
+			return err
+		}
+		defer scStaged.Cleanup()
+	}
+
+	var grStaged ontology.StagedTable
+	if len(req.Rejects) > 0 {
+		grData, err := ontology.MarshalGroundingRejectsNDJSON(req.Rejects)
+		if err != nil {
+			return err
+		}
+		grStaged, err = ontology.StageBQNDJSON(ctx, s.client, s.mediaDataset, s.groundingRejectsTable, groundingStagePrefix, location, grData)
+		if err != nil {
+			return err
+		}
+		defer grStaged.Cleanup()
+	}
+
+	var (
+		stmts  []string
+		params []bigquery.QueryParameter
+	)
+	if req.ReplaceRun {
+		stmts = append(stmts,
+			fmt.Sprintf("DELETE FROM `%s` WHERE media_id = @media_id AND run_id = @run_id", s.fqn(s.mediaDataset, s.assetProfileTable)),
+			fmt.Sprintf("DELETE FROM `%s` WHERE media_id = @media_id AND run_id = @run_id", s.fqn(s.mediaDataset, s.segmentConceptsTable)),
+			fmt.Sprintf("DELETE FROM `%s` WHERE media_id = @media_id AND run_id = @run_id", s.fqn(s.mediaDataset, s.groundingRejectsTable)),
+		)
+		params = []bigquery.QueryParameter{
+			{Name: "media_id", Value: req.MediaID},
+			{Name: "run_id", Value: req.RunID},
 		}
 	}
-	return nil
-}
-
-func (s *bqGroundingStore) InsertGroundingRejects(ctx context.Context, rows []ontology.GroundingReject) error {
-	ins := s.client.Dataset(s.mediaDataset).Table(s.groundingRejectsTable).Inserter()
-	for i, b := range batch.Bounds(len(rows), insertBatchSize) {
-		if err := ins.Put(ctx, rows[b[0]:b[1]]); err != nil {
-			return fmt.Errorf("batch %d: %w", i+1, err)
-		}
+	stmts = append(stmts, fmt.Sprintf("INSERT INTO `%s` (%s) SELECT %s FROM `%s`",
+		s.fqn(s.mediaDataset, s.assetProfileTable), apStaged.Columns, apStaged.Columns, s.fqn(s.mediaDataset, apStaged.TableID)))
+	if scStaged.TableID != "" {
+		stmts = append(stmts, fmt.Sprintf("INSERT INTO `%s` (%s) SELECT %s FROM `%s`",
+			s.fqn(s.mediaDataset, s.segmentConceptsTable), scStaged.Columns, scStaged.Columns, s.fqn(s.mediaDataset, scStaged.TableID)))
 	}
-	return nil
+	if grStaged.TableID != "" {
+		stmts = append(stmts, fmt.Sprintf("INSERT INTO `%s` (%s) SELECT %s FROM `%s`",
+			s.fqn(s.mediaDataset, s.groundingRejectsTable), grStaged.Columns, grStaged.Columns, s.fqn(s.mediaDataset, grStaged.TableID)))
+	}
+	return ontology.RunBQTransaction(ctx, s.client, location, stmts, params)
 }

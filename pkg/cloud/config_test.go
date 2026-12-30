@@ -323,6 +323,22 @@ func TestOntologyConfig(t *testing.T) {
 		if cfg.Ontology.Concurrency != 0 {
 			t.Errorf("Ontology.Concurrency = %d, want 0 when omitted", cfg.Ontology.Concurrency)
 		}
+		if cfg.Ontology.VerifyThinkingLevel != "" {
+			t.Errorf("Ontology.VerifyThinkingLevel = %q, want empty when omitted", cfg.Ontology.VerifyThinkingLevel)
+		}
+	})
+
+	t.Run("repo env.toml defaults", func(t *testing.T) {
+		cfg := NewConfig()
+		if _, err := toml.DecodeFile(filepath.Join("..", "..", "configs", ".env.toml"), cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Ontology.Enabled || cfg.Ontology.IncludeRestricted ||
+			cfg.Ontology.VerifyModel != "critical-flash" ||
+			cfg.Ontology.VerifyThinkingLevel != "low" ||
+			cfg.Ontology.Concurrency != 6 {
+			t.Errorf("repo ontology defaults mismatch: %+v", cfg.Ontology)
+		}
 	})
 
 	t.Run("decode and Replace copy ontology settings", func(t *testing.T) {
@@ -339,6 +355,7 @@ grounding_rejects_table = "grounding_rejects"
 catalog_path = "configs/ontologies/catalog.toml"
 profiles_path = "configs/ontologies/profiles.toml"
 verify_model = "critical-flash"
+verify_thinking_level = "medium"
 concurrency = 6
 run_id = "run-123"
 `
@@ -357,6 +374,7 @@ run_id = "run-123"
 			dst.Ontology.CatalogPath != "configs/ontologies/catalog.toml" ||
 			dst.Ontology.ProfilesPath != "configs/ontologies/profiles.toml" ||
 			dst.Ontology.VerifyModel != "critical-flash" ||
+			dst.Ontology.VerifyThinkingLevel != "medium" ||
 			dst.Ontology.Concurrency != 6 ||
 			dst.Ontology.RunID != "run-123" {
 			t.Errorf("Ontology mismatch after Replace: %+v", dst.Ontology)

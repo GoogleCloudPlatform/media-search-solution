@@ -17,17 +17,14 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"path"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -42,13 +39,10 @@ import (
 )
 
 const (
-	defaultEmbedRPM   = 300
-	embedCallTimeout  = 60 * time.Second
-	stagingTableTTL   = time.Hour
-	stagingCleanupTTL = 15 * time.Second
+	defaultEmbedRPM  = 300
+	embedCallTimeout = 60 * time.Second
+	msctlStagePrefix = "_msctl_staging"
 )
-
-var bqIdentRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 type loadOptions struct {
 	catalog           string
@@ -239,10 +233,10 @@ func executeOntologyLoad(ctx context.Context, o loadOptions, stdout io.Writer, d
 	if strings.TrimSpace(o.scheme) == "" {
 		return errors.New("-scheme is required")
 	}
-	if !bqIdentRe.MatchString(o.dataset) {
+	if !ontology.ValidBQIdent(o.dataset) {
 		return fmt.Errorf("invalid -dataset %q", o.dataset)
 	}
-	if !bqIdentRe.MatchString(o.restrictedDataset) {
+	if !ontology.ValidBQIdent(o.restrictedDataset) {
 		return fmt.Errorf("invalid -restricted-dataset %q", o.restrictedDataset)
 	}
 	if o.dataset == o.restrictedDataset {
@@ -692,7 +686,7 @@ func newBigQueryStore(ctx context.Context, project string) (ontologyStore, error
 func (s *bigQueryStore) Close() error { return s.client.Close() }
 
 func (s *bigQueryStore) fqn(dataset, table string) string {
-	return strings.ReplaceAll(s.client.Dataset(dataset).Table(table).FullyQualifiedName(), ":", ".")
+	return ontology.BQFQN(s.client, dataset, table)
 }
 
 func (s *bigQueryStore) ManifestExists(ctx context.Context, dataset, scheme, version string) (bool, error) {
@@ -746,219 +740,57 @@ func (s *bigQueryStore) CountSchemeVersionRows(ctx context.Context, dataset, sch
 	return row.Count, nil
 }
 
-type conceptNDJSONRow struct {
-	Scheme         string          `json:"scheme"`
-	SchemeVersion  string          `json:"scheme_version"`
-	ConceptID      string          `json:"concept_id"`
-	PrefLabel      string          `json:"pref_label,omitempty"`
-	AltLabels      []string        `json:"alt_labels,omitempty"`
-	Definition     string          `json:"definition,omitempty"`
-	Broader        []string        `json:"broader,omitempty"`
-	Path           []string        `json:"path,omitempty"`
-	Depth          int             `json:"depth,omitempty"`
-	Status         string          `json:"status,omitempty"`
-	ReplacedBy     string          `json:"replaced_by,omitempty"`
-	Flags          []string        `json:"flags,omitempty"`
-	Attributes     json.RawMessage `json:"attributes,omitempty"`
-	Embedding      []float64       `json:"embedding,omitempty"`
-	EmbeddingModel string          `json:"embedding_model,omitempty"`
-	LoadedAt       *time.Time      `json:"loaded_at,omitempty"`
-}
-
-func marshalConceptsNDJSON(rows []ontology.Concept) ([]byte, error) {
-	var buf bytes.Buffer
-	for i, c := range rows {
-		row := conceptNDJSONRow{
-			Scheme:         c.Scheme,
-			SchemeVersion:  c.SchemeVersion,
-			ConceptID:      c.ConceptID,
-			PrefLabel:      c.PrefLabel,
-			AltLabels:      c.AltLabels,
-			Definition:     c.Definition,
-			Broader:        c.Broader,
-			Path:           c.Path,
-			Depth:          c.Depth,
-			Status:         c.Status,
-			ReplacedBy:     c.ReplacedBy,
-			Flags:          c.Flags,
-			Embedding:      c.Embedding,
-			EmbeddingModel: c.EmbeddingModel,
-		}
-		if c.Attributes.Valid && strings.TrimSpace(c.Attributes.JSONVal) != "" {
-			var compacted bytes.Buffer
-			if err := json.Compact(&compacted, []byte(c.Attributes.JSONVal)); err != nil {
-				return nil, fmt.Errorf("concept[%d] (%q) invalid attributes JSON: %w", i, c.ConceptID, err)
-			}
-			row.Attributes = json.RawMessage(compacted.Bytes())
-		}
-		if !c.LoadedAt.IsZero() {
-			t := c.LoadedAt.UTC()
-			row.LoadedAt = &t
-		}
-		b, err := json.Marshal(row)
-		if err != nil {
-			return nil, fmt.Errorf("marshaling concept[%d] (%q): %w", i, c.ConceptID, err)
-		}
-		buf.Write(b)
-		buf.WriteByte('\n')
-	}
-	return buf.Bytes(), nil
-}
-
-func marshalNDJSONRows[T any](rows []T) ([]byte, error) {
-	var buf bytes.Buffer
-	for i, row := range rows {
-		b, err := json.Marshal(row)
-		if err != nil {
-			return nil, fmt.Errorf("marshaling row[%d]: %w", i, err)
-		}
-		buf.Write(b)
-		buf.WriteByte('\n')
-	}
-	return buf.Bytes(), nil
-}
-
-func newStagingTableID(prefix string) (string, error) {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("generating staging table suffix: %w", err)
-	}
-	return fmt.Sprintf("_msctl_staging_%s_%s", prefix, hex.EncodeToString(b[:])), nil
-}
-
-func schemaColumnNames(schema bigquery.Schema) (string, error) {
-	if len(schema) == 0 {
-		return "", errors.New("table schema is empty")
-	}
-	cols := make([]string, len(schema))
-	for i, f := range schema {
-		if !bqIdentRe.MatchString(f.Name) {
-			return "", fmt.Errorf("invalid BigQuery column name %q", f.Name)
-		}
-		cols[i] = "`" + f.Name + "`"
-	}
-	return strings.Join(cols, ", "), nil
-}
-
-func (s *bigQueryStore) datasetLocation(ctx context.Context, dataset string) string {
-	meta, err := s.client.Dataset(dataset).Metadata(ctx)
-	if err != nil || meta == nil {
-		return ""
-	}
-	return meta.Location
-}
-
-func (s *bigQueryStore) loadNDJSON(ctx context.Context, dataset, tableID string, schema bigquery.Schema, location string, data []byte) error {
-	if len(data) == 0 {
-		return nil
-	}
-	rs := bigquery.NewReaderSource(bytes.NewReader(data))
-	rs.SourceFormat = bigquery.JSON
-	if len(schema) > 0 {
-		rs.Schema = schema
-	}
-	loader := s.client.Dataset(dataset).Table(tableID).LoaderFrom(rs)
-	loader.WriteDisposition = bigquery.WriteAppend
-	loader.CreateDisposition = bigquery.CreateNever
-	if location != "" {
-		loader.Location = location
-	}
-	job, err := loader.Run(ctx)
-	if err != nil {
-		return err
-	}
-	status, err := job.Wait(ctx)
-	if err != nil {
-		return err
-	}
-	return status.Err()
-}
-
-func (s *bigQueryStore) stageNDJSON(ctx context.Context, dataset, targetTable, location string, data []byte) (string, string, func(), error) {
-	targetMeta, err := s.client.Dataset(dataset).Table(targetTable).Metadata(ctx)
-	if err != nil {
-		return "", "", nil, fmt.Errorf("reading %s.%s metadata: %w", dataset, targetTable, err)
-	}
-	cols, err := schemaColumnNames(targetMeta.Schema)
-	if err != nil {
-		return "", "", nil, fmt.Errorf("%s.%s: %w", dataset, targetTable, err)
-	}
-	stagingID, err := newStagingTableID(targetTable)
-	if err != nil {
-		return "", "", nil, err
-	}
-	tbl := s.client.Dataset(dataset).Table(stagingID)
-	if err := tbl.Create(ctx, &bigquery.TableMetadata{
-		Schema:         targetMeta.Schema,
-		ExpirationTime: time.Now().UTC().Add(stagingTableTTL),
-	}); err != nil {
-		return "", "", nil, fmt.Errorf("creating staging table %s.%s: %w", dataset, stagingID, err)
-	}
-	cleanup := func() {
-		delCtx, cancel := context.WithTimeout(context.Background(), stagingCleanupTTL)
-		defer cancel()
-		_ = tbl.Delete(delCtx)
-	}
-	if err := s.loadNDJSON(ctx, dataset, stagingID, targetMeta.Schema, location, data); err != nil {
-		cleanup()
-		return "", "", nil, fmt.Errorf("loading staging table %s.%s: %w", dataset, stagingID, err)
-	}
-	return stagingID, cols, cleanup, nil
-}
-
 func (s *bigQueryStore) CommitSchemeVersion(ctx context.Context, req commitRequest) error {
-	location := s.datasetLocation(ctx, req.Dataset)
+	location := ontology.BQDatasetLocation(ctx, s.client, req.Dataset)
 
 	var (
-		conceptsStaging, conceptsCols string
-		mappingsStaging, mappingsCols string
+		conceptsStaged ontology.StagedTable
+		mappingsStaged ontology.StagedTable
 	)
 	if len(req.Concepts) > 0 {
-		data, err := marshalConceptsNDJSON(req.Concepts)
+		data, err := ontology.MarshalConceptsNDJSON(req.Concepts)
 		if err != nil {
 			return err
 		}
-		var cleanup func()
-		conceptsStaging, conceptsCols, cleanup, err = s.stageNDJSON(ctx, req.Dataset, "concepts", location, data)
+		conceptsStaged, err = ontology.StageBQNDJSON(ctx, s.client, req.Dataset, "concepts", msctlStagePrefix, location, data)
 		if err != nil {
 			return err
 		}
-		defer cleanup()
+		defer conceptsStaged.Cleanup()
 	}
 	if len(req.Mappings) > 0 {
-		data, err := marshalNDJSONRows(req.Mappings)
+		data, err := ontology.MarshalNDJSONRows(req.Mappings)
 		if err != nil {
 			return err
 		}
-		var cleanup func()
-		mappingsStaging, mappingsCols, cleanup, err = s.stageNDJSON(ctx, req.Dataset, "mappings", location, data)
+		mappingsStaged, err = ontology.StageBQNDJSON(ctx, s.client, req.Dataset, "mappings", msctlStagePrefix, location, data)
 		if err != nil {
 			return err
 		}
-		defer cleanup()
+		defer mappingsStaged.Cleanup()
 	}
 
-	var sqlBuf strings.Builder
-	sqlBuf.WriteString("BEGIN TRANSACTION;\n")
+	var stmts []string
 	if req.Replace {
-		fmt.Fprintf(&sqlBuf, "DELETE FROM `%s` WHERE scheme = @scheme AND scheme_version = @scheme_version;\n", s.fqn(req.Dataset, "concepts"))
-		fmt.Fprintf(&sqlBuf, "DELETE FROM `%s` WHERE from_scheme = @from_scheme AND from_version = @scheme_version;\n", s.fqn(req.Dataset, "mappings"))
-		fmt.Fprintf(&sqlBuf, "DELETE FROM `%s` WHERE scheme = @scheme AND scheme_version = @scheme_version;\n", s.fqn(req.Dataset, "manifests"))
+		stmts = append(stmts,
+			fmt.Sprintf("DELETE FROM `%s` WHERE scheme = @scheme AND scheme_version = @scheme_version", s.fqn(req.Dataset, "concepts")),
+			fmt.Sprintf("DELETE FROM `%s` WHERE from_scheme = @from_scheme AND from_version = @scheme_version", s.fqn(req.Dataset, "mappings")),
+			fmt.Sprintf("DELETE FROM `%s` WHERE scheme = @scheme AND scheme_version = @scheme_version", s.fqn(req.Dataset, "manifests")),
+		)
 	}
-	if conceptsStaging != "" {
-		fmt.Fprintf(&sqlBuf, "INSERT INTO `%s` (%s) SELECT %s FROM `%s`;\n",
-			s.fqn(req.Dataset, "concepts"), conceptsCols, conceptsCols, s.fqn(req.Dataset, conceptsStaging))
+	if conceptsStaged.TableID != "" {
+		stmts = append(stmts, fmt.Sprintf("INSERT INTO `%s` (%s) SELECT %s FROM `%s`",
+			s.fqn(req.Dataset, "concepts"), conceptsStaged.Columns, conceptsStaged.Columns, s.fqn(req.Dataset, conceptsStaged.TableID)))
 	}
-	if mappingsStaging != "" {
-		fmt.Fprintf(&sqlBuf, "INSERT INTO `%s` (%s) SELECT %s FROM `%s`;\n",
-			s.fqn(req.Dataset, "mappings"), mappingsCols, mappingsCols, s.fqn(req.Dataset, mappingsStaging))
+	if mappingsStaged.TableID != "" {
+		stmts = append(stmts, fmt.Sprintf("INSERT INTO `%s` (%s) SELECT %s FROM `%s`",
+			s.fqn(req.Dataset, "mappings"), mappingsStaged.Columns, mappingsStaged.Columns, s.fqn(req.Dataset, mappingsStaged.TableID)))
 	}
-	fmt.Fprintf(&sqlBuf,
+	stmts = append(stmts, fmt.Sprintf(
 		"INSERT INTO `%s` (scheme, scheme_version, tier, loader, publisher, source_url, source_path, license, redistributable, sha256, concept_count, active_count, mapping_count, skipped_count, warning_count, embedding_model, loaded_at) "+
-			"VALUES (@scheme, @scheme_version, @tier, @loader, @publisher, @source_url, @source_path, @license, @redistributable, @sha256, @concept_count, @active_count, @mapping_count, @skipped_count, @warning_count, @embedding_model, @loaded_at);\n",
+			"VALUES (@scheme, @scheme_version, @tier, @loader, @publisher, @source_url, @source_path, @license, @redistributable, @sha256, @concept_count, @active_count, @mapping_count, @skipped_count, @warning_count, @embedding_model, @loaded_at)",
 		s.fqn(req.Dataset, "manifests"),
-	)
-	sqlBuf.WriteString("COMMIT TRANSACTION;\n")
+	))
 
 	loadedAt := req.Manifest.LoadedAt.UTC()
 	if loadedAt.IsZero() {
@@ -986,28 +818,14 @@ func (s *bigQueryStore) CommitSchemeVersion(ctx context.Context, req commitReque
 	if req.Replace {
 		params = append(params, bigquery.QueryParameter{Name: "from_scheme", Value: req.MappingFromScheme})
 	}
-
-	q := s.client.Query(sqlBuf.String())
-	q.Parameters = params
-	if location != "" {
-		q.Location = location
-	}
-	job, err := q.Run(ctx)
-	if err != nil {
-		return err
-	}
-	status, err := job.Wait(ctx)
-	if err != nil {
-		return err
-	}
-	return status.Err()
+	return ontology.RunBQTransaction(ctx, s.client, location, stmts, params)
 }
 
 func (s *bigQueryStore) InsertConcepts(ctx context.Context, dataset string, rows []ontology.Concept) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	data, err := marshalConceptsNDJSON(rows)
+	data, err := ontology.MarshalConceptsNDJSON(rows)
 	if err != nil {
 		return err
 	}
@@ -1015,14 +833,14 @@ func (s *bigQueryStore) InsertConcepts(ctx context.Context, dataset string, rows
 	if err != nil {
 		return err
 	}
-	return s.loadNDJSON(ctx, dataset, "concepts", meta.Schema, s.datasetLocation(ctx, dataset), data)
+	return ontology.LoadBQNDJSON(ctx, s.client, dataset, "concepts", meta.Schema, ontology.BQDatasetLocation(ctx, s.client, dataset), data)
 }
 
 func (s *bigQueryStore) InsertMappings(ctx context.Context, dataset string, rows []ontology.Mapping) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	data, err := marshalNDJSONRows(rows)
+	data, err := ontology.MarshalNDJSONRows(rows)
 	if err != nil {
 		return err
 	}
@@ -1030,11 +848,11 @@ func (s *bigQueryStore) InsertMappings(ctx context.Context, dataset string, rows
 	if err != nil {
 		return err
 	}
-	return s.loadNDJSON(ctx, dataset, "mappings", meta.Schema, s.datasetLocation(ctx, dataset), data)
+	return ontology.LoadBQNDJSON(ctx, s.client, dataset, "mappings", meta.Schema, ontology.BQDatasetLocation(ctx, s.client, dataset), data)
 }
 
 func (s *bigQueryStore) InsertManifest(ctx context.Context, dataset string, rec ontology.ManifestRecord) error {
-	data, err := marshalNDJSONRows([]ontology.ManifestRecord{rec})
+	data, err := ontology.MarshalNDJSONRows([]ontology.ManifestRecord{rec})
 	if err != nil {
 		return err
 	}
@@ -1042,7 +860,7 @@ func (s *bigQueryStore) InsertManifest(ctx context.Context, dataset string, rec 
 	if err != nil {
 		return err
 	}
-	return s.loadNDJSON(ctx, dataset, "manifests", meta.Schema, s.datasetLocation(ctx, dataset), data)
+	return ontology.LoadBQNDJSON(ctx, s.client, dataset, "manifests", meta.Schema, ontology.BQDatasetLocation(ctx, s.client, dataset), data)
 }
 
 type vertexEmbedder struct {

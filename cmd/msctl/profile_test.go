@@ -39,8 +39,12 @@ func TestProfileLintStarterProfiles(t *testing.T) {
 		"PROFILE base@1.0",
 		"PROFILE film@1.0 (chain=base -> film, unit=scene, axes=3)",
 		"PROFILE trailer_promo@1.0 (chain=base -> trailer_promo, unit=beat, axes=4)",
+		"PROFILE bundled_only@1.0 (chain=bundled_only, axes=3)",
 		"key_moments: km_trailer@1.0",
-		"OK: linted 3 profile(s)",
+		"shot_grammar: movielabs_creative_vocabulary@1.0",
+		"WARN: scheme iptc_mediatopic@2026-09-30 has no bundled default_source",
+		"WARN: scheme iptc_genre@2024-02-13 has no bundled default_source",
+		"OK: linted 4 profile(s)",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("stdout missing %q:\n%s", want, got)
@@ -48,7 +52,7 @@ func TestProfileLintStarterProfiles(t *testing.T) {
 	}
 }
 
-func TestProfileLintFailsClosedOnTier2AndBadProfiles(t *testing.T) {
+func TestProfileLintFailsClosedWithNoStdoutOutput(t *testing.T) {
 	dir := t.TempDir()
 	catFile := filepath.Join(dir, "catalog.toml")
 	if err := os.WriteFile(catFile, []byte(`
@@ -86,6 +90,9 @@ axes = [
 	if err == nil || !strings.Contains(err.Error(), "tier 2") {
 		t.Fatalf("expected tier 2 lint error, got %v", err)
 	}
+	if out.Len() != 0 {
+		t.Errorf("expected empty stdout on lint failure, got:\n%s", out.String())
+	}
 
 	out.Reset()
 	errBuf.Reset()
@@ -95,12 +102,16 @@ axes = [
 	if err != nil {
 		t.Fatalf("expected -include-tier2 to pass, got %v", err)
 	}
-	if !strings.Contains(out.String(), "OK: linted 1 profile(s)") {
+	if !strings.Contains(out.String(), "OK: linted 1 profile(s)") || !strings.Contains(out.String(), "WARN: scheme res@3.1") {
 		t.Errorf("unexpected stdout:\n%s", out.String())
 	}
 
 	badProfiles := filepath.Join(dir, "bad.toml")
 	if err := os.WriteFile(badProfiles, []byte(`
+[[profiles]]
+id = "base"
+version = "1.0"
+
 [[profiles]]
 id = "child"
 version = "1.0"
@@ -108,10 +119,15 @@ extends = "missing_parent"
 `), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	out.Reset()
+	errBuf.Reset()
 	err = runCLI(context.Background(), []string{
 		"profile", "lint", "-profiles=" + badProfiles, "-catalog=" + catFile,
 	}, &out, &errBuf, defaultDeps())
 	if err == nil || !strings.Contains(err.Error(), "unknown parent") {
 		t.Fatalf("expected unknown parent error, got %v", err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("expected empty stdout on bad profile failure, got:\n%s", out.String())
 	}
 }

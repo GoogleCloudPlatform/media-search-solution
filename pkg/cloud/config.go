@@ -258,8 +258,12 @@ type Ontology struct {
 	CatalogPath           string `toml:"catalog_path"`
 	ProfilesPath          string `toml:"profiles_path"`
 	VerifyModel           string `toml:"verify_model"`
-	Concurrency           int    `toml:"concurrency"`
-	RunID                 string `toml:"run_id"`
+	// VerifyThinkingLevel sets thinkingConfig.thinkingLevel for segment
+	// grounding verification calls: "low" (default when empty), "medium",
+	// "high", or "default" (leaves the configured model default unset).
+	VerifyThinkingLevel string `toml:"verify_thinking_level"`
+	Concurrency         int    `toml:"concurrency"`
+	RunID               string `toml:"run_id"`
 }
 
 // Config represents the overall configuration for the application.

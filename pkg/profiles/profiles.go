@@ -21,16 +21,17 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/BurntSushi/toml"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/ontology"
 )
 
-// Supported axis grounding levels and candidate-sourcing methods.
+// Supported axis grounding levels, candidate-sourcing methods, and limits.
 const (
 	LevelSegment = "segment"
-	LevelAsset   = "asset"
+	LevelAsset   = "asset" // Reserved for future asset-level grounding; rejected by Lint.
 
 	MethodEnum           = "enum"
 	MethodRetrieveVerify = "retrieve_verify"
@@ -38,7 +39,17 @@ const (
 	DefaultTopK          = 25
 	DefaultMaxPicks      = 3
 	DefaultMinConfidence = 0.5
+
+	// MaxEnumConcepts is the maximum number of active concepts permitted on a
+	// method = "enum" axis; larger schemes must use method = "retrieve_verify".
+	MaxEnumConcepts = 500
 )
+
+// Float64Ptr returns a pointer to v for constructing AxisConfig.MinConfidence
+// values in Go code and tests.
+func Float64Ptr(v float64) *float64 {
+	return &v
+}
 
 // ProfileFile is the top-level TOML document defining ontology profiles.
 type ProfileFile struct {
@@ -54,24 +65,33 @@ type Profile struct {
 	SegmentationUnit string       `toml:"segmentation_unit" json:"segmentation_unit,omitempty"`
 	Axes             []AxisConfig `toml:"axes" json:"axes,omitempty"`
 	AxesAdd          []AxisConfig `toml:"axes_add" json:"axes_add,omitempty"`
-	Prompts          string       `toml:"prompts" json:"prompts,omitempty"`
 }
 
 // AxisConfig binds one semantic grounding axis (for example "topic" or
 // "suitability") to a pinned controlled-vocabulary scheme version.
 //
-// Zero values for Level, TopK, MaxPicks, and MinConfidence select their
-// defaults ("segment", 25, 3, and 0.5) during Resolve.
+// Zero values for Level, TopK, and MaxPicks, and a nil MinConfidence select
+// their defaults ("segment", 25, 3, and 0.5) during Resolve. An explicit
+// MinConfidence pointer to 0.0 is preserved as 0.0.
 type AxisConfig struct {
-	Axis          string  `toml:"axis" json:"axis"`
-	Scheme        string  `toml:"scheme" json:"scheme"`
-	SchemeVersion string  `toml:"scheme_version" json:"scheme_version"`
-	Root          string  `toml:"root" json:"root,omitempty"`
-	Level         string  `toml:"level" json:"level,omitempty"`
-	Method        string  `toml:"method" json:"method"`
-	TopK          int     `toml:"top_k" json:"top_k,omitempty"`
-	MaxPicks      int     `toml:"max_picks" json:"max_picks,omitempty"`
-	MinConfidence float64 `toml:"min_confidence" json:"min_confidence,omitempty"`
+	Axis          string   `toml:"axis" json:"axis"`
+	Scheme        string   `toml:"scheme" json:"scheme"`
+	SchemeVersion string   `toml:"scheme_version" json:"scheme_version"`
+	Root          string   `toml:"root" json:"root,omitempty"`
+	Level         string   `toml:"level" json:"level,omitempty"`
+	Method        string   `toml:"method" json:"method"`
+	TopK          int      `toml:"top_k" json:"top_k,omitempty"`
+	MaxPicks      int      `toml:"max_picks" json:"max_picks,omitempty"`
+	MinConfidence *float64 `toml:"min_confidence" json:"min_confidence,omitempty"`
+}
+
+// EffectiveMinConfidence returns *a.MinConfidence when set, or
+// DefaultMinConfidence when MinConfidence is nil.
+func (a AxisConfig) EffectiveMinConfidence() float64 {
+	if a.MinConfidence == nil {
+		return DefaultMinConfidence
+	}
+	return *a.MinConfidence
 }
 
 // ResolvedProfile is a flattened profile after walking its inheritance chain
@@ -82,7 +102,52 @@ type ResolvedProfile struct {
 	Chain            []string     `json:"chain"`
 	SegmentationUnit string       `json:"segmentation_unit,omitempty"`
 	Axes             []AxisConfig `json:"axes"`
-	Prompts          string       `json:"prompts,omitempty"`
+}
+
+// LintOptions controls optional checks performed by Lint and LintAndResolve.
+type LintOptions struct {
+	// IncludeTier2 permits profiles referencing Tier 2 (restricted) schemes.
+	IncludeTier2 bool
+	// CatalogDir is the directory containing catalog.toml. When non-empty,
+	// bundled default_source files are loaded to enforce MaxEnumConcepts on
+	// method = "enum" axes.
+	CatalogDir string
+}
+
+func normalizeAxis(a AxisConfig) AxisConfig {
+	a.Axis = strings.TrimSpace(a.Axis)
+	a.Scheme = strings.TrimSpace(a.Scheme)
+	a.SchemeVersion = strings.TrimSpace(a.SchemeVersion)
+	a.Root = strings.TrimSpace(a.Root)
+	a.Level = strings.TrimSpace(a.Level)
+	a.Method = strings.TrimSpace(a.Method)
+	if a.MinConfidence != nil {
+		v := *a.MinConfidence
+		a.MinConfidence = &v
+	}
+	return a
+}
+
+func normalizeProfile(p Profile) Profile {
+	p.ID = strings.TrimSpace(p.ID)
+	p.Version = strings.TrimSpace(p.Version)
+	p.Extends = strings.TrimSpace(p.Extends)
+	p.SegmentationUnit = strings.TrimSpace(p.SegmentationUnit)
+	if len(p.Axes) > 0 {
+		axes := make([]AxisConfig, len(p.Axes))
+		for i, a := range p.Axes {
+			axes[i] = normalizeAxis(a)
+		}
+		p.Axes = axes
+	}
+	if len(p.AxesAdd) > 0 {
+		axesAdd := make([]AxisConfig, len(p.AxesAdd))
+		for i, a := range p.AxesAdd {
+			axesAdd[i] = normalizeAxis(a)
+		}
+		p.AxesAdd = axesAdd
+	}
+	return p
 }
 
 // Load reads and decodes a TOML profile file from path.
@@ -111,8 +176,9 @@ func LoadReader(r io.Reader) (*ProfileFile, error) {
 		return nil, fmt.Errorf("unknown profile keys: %s", strings.Join(keys, ", "))
 	}
 	seen := make(map[string]struct{}, len(pf.Profiles))
-	for i, p := range pf.Profiles {
-		id := strings.TrimSpace(p.ID)
+	for i := range pf.Profiles {
+		pf.Profiles[i] = normalizeProfile(pf.Profiles[i])
+		id := pf.Profiles[i].ID
 		if id == "" {
 			return nil, fmt.Errorf("profiles[%d]: id must not be empty", i)
 		}
@@ -124,14 +190,18 @@ func LoadReader(r io.Reader) (*ProfileFile, error) {
 	return &pf, nil
 }
 
-// Get returns the raw profile with the given ID.
+// Get returns the normalized profile with the given ID.
 func (pf *ProfileFile) Get(id string) (Profile, bool) {
 	if pf == nil {
 		return Profile{}, false
 	}
+	want := strings.TrimSpace(id)
+	if want == "" {
+		return Profile{}, false
+	}
 	for _, p := range pf.Profiles {
-		if p.ID == id {
-			return p, true
+		if strings.TrimSpace(p.ID) == want {
+			return normalizeProfile(p), true
 		}
 	}
 	return Profile{}, false
@@ -151,13 +221,17 @@ func (pf *ProfileFile) Resolve(id string) (*ResolvedProfile, error) {
 	if pf == nil {
 		return nil, fmt.Errorf("profile file must not be nil")
 	}
-	if strings.TrimSpace(id) == "" {
+	id = strings.TrimSpace(id)
+	if id == "" {
 		return nil, fmt.Errorf("profile id must not be empty")
 	}
 	byID := make(map[string]Profile, len(pf.Profiles))
-	for _, p := range pf.Profiles {
-		if _, exists := byID[p.ID]; !exists && strings.TrimSpace(p.ID) != "" {
-			byID[p.ID] = p
+	for _, raw := range pf.Profiles {
+		p := normalizeProfile(raw)
+		if p.ID != "" {
+			if _, exists := byID[p.ID]; !exists {
+				byID[p.ID] = p
+			}
 		}
 	}
 	if _, ok := byID[id]; !ok {
@@ -181,7 +255,7 @@ func (pf *ProfileFile) Resolve(id string) (*ResolvedProfile, error) {
 		visiting[cur] = len(trail)
 		trail = append(trail, cur)
 		chain = append(chain, p)
-		cur = strings.TrimSpace(p.Extends)
+		cur = p.Extends
 	}
 
 	// Reverse chain so we apply root-first.
@@ -197,6 +271,7 @@ func (pf *ProfileFile) Resolve(id string) (*ResolvedProfile, error) {
 	}
 	idxByAxis := make(map[string]int)
 	mergeAxis := func(a AxisConfig) {
+		a = normalizeAxis(a)
 		if idx, exists := idxByAxis[a.Axis]; exists {
 			resolved.Axes[idx] = a
 			return
@@ -207,11 +282,8 @@ func (pf *ProfileFile) Resolve(id string) (*ResolvedProfile, error) {
 
 	for i, p := range chain {
 		resolved.Chain[i] = p.ID
-		if strings.TrimSpace(p.SegmentationUnit) != "" {
+		if p.SegmentationUnit != "" {
 			resolved.SegmentationUnit = p.SegmentationUnit
-		}
-		if strings.TrimSpace(p.Prompts) != "" {
-			resolved.Prompts = p.Prompts
 		}
 		for _, a := range p.Axes {
 			mergeAxis(a)
@@ -237,46 +309,71 @@ func applyAxisDefaults(a *AxisConfig) {
 	if a.MaxPicks == 0 {
 		a.MaxPicks = DefaultMaxPicks
 	}
-	if a.MinConfidence == 0 {
-		a.MinConfidence = DefaultMinConfidence
+	if a.MinConfidence == nil {
+		a.MinConfidence = Float64Ptr(DefaultMinConfidence)
 	}
 }
 
-// Lint validates every profile in pf against cat fail-closed. Any reference to
-// a Tier 2 (restricted) scheme fails unless includeTier2 is true.
-func Lint(pf *ProfileFile, cat *ontology.Catalog, includeTier2 bool) []error {
-	var errs []error
+// Lint validates every profile in pf against cat fail-closed, returning
+// non-fatal warnings separately from fatal validation errors.
+func Lint(pf *ProfileFile, cat *ontology.Catalog, opts LintOptions) ([]string, []error) {
+	_, warnings, errs := LintAndResolve(pf, cat, opts)
+	return warnings, errs
+}
+
+// LintAndResolve validates every profile in pf against cat fail-closed and
+// returns the resolved profiles (in file order) so CLI callers resolve only
+// once. Any reference to a Tier 2 (restricted) scheme fails unless
+// opts.IncludeTier2 is true.
+func LintAndResolve(pf *ProfileFile, cat *ontology.Catalog, opts LintOptions) ([]*ResolvedProfile, []string, []error) {
+	var (
+		resolvedList []*ResolvedProfile
+		warnings     []string
+		errs         []error
+	)
 	if pf == nil {
-		return []error{fmt.Errorf("profile file must not be nil")}
+		return nil, nil, []error{fmt.Errorf("profile file must not be nil")}
 	}
 	if cat == nil {
-		return []error{fmt.Errorf("ontology catalog must not be nil")}
+		return nil, nil, []error{fmt.Errorf("ontology catalog must not be nil")}
+	}
+	if len(pf.Profiles) == 0 {
+		return nil, nil, []error{fmt.Errorf("profiles file must define at least one profile")}
+	}
+	if !pf.Has("base") {
+		errs = append(errs, fmt.Errorf("profiles file must define a \"base\" profile (routing falls back to it)"))
 	}
 
+	type countEntry struct {
+		count int
+		err   error
+	}
+	bundledCounts := make(map[string]countEntry)
+	warnedExternal := make(map[string]bool)
 	seenIDs := make(map[string]struct{}, len(pf.Profiles))
-	for i, p := range pf.Profiles {
-		id := strings.TrimSpace(p.ID)
-		if id == "" {
+
+	for i, raw := range pf.Profiles {
+		p := normalizeProfile(raw)
+		if p.ID == "" {
 			errs = append(errs, fmt.Errorf("profiles[%d]: id must not be empty", i))
 			continue
 		}
-		if _, dup := seenIDs[id]; dup {
-			errs = append(errs, fmt.Errorf("profiles[%d]: duplicate profile id %q", i, id))
+		if _, dup := seenIDs[p.ID]; dup {
+			errs = append(errs, fmt.Errorf("profiles[%d]: duplicate profile id %q", i, p.ID))
 			continue
 		}
-		seenIDs[id] = struct{}{}
+		seenIDs[p.ID] = struct{}{}
 
 		seenAxes := make(map[string]struct{}, len(p.Axes)+len(p.AxesAdd))
 		for _, a := range append(append([]AxisConfig(nil), p.Axes...), p.AxesAdd...) {
-			axName := strings.TrimSpace(a.Axis)
-			if axName == "" {
+			if a.Axis == "" {
 				errs = append(errs, fmt.Errorf("profile %q: axis name must not be empty", p.ID))
 				continue
 			}
-			if _, dup := seenAxes[axName]; dup {
-				errs = append(errs, fmt.Errorf("profile %q: duplicate axis %q", p.ID, axName))
+			if _, dup := seenAxes[a.Axis]; dup {
+				errs = append(errs, fmt.Errorf("profile %q: duplicate axis %q", p.ID, a.Axis))
 			}
-			seenAxes[axName] = struct{}{}
+			seenAxes[a.Axis] = struct{}{}
 		}
 
 		resolved, err := pf.Resolve(p.ID)
@@ -284,10 +381,10 @@ func Lint(pf *ProfileFile, cat *ontology.Catalog, includeTier2 bool) []error {
 			errs = append(errs, fmt.Errorf("profile %q: %w", p.ID, err))
 			continue
 		}
+		resolvedList = append(resolvedList, resolved)
 
 		for _, a := range resolved.Axes {
-			axName := strings.TrimSpace(a.Axis)
-			if axName == "" {
+			if a.Axis == "" {
 				continue
 			}
 			switch a.Method {
@@ -297,10 +394,13 @@ func Lint(pf *ProfileFile, cat *ontology.Catalog, includeTier2 bool) []error {
 					p.ID, a.Axis, a.Method, MethodEnum, MethodRetrieveVerify))
 			}
 			switch a.Level {
-			case LevelSegment, LevelAsset:
+			case LevelSegment:
+			case LevelAsset:
+				errs = append(errs, fmt.Errorf("profile %q axis %q: level %q is reserved and not yet supported (use %q)",
+					p.ID, a.Axis, a.Level, LevelSegment))
 			default:
-				errs = append(errs, fmt.Errorf("profile %q axis %q: invalid level %q (expected %q or %q)",
-					p.ID, a.Axis, a.Level, LevelSegment, LevelAsset))
+				errs = append(errs, fmt.Errorf("profile %q axis %q: invalid level %q (expected %q)",
+					p.ID, a.Axis, a.Level, LevelSegment))
 			}
 			if a.MaxPicks < 1 {
 				errs = append(errs, fmt.Errorf("profile %q axis %q: max_picks must be >= 1, got %d",
@@ -310,18 +410,17 @@ func Lint(pf *ProfileFile, cat *ontology.Catalog, includeTier2 bool) []error {
 				errs = append(errs, fmt.Errorf("profile %q axis %q: top_k must be >= 1, got %d",
 					p.ID, a.Axis, a.TopK))
 			}
-			if math.IsNaN(a.MinConfidence) || math.IsInf(a.MinConfidence, 0) || a.MinConfidence < 0 || a.MinConfidence > 1 {
+			mc := a.EffectiveMinConfidence()
+			if math.IsNaN(mc) || math.IsInf(mc, 0) || mc < 0 || mc > 1 {
 				errs = append(errs, fmt.Errorf("profile %q axis %q: min_confidence must be in [0, 1], got %v",
-					p.ID, a.Axis, a.MinConfidence))
+					p.ID, a.Axis, mc))
 			}
-			scheme := strings.TrimSpace(a.Scheme)
-			version := strings.TrimSpace(a.SchemeVersion)
-			if scheme == "" || version == "" {
+			if a.Scheme == "" || a.SchemeVersion == "" {
 				errs = append(errs, fmt.Errorf("profile %q axis %q: scheme and scheme_version must both be set",
 					p.ID, a.Axis))
 				continue
 			}
-			manifest, err := cat.Find(scheme + "@" + version)
+			manifest, err := cat.Find(a.Scheme + "@" + a.SchemeVersion)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("profile %q axis %q: %w", p.ID, a.Axis, err))
 				continue
@@ -329,7 +428,7 @@ func Lint(pf *ProfileFile, cat *ontology.Catalog, includeTier2 bool) []error {
 			switch manifest.Tier {
 			case 1:
 			case 2:
-				if !includeTier2 {
+				if !opts.IncludeTier2 {
 					errs = append(errs, fmt.Errorf("profile %q axis %q: references tier 2 (restricted) scheme %s; enable include_restricted or pass -include-tier2",
 						p.ID, a.Axis, manifest.Key()))
 				}
@@ -337,7 +436,49 @@ func Lint(pf *ProfileFile, cat *ontology.Catalog, includeTier2 bool) []error {
 				errs = append(errs, fmt.Errorf("profile %q axis %q: scheme %s has unsupported tier %d",
 					p.ID, a.Axis, manifest.Key(), manifest.Tier))
 			}
+
+			defSrc := strings.TrimSpace(manifest.DefaultSource)
+			if defSrc == "" {
+				if !warnedExternal[manifest.Key()] {
+					warnedExternal[manifest.Key()] = true
+					warnings = append(warnings, fmt.Sprintf(
+						"scheme %s has no bundled default_source (fetch with scripts/fetch_taxonomies.sh and load with msctl ontology load before enabling grounding)",
+						manifest.Key(),
+					))
+				}
+				continue
+			}
+
+			if a.Method == MethodEnum && strings.TrimSpace(opts.CatalogDir) != "" {
+				entry, cached := bundledCounts[manifest.Key()]
+				if !cached {
+					srcPath := defSrc
+					if !filepath.IsAbs(srcPath) {
+						srcPath = filepath.Join(opts.CatalogDir, srcPath)
+					}
+					res, _, lerr := ontology.LoadFromPath(manifest, srcPath, ontology.LoadOptions{})
+					if lerr != nil {
+						entry = countEntry{err: lerr}
+					} else {
+						active := 0
+						for _, c := range res.Concepts {
+							if c.Status == ontology.StatusActive {
+								active++
+							}
+						}
+						entry = countEntry{count: active}
+					}
+					bundledCounts[manifest.Key()] = entry
+				}
+				if entry.err != nil {
+					errs = append(errs, fmt.Errorf("profile %q axis %q: loading bundled scheme %s for enum size check: %w",
+						p.ID, a.Axis, manifest.Key(), entry.err))
+				} else if entry.count > MaxEnumConcepts {
+					errs = append(errs, fmt.Errorf("profile %q axis %q: method %q is not allowed on scheme %s with %d active concepts (max %d; use %q)",
+						p.ID, a.Axis, MethodEnum, manifest.Key(), entry.count, MaxEnumConcepts, MethodRetrieveVerify))
+				}
+			}
 		}
 	}
-	return errs
+	return resolvedList, warnings, errs
 }

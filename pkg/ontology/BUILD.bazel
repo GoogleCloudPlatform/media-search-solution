@@ -17,6 +17,7 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "ontology",
     srcs = [
+        "bqload.go",
         "catalog.go",
         "loader_ctv_mapping.go",
         "loader_ebu_xml.go",

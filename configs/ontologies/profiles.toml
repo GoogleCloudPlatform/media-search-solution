@@ -46,6 +46,20 @@ axes_add = [
   { axis = "key_moments", scheme = "km_trailer", scheme_version = "1.0", method = "enum", max_picks = 5, min_confidence = 0.5 },
 ]
 
+# Bundled-only example profile using only the Tier 1 vocabularies committed in
+# this repository (no external fetch required). Selectable via
+# ims_profile_hint = "bundled_only" on the analyzed low-res proxy object or via
+# category_map when media.category is "bundled_only". Swap km_trailer for
+# km_episodic for episodic content.
+[[profiles]]
+id = "bundled_only"
+version = "1.0"
+axes = [
+  { axis = "suitability", scheme = "brand_safety_matrix", scheme_version = "1.0", method = "enum", max_picks = 4, min_confidence = 0.5 },
+  { axis = "key_moments", scheme = "km_trailer", scheme_version = "1.0", method = "enum", max_picks = 5, min_confidence = 0.5 },
+  { axis = "shot_grammar", scheme = "movielabs_creative_vocabulary", scheme_version = "1.0", method = "enum", max_picks = 3, min_confidence = 0.5 },
+]
+
 # Optional Tier 2 example (disabled by default; keep commented unless you have
 # reviewed the upstream license, enabled `enable_restricted_ontology = true` in
 # Terraform, loaded the scheme into `ontology_restricted` with

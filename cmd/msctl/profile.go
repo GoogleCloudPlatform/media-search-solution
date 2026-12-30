@@ -19,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/ontology"
@@ -65,11 +66,15 @@ func runProfileLintCmd(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	for _, p := range pf.Profiles {
-		resolved, err := pf.Resolve(p.ID)
-		if err != nil {
-			continue
-		}
+	resolvedList, warnings, errs := profiles.LintAndResolve(pf, cat, profiles.LintOptions{
+		IncludeTier2: includeTier2,
+		CatalogDir:   filepath.Dir(catalogPath),
+	})
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+
+	for _, resolved := range resolvedList {
 		header := resolved.ID
 		if resolved.Version != "" {
 			header += "@" + resolved.Version
@@ -90,13 +95,12 @@ func runProfileLintCmd(args []string, stdout, stderr io.Writer) error {
 				extra = fmt.Sprintf(", top_k=%d", a.TopK)
 			}
 			fmt.Fprintf(stdout, "  - %s: %s@%s [%s, %s%s%s, max_picks=%d, min_confidence=%.2f]\n",
-				a.Axis, a.Scheme, a.SchemeVersion, a.Level, a.Method, rootPart, extra, a.MaxPicks, a.MinConfidence)
+				a.Axis, a.Scheme, a.SchemeVersion, a.Level, a.Method, rootPart, extra, a.MaxPicks, a.EffectiveMinConfidence())
 		}
 	}
-
-	if errs := profiles.Lint(pf, cat, includeTier2); len(errs) > 0 {
-		return errors.Join(errs...)
+	for _, w := range warnings {
+		fmt.Fprintf(stdout, "WARN: %s\n", w)
 	}
-	fmt.Fprintf(stdout, "OK: linted %d profile(s)\n", len(pf.Profiles))
+	fmt.Fprintf(stdout, "OK: linted %d profile(s)\n", len(resolvedList))
 	return nil
 }

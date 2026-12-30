@@ -119,6 +119,7 @@ type AssetProfile struct {
 	Evidence       bigquery.NullJSON `json:"evidence,omitempty" bigquery:"evidence"`
 	Candidates     bigquery.NullJSON `json:"candidates,omitempty" bigquery:"candidates"`
 	OverriddenBy   string            `json:"overridden_by,omitempty" bigquery:"overridden_by"`
+	RunID          string            `json:"run_id,omitempty" bigquery:"run_id"`
 	CreatedAt      time.Time         `json:"created_at" bigquery:"created_at"`
 }
 
