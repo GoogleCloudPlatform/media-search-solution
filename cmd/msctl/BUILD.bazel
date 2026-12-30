@@ -23,7 +23,6 @@ go_library(
     importpath = "github.com/GoogleCloudPlatform/media-search-solution/cmd/msctl",
     visibility = ["//visibility:private"],
     deps = [
-        "//pkg/batch",
         "//pkg/cloud",
         "//pkg/ontology",
         "@com_google_cloud_go_bigquery//:bigquery",
@@ -44,12 +43,15 @@ go_test(
     name = "msctl_test",
     srcs = ["ontology_test.go"],
     data = [
+        "//:scripts/fetch_taxonomies.sh",
         "//configs/ontologies:all_files",
     ],
     embed = [":msctl_lib"],
     deps = [
         "//pkg/cloud",
         "//pkg/ontology",
+        "@com_google_cloud_go_bigquery//:bigquery",
+        "@org_golang_google_api//option",
         "@org_golang_google_genai//:genai",
         "@org_golang_x_time//rate",
     ],

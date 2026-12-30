@@ -66,7 +66,7 @@ locals {
         "mode": "REPEATED"
     },
     {
-        "name": "tier",
+        "name": "depth",
         "type": "INTEGER",
         "mode": "NULLABLE"
     },

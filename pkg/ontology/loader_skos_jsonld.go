@@ -83,9 +83,18 @@ func loadSKOSJSONLD(manifest SchemeManifest, r io.Reader, opts LoadOptions) (*Lo
 		return nil, fmt.Errorf("parsing SKOS JSON-LD: %w", err)
 	}
 
+	res := &LoadResult{}
 	version := strings.TrimSpace(manifest.Version)
-	if version == "" && len(env.DateReleased) >= 10 {
-		version = env.DateReleased[:10]
+	fileDate := ""
+	if d := strings.TrimSpace(env.DateReleased); len(d) >= 10 {
+		fileDate = d[:10]
+	}
+	if fileDate != "" {
+		if version != "" && fileDate != version {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("SKOS JSON-LD dateReleased %q differs from catalog version %q; stamping rows with %q", fileDate, version, fileDate))
+		}
+		version = fileDate
+		res.DetectedVersion = fileDate
 	}
 	baseURI := normalizeSchemeBaseURI(env.URI)
 	alias := strings.TrimSpace(env.PrefSchemeAlias)
@@ -133,7 +142,6 @@ func loadSKOSJSONLD(manifest SchemeManifest, r io.Reader, opts LoadOptions) (*Lo
 	now := opts.timestamp()
 	fromScheme := manifest.MappingFromScheme()
 
-	res := &LoadResult{}
 	for _, rc := range env.ConceptSet {
 		retiredAt := strings.TrimSpace(rc.Retired)
 		isRetired := retiredAt != ""

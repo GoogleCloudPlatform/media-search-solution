@@ -35,7 +35,7 @@ type rawJSONLConcept struct {
 	Definition     string          `json:"definition"`
 	Broader        []string        `json:"broader"`
 	Path           []string        `json:"path"`
-	Tier           int             `json:"tier"`
+	Depth          int             `json:"depth"`
 	Status         string          `json:"status"`
 	ReplacedBy     string          `json:"replaced_by"`
 	Flags          []string        `json:"flags"`
@@ -84,12 +84,12 @@ func loadJSONL(manifest SchemeManifest, r io.Reader, opts LoadOptions) (*LoadRes
 		if status == "" {
 			status = StatusActive
 		}
-		tier := rc.Tier
-		if tier == 0 {
+		depth := rc.Depth
+		if depth == 0 {
 			if len(rc.Path) > 0 {
-				tier = len(rc.Path)
+				depth = len(rc.Path)
 			} else {
-				tier = 1
+				depth = 1
 			}
 		}
 		loadedAt := now
@@ -106,7 +106,7 @@ func loadJSONL(manifest SchemeManifest, r io.Reader, opts LoadOptions) (*LoadRes
 			Definition:     cleanCell(rc.Definition),
 			Broader:        rc.Broader,
 			Path:           rc.Path,
-			Tier:           tier,
+			Depth:          depth,
 			Status:         status,
 			ReplacedBy:     strings.TrimSpace(rc.ReplacedBy),
 			Flags:          rc.Flags,

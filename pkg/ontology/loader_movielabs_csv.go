@@ -159,7 +159,7 @@ func loadMovieLabsCSV(manifest SchemeManifest, r io.Reader, opts LoadOptions) (*
 			AltLabels:     altLabels,
 			Definition:    def,
 			Path:          []string{prefLabel},
-			Tier:          1,
+			Depth:         1,
 			Status:        status,
 			Attributes:    attrJSON,
 			LoadedAt:      now,

@@ -190,6 +190,6 @@ func buildLabelPaths(concepts []Concept) {
 			p = []string{concepts[i].PrefLabel}
 		}
 		concepts[i].Path = append([]string(nil), p...)
-		concepts[i].Tier = len(concepts[i].Path)
+		concepts[i].Depth = len(concepts[i].Path)
 	}
 }

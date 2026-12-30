@@ -88,7 +88,7 @@ func TestSKOSJSONLDLoader(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	if errs := Validate(manifest, res); len(errs) != 0 {
+	if _, errs := Validate(manifest, res); len(errs) != 0 {
 		t.Fatalf("Validate failed: %v", errs)
 	}
 	if len(res.Concepts) != 3 || res.Skipped != 1 {
@@ -114,14 +114,14 @@ func TestSKOSJSONLDLoader(t *testing.T) {
 	if !reflect.DeepEqual(c200.Broader, []string{"top:100"}) {
 		t.Errorf("broader = %v, want [top:100]", c200.Broader)
 	}
-	if !reflect.DeepEqual(c200.Path, []string{"Arts", "theater"}) || c200.Tier != 2 {
-		t.Errorf("path=%v tier=%d, want [Arts theater] 2", c200.Path, c200.Tier)
+	if !reflect.DeepEqual(c200.Path, []string{"Arts", "theater"}) || c200.Depth != 2 {
+		t.Errorf("path=%v depth=%d, want [Arts theater] 2", c200.Path, c200.Depth)
 	}
 	if !reflect.DeepEqual(c200.Flags, []string{"has_facet"}) {
 		t.Errorf("flags = %v, want [has_facet]", c200.Flags)
 	}
 	c300 := byID["top:300"]
-	if c300.PrefLabel != "pantomime" || c300.Tier != 3 {
+	if c300.PrefLabel != "pantomime" || c300.Depth != 3 {
 		t.Errorf("c300 = %+v", c300)
 	}
 	if len(res.Mappings) != 2 {
@@ -142,8 +142,35 @@ func TestSKOSJSONLDLoader(t *testing.T) {
 	if resAll.Concepts[3].Status != StatusDeprecated {
 		t.Errorf("retired status = %q, want deprecated", resAll.Concepts[3].Status)
 	}
-	if errs := Validate(manifest, resAll); len(errs) != 0 {
+	if _, errs := Validate(manifest, resAll); len(errs) != 0 {
 		t.Fatalf("Validate(includeRetired) failed: %v", errs)
+	}
+
+	// File dateReleased differing from catalog version warns and stamps rows with the file's date.
+	olderManifest := manifest
+	olderManifest.Version = "2025-01-01"
+	resNewer, err := Load(olderManifest, strings.NewReader(input), LoadOptions{Now: fixedNow})
+	if err != nil {
+		t.Fatalf("Load(newer snapshot) failed: %v", err)
+	}
+	if resNewer.DetectedVersion != "2026-09-30" {
+		t.Errorf("DetectedVersion = %q, want 2026-09-30", resNewer.DetectedVersion)
+	}
+	if len(resNewer.Warnings) != 1 || !strings.Contains(resNewer.Warnings[0], "2026-09-30") || !strings.Contains(resNewer.Warnings[0], "2025-01-01") {
+		t.Errorf("expected dateReleased mismatch warning, got %v", resNewer.Warnings)
+	}
+	for _, c := range resNewer.Concepts {
+		if c.SchemeVersion != "2026-09-30" {
+			t.Errorf("concept %q scheme_version = %q, want 2026-09-30", c.ConceptID, c.SchemeVersion)
+		}
+	}
+	for _, mp := range resNewer.Mappings {
+		if mp.FromVersion != "2026-09-30" {
+			t.Errorf("mapping %q from_version = %q, want 2026-09-30", mp.FromID, mp.FromVersion)
+		}
+	}
+	if _, errs := Validate(olderManifest, resNewer); len(errs) != 0 {
+		t.Fatalf("Validate(newer snapshot) failed: %v", errs)
 	}
 }
 
@@ -191,7 +218,7 @@ func TestEBUXMLLoader(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	if errs := Validate(manifest, res); len(errs) != 0 {
+	if _, errs := Validate(manifest, res); len(errs) != 0 {
 		t.Fatalf("Validate failed: %v", errs)
 	}
 	if len(res.Concepts) != 4 || res.Skipped != 1 {
@@ -206,8 +233,8 @@ func TestEBUXMLLoader(t *testing.T) {
 	if !reflect.DeepEqual(marathon.Broader, []string{"3.2.1.7"}) {
 		t.Errorf("marathon broader = %v, want [3.2.1.7]", marathon.Broader)
 	}
-	if !reflect.DeepEqual(marathon.Path, []string{"Running Events", "Marathon"}) || marathon.Tier != 2 {
-		t.Errorf("marathon path=%v tier=%d", marathon.Path, marathon.Tier)
+	if !reflect.DeepEqual(marathon.Path, []string{"Running Events", "Marathon"}) || marathon.Depth != 2 {
+		t.Errorf("marathon path=%v depth=%d", marathon.Path, marathon.Depth)
 	}
 	if marathon.Status != StatusActive {
 		t.Errorf("missing ValidityFlag should be active, got %q", marathon.Status)
@@ -261,7 +288,7 @@ Missing action,Label..., --- ,Status...,Alt Label...,Definition...,Example...,Ed
 	if err != nil {
 		t.Fatalf("LoadFromDir failed: %v", err)
 	}
-	if errs := Validate(manifest, res); len(errs) != 0 {
+	if _, errs := Validate(manifest, res); len(errs) != 0 {
 		t.Fatalf("Validate failed: %v", errs)
 	}
 	if len(res.Concepts) != 2 {
@@ -326,7 +353,7 @@ func TestIABTSVLoaderSynthetic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	if errs := Validate(manifest, res); len(errs) != 0 {
+	if _, errs := Validate(manifest, res); len(errs) != 0 {
 		t.Fatalf("Validate failed: %v", errs)
 	}
 	if len(res.Concepts) != 4 {
@@ -337,8 +364,8 @@ func TestIABTSVLoaderSynthetic(t *testing.T) {
 		byID[c.ConceptID] = c
 	}
 	beta := byID["101"]
-	if !reflect.DeepEqual(beta.Path, []string{"Alpha Renamed", "Beta"}) || beta.Tier != 2 {
-		t.Errorf("beta path=%v tier=%d (must walk Parent, not Tier cols)", beta.Path, beta.Tier)
+	if !reflect.DeepEqual(beta.Path, []string{"Alpha Renamed", "Beta"}) || beta.Depth != 2 {
+		t.Errorf("beta path=%v depth=%d (must walk Parent, not Tier cols)", beta.Path, beta.Depth)
 	}
 	if !reflect.DeepEqual(beta.AltLabels, []string{"Beta Typo"}) {
 		t.Errorf("beta alt_labels = %v, want [Beta Typo]", beta.AltLabels)
@@ -347,8 +374,8 @@ func TestIABTSVLoaderSynthetic(t *testing.T) {
 		t.Errorf("beta flags = %v, want [SCD]", beta.Flags)
 	}
 	child := byID["a1b2c3"]
-	if child.Tier != 2 || !reflect.DeepEqual(child.Path, []string{"Gamma Root", "Gamma Child"}) {
-		t.Errorf("blank Tier 2 child tier=%d path=%v", child.Tier, child.Path)
+	if child.Depth != 2 || !reflect.DeepEqual(child.Path, []string{"Gamma Root", "Gamma Child"}) {
+		t.Errorf("blank Tier 2 child depth=%d path=%v", child.Depth, child.Path)
 	}
 	if !reflect.DeepEqual(child.Flags, []string{"is_sensitive_topic"}) {
 		t.Errorf("child flags = %v, want [is_sensitive_topic]", child.Flags)
@@ -366,7 +393,7 @@ func TestIABTSVLoaderSynthetic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("audience Load failed: %v", err)
 	}
-	if errs := Validate(audManifest, audRes); len(errs) != 0 {
+	if _, errs := Validate(audManifest, audRes); len(errs) != 0 {
 		t.Fatalf("audience Validate failed: %v", errs)
 	}
 	if audRes.Concepts[1].PrefLabel != "SubB" {
@@ -383,7 +410,7 @@ func TestIABTSVLoaderSynthetic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("self Load failed: %v", err)
 	}
-	if errs := Validate(selfManifest, selfRes); len(errs) == 0 {
+	if _, errs := Validate(selfManifest, selfRes); len(errs) == 0 {
 		t.Fatal("expected Validate to reject self-referencing parent by default")
 	}
 	selfManifest.Options = map[string]string{"drop_self_parent": "true"}
@@ -391,7 +418,7 @@ func TestIABTSVLoaderSynthetic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("self drop Load failed: %v", err)
 	}
-	if errs := Validate(selfManifest, selfResDrop); len(errs) != 0 {
+	if _, errs := Validate(selfManifest, selfResDrop); len(errs) != 0 {
 		t.Fatalf("expected drop_self_parent=true to validate cleanly, got %v", errs)
 	}
 	if len(selfResDrop.Warnings) != 1 || len(selfResDrop.Concepts[0].Broader) != 0 {
@@ -424,7 +451,7 @@ func TestCTVMappingTSVLoader(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	if errs := Validate(manifest, res); len(errs) != 0 {
+	if _, errs := Validate(manifest, res); len(errs) != 0 {
 		t.Fatalf("Validate failed: %v", errs)
 	}
 	if len(res.Mappings) != 2 {
@@ -450,31 +477,40 @@ func TestJSONLLoaderAndValidateAndFormatEmbedText(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	if errs := Validate(manifest, res); len(errs) != 0 {
+	warnings, errs := Validate(manifest, res)
+	if len(errs) != 0 {
 		t.Fatalf("Validate failed: %v", errs)
 	}
-	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "missing_parent") {
-		t.Errorf("expected dangling broader warning, got %v", res.Warnings)
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "missing_parent") {
+		t.Errorf("expected dangling broader warning, got %v", warnings)
 	}
-	if res.Concepts[0].Tier != 1 || res.Concepts[0].Status != StatusActive || res.Concepts[0].Attributes.JSONVal != `{"k":"v"}` {
+	// Pure Validate must not mutate res.Warnings and must return identical results when called twice.
+	if len(res.Warnings) != 0 {
+		t.Errorf("Validate mutated res.Warnings: %v", res.Warnings)
+	}
+	warnings2, errs2 := Validate(manifest, res)
+	if !reflect.DeepEqual(warnings, warnings2) || !reflect.DeepEqual(errs, errs2) || len(res.Warnings) != 0 {
+		t.Errorf("second Validate diverged: (%v, %v, res.Warnings=%v)", warnings2, errs2, res.Warnings)
+	}
+	if res.Concepts[0].Depth != 1 || res.Concepts[0].Status != StatusActive || res.Concepts[0].Attributes.JSONVal != `{"k":"v"}` {
 		t.Errorf("c1 = %+v", res.Concepts[0])
 	}
-	if res.Concepts[1].Tier != 2 || res.Concepts[1].Attributes.JSONVal != `{"n":2}` {
+	if res.Concepts[1].Depth != 2 || res.Concepts[1].Attributes.JSONVal != `{"n":2}` {
 		t.Errorf("c2 = %+v", res.Concepts[1])
 	}
 
 	// Duplicate key must fail closed.
 	dup := &LoadResult{Concepts: []Concept{res.Concepts[0], res.Concepts[0]}}
-	if errs := Validate(manifest, dup); len(errs) == 0 {
+	if _, errs := Validate(manifest, dup); len(errs) == 0 {
 		t.Fatal("expected duplicate concept key error")
 	}
 
 	// Invalid JSON in Attributes must fail closed.
 	badAttr := &LoadResult{Concepts: []Concept{{
-		Scheme: "custom", SchemeVersion: "1.0", ConceptID: "x", PrefLabel: "X", Tier: 1, Status: StatusActive,
+		Scheme: "custom", SchemeVersion: "1.0", ConceptID: "x", PrefLabel: "X", Depth: 1, Status: StatusActive,
 		Attributes: bigquery.NullJSON{JSONVal: "{bad", Valid: true},
 	}}}
-	if errs := Validate(manifest, badAttr); len(errs) == 0 {
+	if _, errs := Validate(manifest, badAttr); len(errs) == 0 {
 		t.Fatal("expected invalid JSON attributes error")
 	}
 
@@ -493,4 +529,71 @@ func TestJSONLLoaderAndValidateAndFormatEmbedText(t *testing.T) {
 	if flat != "Solo" {
 		t.Errorf("flat FormatEmbedText = %q, want Solo", flat)
 	}
+}
+
+func TestValidateCyclesMismatchesAndEmpty(t *testing.T) {
+	manifest := SchemeManifest{Scheme: "sample", Version: "1.0", Tier: 1, Loader: LoaderJSONL}
+
+	t.Run("2-node cycle A->B->A reports path", func(t *testing.T) {
+		res := &LoadResult{Concepts: []Concept{
+			{Scheme: "sample", SchemeVersion: "1.0", ConceptID: "A", PrefLabel: "A", Broader: []string{"B"}, Depth: 1, Status: StatusActive},
+			{Scheme: "sample", SchemeVersion: "1.0", ConceptID: "B", PrefLabel: "B", Broader: []string{"A"}, Depth: 1, Status: StatusActive},
+		}}
+		_, errs := Validate(manifest, res)
+		if len(errs) != 1 || !strings.Contains(errs[0].Error(), "A -> B -> A") {
+			t.Fatalf("Validate(A->B->A) errs = %v, want cycle path A -> B -> A", errs)
+		}
+	})
+
+	t.Run("3-node cycle with tail and diamond DAG", func(t *testing.T) {
+		cyc := &LoadResult{Concepts: []Concept{
+			{Scheme: "sample", SchemeVersion: "1.0", ConceptID: "X", PrefLabel: "X", Broader: []string{"A"}, Depth: 1, Status: StatusActive},
+			{Scheme: "sample", SchemeVersion: "1.0", ConceptID: "A", PrefLabel: "A", Broader: []string{"B"}, Depth: 1, Status: StatusActive},
+			{Scheme: "sample", SchemeVersion: "1.0", ConceptID: "B", PrefLabel: "B", Broader: []string{"C"}, Depth: 1, Status: StatusActive},
+			{Scheme: "sample", SchemeVersion: "1.0", ConceptID: "C", PrefLabel: "C", Broader: []string{"A"}, Depth: 1, Status: StatusActive},
+		}}
+		_, errs := Validate(manifest, cyc)
+		if len(errs) != 1 || !strings.Contains(errs[0].Error(), "A -> B -> C -> A") {
+			t.Fatalf("Validate(3-cycle) errs = %v, want A -> B -> C -> A", errs)
+		}
+
+		dag := &LoadResult{Concepts: []Concept{
+			{Scheme: "sample", SchemeVersion: "1.0", ConceptID: "A", PrefLabel: "A", Broader: []string{"B", "C"}, Depth: 3, Status: StatusActive},
+			{Scheme: "sample", SchemeVersion: "1.0", ConceptID: "B", PrefLabel: "B", Broader: []string{"D"}, Depth: 2, Status: StatusActive},
+			{Scheme: "sample", SchemeVersion: "1.0", ConceptID: "C", PrefLabel: "C", Broader: []string{"D"}, Depth: 2, Status: StatusActive},
+			{Scheme: "sample", SchemeVersion: "1.0", ConceptID: "D", PrefLabel: "D", Depth: 1, Status: StatusActive},
+		}}
+		if warns, errs := Validate(manifest, dag); len(errs) != 0 || len(warns) != 0 {
+			t.Fatalf("Validate(diamond DAG) = (%v, %v), want clean", warns, errs)
+		}
+	})
+
+	t.Run("rejects mismatched scheme or scheme_version", func(t *testing.T) {
+		badScheme := &LoadResult{Concepts: []Concept{
+			{Scheme: "other", SchemeVersion: "1.0", ConceptID: "c1", PrefLabel: "One", Depth: 1, Status: StatusActive},
+		}}
+		if _, errs := Validate(manifest, badScheme); len(errs) == 0 || !strings.Contains(errs[0].Error(), "does not match manifest scheme") {
+			t.Errorf("bad concept scheme errs = %v", errs)
+		}
+
+		badVer := &LoadResult{Concepts: []Concept{
+			{Scheme: "sample", SchemeVersion: "2.0", ConceptID: "c1", PrefLabel: "One", Depth: 1, Status: StatusActive},
+		}}
+		if _, errs := Validate(manifest, badVer); len(errs) == 0 || !strings.Contains(errs[0].Error(), "does not match expected version") {
+			t.Errorf("bad concept version errs = %v", errs)
+		}
+
+		badMap := &LoadResult{Mappings: []Mapping{
+			{FromScheme: "wrong", FromVersion: "2.0", FromID: "f1", Relation: RelationCloseMatch, ToScheme: "dst", ToID: "t1"},
+		}}
+		if _, errs := Validate(manifest, badMap); len(errs) < 2 {
+			t.Errorf("bad mapping scheme/version errs = %v, want >= 2 errors", errs)
+		}
+	})
+
+	t.Run("rejects empty load with 0 concepts and 0 mappings", func(t *testing.T) {
+		if _, errs := Validate(manifest, &LoadResult{}); len(errs) == 0 || !strings.Contains(errs[0].Error(), "0 concepts and 0 mappings") {
+			t.Errorf("empty load errs = %v, want 0 concepts and 0 mappings error", errs)
+		}
+	})
 }

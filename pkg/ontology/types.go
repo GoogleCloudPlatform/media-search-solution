@@ -63,7 +63,7 @@ type Concept struct {
 	Definition     string            `json:"definition,omitempty" bigquery:"definition"`
 	Broader        []string          `json:"broader,omitempty" bigquery:"broader"`
 	Path           []string          `json:"path,omitempty" bigquery:"path"`
-	Tier           int               `json:"tier" bigquery:"tier"`
+	Depth          int               `json:"depth" bigquery:"depth"`
 	Status         string            `json:"status" bigquery:"status"`
 	ReplacedBy     string            `json:"replaced_by,omitempty" bigquery:"replaced_by"`
 	Flags          []string          `json:"flags,omitempty" bigquery:"flags"`
@@ -194,10 +194,11 @@ func (m SchemeManifest) MappingFromScheme() string {
 // LoadResult holds the parsed concepts, mappings, non-fatal warnings, and count
 // of intentionally skipped entries returned by a loader.
 type LoadResult struct {
-	Concepts []Concept `json:"concepts"`
-	Mappings []Mapping `json:"mappings"`
-	Warnings []string  `json:"warnings,omitempty"`
-	Skipped  int       `json:"skipped"`
+	Concepts        []Concept `json:"concepts"`
+	Mappings        []Mapping `json:"mappings"`
+	Warnings        []string  `json:"warnings,omitempty"`
+	Skipped         int       `json:"skipped"`
+	DetectedVersion string    `json:"detected_version,omitempty"`
 }
 
 // LoadOptions adjusts loader behavior per invocation.

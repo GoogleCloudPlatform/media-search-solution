@@ -144,7 +144,7 @@ func loadEBUXML(manifest SchemeManifest, r io.Reader, opts LoadOptions) (*LoadRe
 			Definition:    def,
 			Broader:       broader,
 			Path:          path,
-			Tier:          len(path),
+			Depth:         len(path),
 			Status:        status,
 			Flags:         flags,
 			Attributes:    attrJSON,

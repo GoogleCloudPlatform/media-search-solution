@@ -79,11 +79,12 @@ func TestBundledCatalogAndStarterVocabularies(t *testing.T) {
 		if len(digest) != 64 {
 			t.Errorf("scheme %s sha256 length = %d, want 64", m.Key(), len(digest))
 		}
-		if errs := Validate(m, res); len(errs) != 0 {
+		valWarnings, errs := Validate(m, res)
+		if len(errs) != 0 {
 			t.Errorf("Validate(%s) failed: %v", m.Key(), errs)
 		}
-		if len(res.Warnings) != 0 {
-			t.Errorf("Validate(%s) unexpected warnings: %v", m.Key(), res.Warnings)
+		if len(res.Warnings) != 0 || len(valWarnings) != 0 {
+			t.Errorf("Validate(%s) unexpected warnings: load=%v validate=%v", m.Key(), res.Warnings, valWarnings)
 		}
 		if want, ok := wantCounts[m.Scheme]; ok && len(res.Concepts) != want {
 			t.Errorf("scheme %s count = %d, want %d", m.Scheme, len(res.Concepts), want)

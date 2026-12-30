@@ -20,9 +20,15 @@
 # them outside the repo with scripts/fetch_taxonomies.sh and pass -source to msctl.
 # Tier 2 schemes require -include-tier2 and are routed exclusively to the
 # separate ontology_restricted BigQuery dataset.
+# Note: scheme `tier` (1 = public/standard, 2 = restricted) is the licensing
+# tier; concept hierarchy depth is stored in the `depth` field on concept rows.
 
 # --- Bundled Tier 1 starter vocabularies ---
 
+# Category structure follows the publicly available GARM Brand Safety Floor +
+# Suitability Framework (World Federation of Advertisers). Labels and
+# definitions are original to this project. This list is a starter vocabulary
+# and is not GARM-certified or endorsed.
 [[schemes]]
 scheme = "brand_safety_matrix"
 version = "1.0"
@@ -157,8 +163,8 @@ version = "2026-12-19"
 tier = 1
 loader = "movielabs_omc_csv"
 publisher = "Motion Picture Laboratories, Inc. (MovieLabs)"
-source_url = "https://github.com/movielabs/omc"
-license = "Apache-2.0 repository; confirm CSV export license before redistribution"
+source_url = "https://mc.movielabs.com/"
+license = "CC BY 4.0 (mc.movielabs.com vocabularies; https://github.com/MovieLabs/OMC schemas are Apache-2.0)"
 redistributable = false
 default_source = ""
 id_pattern = "^[a-z0-9-]+$"

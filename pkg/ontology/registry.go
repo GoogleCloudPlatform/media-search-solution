@@ -194,6 +194,9 @@ func LoadNamedSources(manifest SchemeManifest, sources []NamedSource, opts LoadO
 		merged.Skipped += part.Skipped
 		merged.Warnings = append(merged.Warnings, part.Warnings...)
 		merged.Mappings = append(merged.Mappings, part.Mappings...)
+		if part.DetectedVersion != "" && merged.DetectedVersion == "" {
+			merged.DetectedVersion = part.DetectedVersion
+		}
 		if manifest.Loader == LoaderMovieLabsOMCCSV {
 			mergeOMCConcepts(merged, seenOMC, part.Concepts)
 		} else {
@@ -203,19 +206,26 @@ func LoadNamedSources(manifest SchemeManifest, sources []NamedSource, opts LoadO
 	return merged, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-// Validate checks manifest and loaded rows fail-closed. Fatal integrity
-// violations are returned as errors; dangling broader references are appended
-// to res.Warnings so partial snapshots can still be inspected.
-func Validate(manifest SchemeManifest, res *LoadResult) []error {
-	var errs []error
-	if strings.TrimSpace(manifest.Scheme) == "" {
+// Validate checks manifest and loaded rows fail-closed without mutating res.
+// Fatal integrity violations are returned as errs; non-fatal issues (such as
+// dangling broader references) are returned as warnings.
+func Validate(manifest SchemeManifest, res *LoadResult) ([]string, []error) {
+	var (
+		warnings []string
+		errs     []error
+	)
+	manifestScheme := strings.TrimSpace(manifest.Scheme)
+	if manifestScheme == "" {
 		errs = append(errs, fmt.Errorf("manifest scheme must not be empty"))
 	}
 	if manifest.Tier != 1 && manifest.Tier != 2 {
 		errs = append(errs, fmt.Errorf("manifest tier must be 1 or 2, got %d", manifest.Tier))
 	}
 	if res == nil {
-		return append(errs, fmt.Errorf("load result must not be nil"))
+		return nil, append(errs, fmt.Errorf("load result must not be nil"))
+	}
+	if len(res.Concepts) == 0 && len(res.Mappings) == 0 {
+		errs = append(errs, fmt.Errorf("load result for %s contains 0 concepts and 0 mappings", manifest.Key()))
 	}
 	var idRe *regexp.Regexp
 	if pat := strings.TrimSpace(manifest.IDPattern); pat != "" {
@@ -226,6 +236,11 @@ func Validate(manifest SchemeManifest, res *LoadResult) []error {
 		}
 	}
 
+	expectedVersion := strings.TrimSpace(manifest.Version)
+	if v := strings.TrimSpace(res.DetectedVersion); v != "" {
+		expectedVersion = v
+	}
+
 	type conceptKey struct {
 		scheme  string
 		version string
@@ -233,12 +248,19 @@ func Validate(manifest SchemeManifest, res *LoadResult) []error {
 	}
 	seen := make(map[conceptKey]struct{}, len(res.Concepts))
 	byID := make(map[string]struct{}, len(res.Concepts))
+	adj := make(map[string][]string, len(res.Concepts))
 	for i, c := range res.Concepts {
-		if strings.TrimSpace(c.Scheme) == "" {
+		cs := strings.TrimSpace(c.Scheme)
+		if cs == "" {
 			errs = append(errs, fmt.Errorf("concept[%d] (%q): empty scheme", i, c.ConceptID))
+		} else if manifestScheme != "" && cs != manifestScheme {
+			errs = append(errs, fmt.Errorf("concept[%d] (%q): scheme %q does not match manifest scheme %q", i, c.ConceptID, c.Scheme, manifestScheme))
 		}
-		if strings.TrimSpace(c.SchemeVersion) == "" {
+		cv := strings.TrimSpace(c.SchemeVersion)
+		if cv == "" {
 			errs = append(errs, fmt.Errorf("concept[%d] (%q): empty scheme_version", i, c.ConceptID))
+		} else if expectedVersion != "" && cv != expectedVersion {
+			errs = append(errs, fmt.Errorf("concept[%d] (%q): scheme_version %q does not match expected version %q", i, c.ConceptID, c.SchemeVersion, expectedVersion))
 		}
 		if strings.TrimSpace(c.ConceptID) == "" {
 			errs = append(errs, fmt.Errorf("concept[%d]: empty concept_id", i))
@@ -246,8 +268,8 @@ func Validate(manifest SchemeManifest, res *LoadResult) []error {
 		if strings.TrimSpace(c.PrefLabel) == "" {
 			errs = append(errs, fmt.Errorf("concept[%d] (%q): empty pref_label", i, c.ConceptID))
 		}
-		if c.Tier < 1 {
-			errs = append(errs, fmt.Errorf("concept[%d] (%q): tier must be >= 1, got %d", i, c.ConceptID, c.Tier))
+		if c.Depth < 1 {
+			errs = append(errs, fmt.Errorf("concept[%d] (%q): depth must be >= 1, got %d", i, c.ConceptID, c.Depth))
 		}
 		switch c.Status {
 		case StatusActive, StatusDeprecated, StatusReview:
@@ -257,11 +279,6 @@ func Validate(manifest SchemeManifest, res *LoadResult) []error {
 		if idRe != nil && c.ConceptID != "" && !idRe.MatchString(c.ConceptID) {
 			errs = append(errs, fmt.Errorf("concept[%d] (%q): does not match id_pattern %q", i, c.ConceptID, manifest.IDPattern))
 		}
-		for _, b := range c.Broader {
-			if b == c.ConceptID && c.ConceptID != "" {
-				errs = append(errs, fmt.Errorf("concept[%d] (%q): self-referencing broader ID", i, c.ConceptID))
-			}
-		}
 		if c.Attributes.Valid && !json.Valid([]byte(c.Attributes.JSONVal)) {
 			errs = append(errs, fmt.Errorf("concept[%d] (%q): attributes is not valid JSON", i, c.ConceptID))
 		}
@@ -270,7 +287,10 @@ func Validate(manifest SchemeManifest, res *LoadResult) []error {
 			errs = append(errs, fmt.Errorf("duplicate concept key (%s, %s, %s)", c.Scheme, c.SchemeVersion, c.ConceptID))
 		}
 		seen[key] = struct{}{}
-		byID[c.ConceptID] = struct{}{}
+		if c.ConceptID != "" {
+			byID[c.ConceptID] = struct{}{}
+			adj[c.ConceptID] = appendUnique(adj[c.ConceptID], c.Broader...)
+		}
 	}
 
 	for _, c := range res.Concepts {
@@ -279,11 +299,14 @@ func Validate(manifest SchemeManifest, res *LoadResult) []error {
 				continue
 			}
 			if _, ok := byID[b]; !ok {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("concept %q references dangling broader ID %q", c.ConceptID, b))
+				warnings = append(warnings, fmt.Sprintf("concept %q references dangling broader ID %q", c.ConceptID, b))
 			}
 		}
 	}
 
+	errs = append(errs, detectBroaderCycles(byID, adj)...)
+
+	expectedFromScheme := strings.TrimSpace(manifest.MappingFromScheme())
 	type mappingKey struct {
 		fromScheme, fromVersion, fromID, relation, toScheme, toVersion, toID string
 	}
@@ -291,6 +314,11 @@ func Validate(manifest SchemeManifest, res *LoadResult) []error {
 	for i, m := range res.Mappings {
 		if strings.TrimSpace(m.FromScheme) == "" || strings.TrimSpace(m.FromID) == "" {
 			errs = append(errs, fmt.Errorf("mapping[%d]: empty from_scheme or from_id", i))
+		} else if expectedFromScheme != "" && strings.TrimSpace(m.FromScheme) != expectedFromScheme {
+			errs = append(errs, fmt.Errorf("mapping[%d] (%s -> %s): from_scheme %q does not match manifest from_scheme %q", i, m.FromID, m.ToID, m.FromScheme, expectedFromScheme))
+		}
+		if expectedVersion != "" && strings.TrimSpace(m.FromVersion) != "" && strings.TrimSpace(m.FromVersion) != expectedVersion {
+			errs = append(errs, fmt.Errorf("mapping[%d] (%s -> %s): from_version %q does not match expected version %q", i, m.FromID, m.ToID, m.FromVersion, expectedVersion))
 		}
 		if strings.TrimSpace(m.ToScheme) == "" || strings.TrimSpace(m.ToID) == "" {
 			errs = append(errs, fmt.Errorf("mapping[%d]: empty to_scheme or to_id", i))
@@ -305,6 +333,53 @@ func Validate(manifest SchemeManifest, res *LoadResult) []error {
 			errs = append(errs, fmt.Errorf("duplicate mapping (%s:%s -%s-> %s:%s)", m.FromScheme, m.FromID, m.Relation, m.ToScheme, m.ToID))
 		}
 		seenMappings[mk] = struct{}{}
+	}
+	return warnings, errs
+}
+
+func detectBroaderCycles(byID map[string]struct{}, adj map[string][]string) []error {
+	ids := make([]string, 0, len(byID))
+	for id := range byID {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	const (
+		unvisited uint8 = 0
+		visiting  uint8 = 1
+		done      uint8 = 2
+	)
+	state := make(map[string]uint8, len(ids))
+	stackIdx := make(map[string]int, len(ids))
+	var stack []string
+	var errs []error
+
+	var dfs func(id string)
+	dfs = func(id string) {
+		state[id] = visiting
+		stackIdx[id] = len(stack)
+		stack = append(stack, id)
+		for _, parent := range adj[id] {
+			if _, ok := byID[parent]; !ok {
+				continue
+			}
+			switch state[parent] {
+			case visiting:
+				cycle := append(append([]string(nil), stack[stackIdx[parent]:]...), parent)
+				errs = append(errs, fmt.Errorf("broader cycle detected: %s", strings.Join(cycle, " -> ")))
+			case unvisited:
+				dfs(parent)
+			}
+		}
+		stack = stack[:len(stack)-1]
+		delete(stackIdx, id)
+		state[id] = done
+	}
+
+	for _, id := range ids {
+		if state[id] == unvisited {
+			dfs(id)
+		}
 	}
 	return errs
 }

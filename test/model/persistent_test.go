@@ -534,7 +534,7 @@ func TestOntologyAndGroundingBigQuerySchemas(t *testing.T) {
 				Definition:     "Title display.",
 				Broader:        []string{},
 				Path:           []string{"Title Card"},
-				Tier:           1,
+				Depth:          1,
 				Status:         ontology.StatusActive,
 				Flags:          []string{},
 				Attributes:     bigquery.NullJSON{JSONVal: `{"profile":"trailer_promo"}`, Valid: true},

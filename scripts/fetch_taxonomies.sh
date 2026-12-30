@@ -42,17 +42,20 @@ Default downloads (Tier 1):
   - IPTC Genre JSON-LD (CC BY 4.0)
 
 Options:
-  --include-ebu-sa         Also fetch EBU RoleCodeCS & IntendedAudienceCodeCS
-                           XML (CC BY-SA 3.0 embedded XML headers; share-alike).
-                           Requires --ebu-cs-sha <40-hex-commit-sha>.
+  --include-ebu-sa         Also fetch Tier 2 EBU RoleCodeCS & IntendedAudienceCS
+                           XML (CC BY-SA 3.0 embedded XML headers; share-alike)
+                           into tier2/ebu_cs/. Requires both --ebu-cs-sha
+                           <40-hex-commit-sha> and --accept-tier2-license. Load
+                           only into ontology_restricted via msctl -include-tier2.
                            Note: ebu_ContentGenreCS.xml (CC BY-NC-SA 3.0) is
                            intentionally omitted due to its non-commercial
                            license restriction.
   --ebu-cs-sha <sha>       Immutable 40-hex commit SHA of ebu/ebu_cs to fetch
                            with --include-ebu-sa (never fetches unpinned main).
   --include-movielabs-omc  Fetch MovieLabs/OMC (Apache-2.0) at its pinned commit
-                           SHA. Note that the 11 OMC vocabulary CSV exports are
-                           downloaded separately from https://mc.movielabs.com/.
+                           SHA. Note that the 11 OMC vocabulary CSV exports
+                           (CC BY 4.0) are downloaded separately from
+                           https://mc.movielabs.com/.
   --include-tier2          Also fetch Tier 2 IAB Tech Lab taxonomies from the
                            pinned main commit on GitHub (never develop or
                            3.2-draft, and never scraping iabtechlab.com).
@@ -145,6 +148,10 @@ if [[ "$INCLUDE_EBU_SA" == true ]]; then
     echo "error: --include-ebu-sa requires --ebu-cs-sha with a full 40-hex commit SHA for ebu/ebu_cs." >&2
     exit 2
   fi
+  if [[ "$ACCEPT_TIER2" != true ]]; then
+    echo "error: --include-ebu-sa requires --accept-tier2-license after reviewing the EBU CC BY-SA 3.0 share-alike license." >&2
+    exit 2
+  fi
 fi
 
 if [[ "$INCLUDE_TIER2" == true && "$ACCEPT_TIER2" != true ]]; then
@@ -159,19 +166,53 @@ fi
 
 resolve_abs() {
   local target="$1"
+  if command -v realpath >/dev/null 2>&1 && realpath -m / >/dev/null 2>&1; then
+    realpath -m -- "$target"
+    return
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$target"
+    return
+  fi
+  # Pure-bash fallback: make absolute, collapse "." and ".." segments lexically,
+  # and resolve symlinks on the deepest existing ancestor.
+  if [[ "$target" != /* ]]; then
+    target="$(pwd -P)/$target"
+  fi
+  local -a parts=()
+  local seg
+  local IFS='/'
+  for seg in $target; do
+    case "$seg" in
+      ""|".") ;;
+      "..")
+        if (( ${#parts[@]} > 1 )); then
+          parts=("${parts[@]:0:${#parts[@]}-1}")
+        else
+          parts=()
+        fi
+        ;;
+      *) parts+=("$seg") ;;
+    esac
+  done
+  local norm="/"
+  if (( ${#parts[@]} > 0 )); then
+    norm="/${parts[*]}"
+  fi
+  local existing="$norm"
   local suffix=""
-  while [[ ! -d "$target" ]]; do
+  while [[ ! -d "$existing" ]]; do
     local base parent
-    base="$(basename "$target")"
-    parent="$(dirname "$target")"
-    if [[ "$parent" == "$target" ]]; then
+    base="$(basename "$existing")"
+    parent="$(dirname "$existing")"
+    if [[ "$parent" == "$existing" ]]; then
       break
     fi
     suffix="/${base}${suffix}"
-    target="$parent"
+    existing="$parent"
   done
   local root
-  root="$(cd "$target" && pwd -P)"
+  root="$(cd "$existing" && pwd -P)"
   if [[ "$root" == "/" ]]; then
     printf '%s\n' "${suffix:-/}"
   else
@@ -311,15 +352,16 @@ record_file "tier1/iptc/genre.jsonld"
 # NOTE: ebu/ebu_cs ebu_ContentGenreCS.xml carries an embedded CC BY-NC-SA 3.0
 # (non-commercial, share-alike) XML header and is intentionally omitted here.
 # Share-alike files (ebu_RoleCodeCS.xml, ebu_IntendedAudienceCodeCS.xml;
-# CC BY-SA 3.0) are skipped by default so no unpinned branch is ever fetched;
-# pass --include-ebu-sa --ebu-cs-sha <40-hex-commit-sha> to fetch them pinned.
+# CC BY-SA 3.0) are Tier 2 and skipped by default so no unpinned branch is ever
+# fetched; pass --include-ebu-sa --ebu-cs-sha <40-hex-commit-sha>
+# --accept-tier2-license to fetch them into tier2/ebu_cs/.
 if [[ "$INCLUDE_EBU_SA" == true ]]; then
-  echo "WARNING: ebu_RoleCodeCS.xml and ebu_IntendedAudienceCodeCS.xml carry CC BY-SA 3.0 XML headers (share-alike)."
-  mkdir -p "$ABS_OUT/tier1/ebu_cs"
+  echo "WARNING: ebu_RoleCodeCS.xml and ebu_IntendedAudienceCodeCS.xml carry CC BY-SA 3.0 XML headers (share-alike); storing under tier2/ebu_cs/."
+  mkdir -p "$ABS_OUT/tier2/ebu_cs"
   EBU_RAW_BASE="https://raw.githubusercontent.com/ebu/ebu_cs/${EBU_CS_COMMIT}/metadata/cs"
   for xml_name in ebu_RoleCodeCS.xml ebu_IntendedAudienceCodeCS.xml; do
-    curl -fsSL "$EBU_RAW_BASE/$xml_name" -o "$ABS_OUT/tier1/ebu_cs/$xml_name"
-    record_file "tier1/ebu_cs/$xml_name"
+    curl -fsSL "$EBU_RAW_BASE/$xml_name" -o "$ABS_OUT/tier2/ebu_cs/$xml_name"
+    record_file "tier2/ebu_cs/$xml_name"
   done
 fi
 
@@ -328,7 +370,7 @@ if [[ "$INCLUDE_OMC" == true ]]; then
   OMC_DIR="$ABS_OUT/tier1/movielabs_omc"
   clone_pinned "https://github.com/MovieLabs/OMC.git" "$MOVIELABS_OMC_COMMIT" "$OMC_DIR"
   printf 'git  tier1/movielabs_omc  %s\n' "$MOVIELABS_OMC_COMMIT" >>"$MANIFEST"
-  echo "NOTE: Download the 11 OMC vocabulary CSV exports separately from https://mc.movielabs.com/ into $ABS_OUT/tier1/movielabs_omc_vocab/ after reviewing their license."
+  echo "NOTE: Download the 11 OMC vocabulary CSV exports separately from https://mc.movielabs.com/ (CC BY 4.0) into $ABS_OUT/tier1/movielabs_omc_vocab/."
 fi
 
 if [[ "$INCLUDE_TIER2" == true ]]; then
