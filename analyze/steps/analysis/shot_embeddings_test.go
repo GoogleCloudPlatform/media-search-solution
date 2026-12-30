@@ -20,15 +20,18 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/bigquery"
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/cloud"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
+	"google.golang.org/api/option"
 	"google.golang.org/genai"
 )
 
@@ -84,8 +87,8 @@ func TestShotEmbedEnabledAndMode(t *testing.T) {
 	}{
 		{"", visualEmbedFrames, false},
 		{"frames", visualEmbedFrames, false},
-		{"video", visualEmbedVideo, false},
 		{"none", visualEmbedNone, false},
+		{"video", "", true},
 		{"audio", "", true},
 	} {
 		got, err := normalizeVisualEmbedMode(tc.in)
@@ -101,83 +104,41 @@ func TestShotEmbedEnabledAndMode(t *testing.T) {
 	stepCfg := &common.GenaiStepConfig{
 		GenaiRunConfig: &common.GenaiRunConfig{CloudConfig: cloud.NewConfig()},
 	}
-	stepCfg.GenaiRunConfig.CloudConfig.Shots.VisualEmbedding = "bogus"
+	stepCfg.GenaiRunConfig.CloudConfig.Shots.VisualEmbedding = "video"
 	if _, _, err := generateShotEmbeddings(stepCfg, &model.Media{}, cloud.VertexAiEmbeddingModel{}); err == nil {
-		t.Error("generateShotEmbeddings with bogus mode = nil, want error")
+		t.Error("generateShotEmbeddings with unsupported mode = nil, want error")
 	}
 }
 
-func TestFormatShotEmbedTextAnalysis(t *testing.T) {
-	sh := &model.Shot{
-		Description:  "  Wide view of a harbor. ",
-		People:       []string{"dock worker", "  "},
-		OnScreenText: " PIER 9 ",
-	}
-	want := "Wide view of a harbor.\nPeople: dock worker\nOn-screen text: PIER 9"
-	if got := formatShotEmbedText(sh); got != want {
-		t.Errorf("formatShotEmbedText = %q, want %q", got, want)
-	}
-	if got := formatShotEmbedText(&model.Shot{}); got != "" {
-		t.Errorf("formatShotEmbedText(empty) = %q, want empty", got)
-	}
-}
-
-func TestPlanShotEmbeddingTasksModesAndClamping(t *testing.T) {
+func TestPlanShotEmbeddingTasksModesAndShortShots(t *testing.T) {
 	media := &model.Media{
 		Id: "m1",
 		Segments: []*model.Segment{{
 			SequenceNumber: 1,
 			Shots: []*model.Shot{
-				{Index: 1, StartMs: 0, EndMs: 180_000, Description: "Long continuous take."},
-				{Index: 2, StartMs: 5000, EndMs: 5000, Description: "   "}, // empty text & zero-length span
-				{Index: 3, StartMs: 5000, EndMs: 5500, Description: "Short sub-second shot."},
+				{Index: 1, StartMs: 0, EndMs: 12_000, Description: "Long continuous take."}, // >= 350ms -> 3 frames
+				{Index: 2, StartMs: 5000, EndMs: 5000, Description: "   "},                 // empty text & zero-length span
+				{Index: 3, StartMs: 5000, EndMs: 5200, Description: "Flash cut."},          // < 350ms -> 1 midpoint frame
 			},
 		}},
 	}
 
-	t.Run("frames mode", func(t *testing.T) {
-		tasks, stats := planShotEmbeddingTasks(media, visualEmbedFrames, "/mnt/b/v.mp4", "", 120, nil)
-		// Shot 1: 1 text + 3 frames; Shot 2: 0 (2 skipped); Shot 3: 1 text + 3 frames.
-		if len(tasks) != 8 {
-			t.Fatalf("len(tasks) = %d, want 8", len(tasks))
+	t.Run("frames mode uses midpoint for <350ms shots and tri-frame for longer shots", func(t *testing.T) {
+		tasks, stats := planShotEmbeddingTasks(media, visualEmbedFrames, "/mnt/b/v.mp4")
+		// Shot 1: 1 text + 3 frames; Shot 2: 0 (2 skipped); Shot 3: 1 text + 1 midpoint frame.
+		if len(tasks) != 6 {
+			t.Fatalf("len(tasks) = %d, want 6", len(tasks))
 		}
-		if stats.skipped != 2 || stats.clamped != 0 || stats.mode != visualEmbedFrames {
-			t.Errorf("stats = %+v, want skipped=2 clamped=0 mode=frames", stats)
+		if stats.skipped != 2 || stats.mode != visualEmbedFrames {
+			t.Errorf("stats = %+v, want skipped=2 mode=frames", stats)
 		}
-	})
-
-	t.Run("video mode clamps to 120s default and logs warning", func(t *testing.T) {
-		var logs []string
-		logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
-		tasks, stats := planShotEmbeddingTasks(media, visualEmbedVideo, "", "gs://b/v.mp4", 0, logf)
-		// Shot 1: text + clamped video; Shot 2: skipped x2; Shot 3: text + video.
-		if len(tasks) != 4 {
-			t.Fatalf("len(tasks) = %d, want 4", len(tasks))
-		}
-		if stats.clamped != 1 || stats.skipped != 2 {
-			t.Errorf("stats = %+v, want clamped=1 skipped=2", stats)
-		}
-		if len(logs) != 1 || !strings.Contains(logs[0], "clamping") {
-			t.Errorf("logs = %v, want 1 clamping warning", logs)
-		}
-		if tasks[1].kind != model.ShotEmbeddingKindVideo || tasks[1].startMs != 0 || tasks[1].endMs != 120_000 {
-			t.Errorf("shot 1 video task = %+v, want 0..120000", tasks[1])
-		}
-		contents, err := buildShotEmbedContents(context.Background(), tasks[1], nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		part := contents[0].Parts[0]
-		if part.FileData == nil || part.FileData.FileURI != "gs://b/v.mp4" {
-			t.Fatalf("FileData = %+v, want gs://b/v.mp4", part.FileData)
-		}
-		if part.VideoMetadata == nil || part.VideoMetadata.StartOffset != 0 || part.VideoMetadata.EndOffset != 120*time.Second || part.VideoMetadata.FPS != nil {
-			t.Errorf("VideoMetadata = %+v, want 0..120s with nil FPS", part.VideoMetadata)
+		if tasks[5].shotIdx != 3 || tasks[5].kind != model.ShotEmbeddingKindFrameMiddle || tasks[5].frameTimeMs != 5100 {
+			t.Errorf("short shot visual task = %+v, want shot 3 frame_middle at 5100 ms", tasks[5])
 		}
 	})
 
 	t.Run("none mode", func(t *testing.T) {
-		tasks, stats := planShotEmbeddingTasks(media, visualEmbedNone, "", "", 120, nil)
+		tasks, stats := planShotEmbeddingTasks(media, visualEmbedNone, "")
 		if len(tasks) != 2 {
 			t.Fatalf("len(tasks) = %d, want 2 text-only tasks", len(tasks))
 		}
@@ -187,22 +148,79 @@ func TestPlanShotEmbeddingTasksModesAndClamping(t *testing.T) {
 	})
 }
 
+func TestShotEmbeddingTableExistsAndSavers(t *testing.T) {
+	var statusCode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		code := int(statusCode.Load())
+		w.Header().Set("Content-Type", "application/json")
+		if code == http.StatusOK {
+			_, _ = w.Write([]byte(`{"tableReference":{"projectId":"p","datasetId":"media_ds","tableId":"shot_embeddings"}}`))
+			return
+		}
+		w.WriteHeader(code)
+		_, _ = fmt.Fprintf(w, `{"error":{"code":%d,"message":"status %d"}}`, code, code)
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	client, err := bigquery.NewClient(ctx, "p",
+		option.WithEndpoint(srv.URL),
+		option.WithHTTPClient(srv.Client()),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	statusCode.Store(http.StatusOK)
+	if ok, err := shotEmbeddingTableExists(ctx, client, "media_ds", "shot_embeddings"); err != nil || !ok {
+		t.Errorf("200 -> (%v, %v), want (true, nil)", ok, err)
+	}
+	statusCode.Store(http.StatusNotFound)
+	if ok, err := shotEmbeddingTableExists(ctx, client, "media_ds", "shot_embeddings"); err != nil || ok {
+		t.Errorf("404 -> (%v, %v), want (false, nil)", ok, err)
+	}
+	statusCode.Store(http.StatusInternalServerError)
+	if ok, err := shotEmbeddingTableExists(ctx, client, "media_ds", "shot_embeddings"); err == nil || ok {
+		t.Errorf("500 -> (%v, %v), want (false, non-nil err)", ok, err)
+	}
+
+	savers, err := shotEmbeddingSavers([]*model.ShotEmbedding{
+		{MediaId: "m1", SequenceNumber: 1, ShotIndex: 2, Kind: model.ShotEmbeddingKindText, ModelName: "gemini-embedding-2", Embeddings: []float64{0.1, 0.2}},
+	})
+	if err != nil {
+		t.Fatalf("shotEmbeddingSavers error = %v", err)
+	}
+	if len(savers) != 1 || savers[0].InsertID != "m1/1/2/text/gemini-embedding-2" {
+		t.Errorf("savers = %+v, want deterministic InsertID", savers)
+	}
+	if _, id, err := savers[0].Save(); err != nil || id != "m1/1/2/text/gemini-embedding-2" {
+		t.Errorf("StructSaver.Save() = (id=%q, err=%v)", id, err)
+	}
+}
+
 func TestRunShotEmbeddingTasksRetryPartialFailureAndDims(t *testing.T) {
-	t.Run("retries transient 429 and continues past partial failures", func(t *testing.T) {
+	t.Run("retries transient 429 and empty response, skips empty JPEG and partial failures", func(t *testing.T) {
 		tasks := []shotEmbedTask{
 			{mediaID: "m1", seq: 1, shotIdx: 1, kind: model.ShotEmbeddingKindText, text: "retry me"},
 			{mediaID: "m1", seq: 1, shotIdx: 1, kind: model.ShotEmbeddingKindFrameFirst, framePath: "/mnt/b/v.mp4", frameTimeMs: 150},
 			{mediaID: "m1", seq: 1, shotIdx: 1, kind: model.ShotEmbeddingKindFrameMiddle, framePath: "/mnt/b/v.mp4", frameTimeMs: 500},
 			{mediaID: "m1", seq: 1, shotIdx: 1, kind: model.ShotEmbeddingKindFrameLast, framePath: "/mnt/b/v.mp4", frameTimeMs: 850},
+			{mediaID: "m1", seq: 1, shotIdx: 2, kind: model.ShotEmbeddingKindFrameMiddle, framePath: "/mnt/b/v.mp4", frameTimeMs: 1200},
 		}
 		var textAttempts atomic.Int32
 		emb := fakeEmbedder{fn: func(_ context.Context, _ string, contents []*genai.Content, _ *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
 			p := contents[0].Parts[0]
 			if p.Text == "retry me" {
-				if textAttempts.Add(1) == 1 {
+				switch textAttempts.Add(1) {
+				case 1:
 					return nil, genai.APIError{Code: http.StatusTooManyRequests, Message: "rate limited"}
+				case 2:
+					return &genai.EmbedContentResponse{}, nil // ErrEmptyResponse -> retried
+				default:
+					return &genai.EmbedContentResponse{Embeddings: []*genai.ContentEmbedding{{Values: []float32{1, 2, 3}}}}, nil
 				}
-				return &genai.EmbedContentResponse{Embeddings: []*genai.ContentEmbedding{{Values: []float32{1, 2, 3}}}}, nil
 			}
 			if p.InlineData != nil && bytes.Equal(p.InlineData.Data, []byte("fail-embed")) {
 				return nil, genai.APIError{Code: http.StatusBadRequest, Message: "bad image"}
@@ -218,6 +236,8 @@ func TestRunShotEmbeddingTasksRetryPartialFailureAndDims(t *testing.T) {
 				return nil, errors.New("seek error")
 			case 500:
 				return []byte("fail-embed"), nil
+			case 1200:
+				return nil, nil // empty JPEG
 			default:
 				return []byte("ok-jpeg"), nil
 			}
@@ -245,17 +265,17 @@ func TestRunShotEmbeddingTasksRetryPartialFailureAndDims(t *testing.T) {
 		if err != nil {
 			t.Fatalf("runShotEmbeddingTasks error = %v", err)
 		}
-		if textAttempts.Load() != 2 {
-			t.Errorf("textAttempts = %d, want 2 (retried 429)", textAttempts.Load())
+		if textAttempts.Load() != 3 {
+			t.Errorf("textAttempts = %d, want 3 (429 + empty response + ok)", textAttempts.Load())
 		}
-		if stats.text != 1 || stats.visual != 1 || stats.failed != 2 {
-			t.Errorf("stats = %+v, want text=1 visual=1 failed=2", stats)
+		if stats.text != 1 || stats.visual != 1 || stats.failed != 3 {
+			t.Errorf("stats = %+v, want text=1 visual=1 failed=3", stats)
 		}
 		if len(rows) != 2 || rows[0].Kind != model.ShotEmbeddingKindText || rows[1].Kind != model.ShotEmbeddingKindFrameLast {
 			t.Errorf("rows = %+v, want [text, frame_last] in deterministic order", rows)
 		}
-		if len(logs) != 2 {
-			t.Errorf("logs = %v, want 2 failure warnings", logs)
+		if len(logs) != 3 {
+			t.Errorf("logs = %v, want 3 failure warnings", logs)
 		}
 	})
 
@@ -303,6 +323,50 @@ func TestRunShotEmbeddingTasksRetryPartialFailureAndDims(t *testing.T) {
 		}
 		if rows != nil || stats.failed != 2 {
 			t.Errorf("rows=%v stats=%+v; want nil rows and failed=2", rows, stats)
+		}
+	})
+
+	t.Run("context cancellation stops immediately and returns ctx.Err", func(t *testing.T) {
+		tasks := []shotEmbedTask{
+			{mediaID: "m1", seq: 1, shotIdx: 1, kind: model.ShotEmbeddingKindText, text: "a"},
+			{mediaID: "m1", seq: 1, shotIdx: 2, kind: model.ShotEmbeddingKindText, text: "b"},
+			{mediaID: "m1", seq: 1, shotIdx: 3, kind: model.ShotEmbeddingKindText, text: "c"},
+		}
+
+		// Pre-cancelled context does not invoke embedder.
+		cancelledCtx, cancelNow := context.WithCancel(context.Background())
+		cancelNow()
+		var called atomic.Int32
+		rows, _, err := runShotEmbeddingTasks(cancelledCtx, tasks, shotEmbedOptions{
+			embedder: fakeEmbedder{fn: func(context.Context, string, []*genai.Content, *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
+				called.Add(1)
+				return nil, nil
+			}},
+			modelName:   "m",
+			rpm:         60000,
+			concurrency: 1,
+			retryPolicy: fastRetryPolicy(),
+		})
+		if !errors.Is(err, context.Canceled) || rows != nil || called.Load() != 0 {
+			t.Errorf("pre-cancelled: rows=%v err=%v called=%d, want nil, Canceled, 0", rows, err, called.Load())
+		}
+
+		// Mid-batch cancellation during EmbedContent returns context.Canceled without partial rows.
+		ctx, cancel := context.WithCancel(context.Background())
+		var midCalls atomic.Int32
+		rows, _, err = runShotEmbeddingTasks(ctx, tasks, shotEmbedOptions{
+			embedder: fakeEmbedder{fn: func(_ context.Context, _ string, _ []*genai.Content, _ *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
+				midCalls.Add(1)
+				cancel()
+				return &genai.EmbedContentResponse{Embeddings: []*genai.ContentEmbedding{{Values: []float32{1}}}}, nil
+			}},
+			modelName:   "m",
+			rpm:         60000,
+			concurrency: 1,
+			retryPolicy: fastRetryPolicy(),
+		})
+		if !errors.Is(err, context.Canceled) || rows != nil || midCalls.Load() != 1 {
+			t.Errorf("mid-batch cancel: rows=%v err=%v calls=%d, want nil, Canceled, 1", rows, err, midCalls.Load())
 		}
 	})
 }

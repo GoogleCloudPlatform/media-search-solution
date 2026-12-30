@@ -69,7 +69,7 @@ const missingSegmentsQuery = "SELECT m.id AS media_id, s.sequence AS sequence_nu
 const missingShotsQuery = "SELECT m.id AS media_id, s.sequence AS sequence_number, sh.index AS shot_index, " +
 	"IFNULL(sh.description, '') AS description, sh.people AS people, IFNULL(sh.on_screen_text, '') AS on_screen_text " +
 	"FROM `%s` AS m, UNNEST(m.segments) AS s, UNNEST(s.shots) AS sh " +
-	"WHERE (TRIM(IFNULL(sh.description, '')) != '' OR ARRAY_LENGTH(sh.people) > 0 OR TRIM(IFNULL(sh.on_screen_text, '')) != '') " +
+	"WHERE (TRIM(IFNULL(sh.description, '')) != '' OR EXISTS(SELECT 1 FROM UNNEST(sh.people) AS p WHERE TRIM(p) != '') OR TRIM(IFNULL(sh.on_screen_text, '')) != '') " +
 	"AND NOT EXISTS (SELECT 1 FROM `%s` AS e WHERE e.media_id = m.id AND e.sequence_number = s.sequence " +
 	"AND e.shot_index = sh.index AND e.kind = @kind AND e.model_name = @model_name " +
 	"AND (@dims = 0 OR ARRAY_LENGTH(e.embeddings) = @dims)) " +
@@ -242,9 +242,21 @@ func run(ctx context.Context, o options) error {
 	}
 
 	if len(todoShots) > 0 {
+		shotSchema, err := bigquery.InferSchema(model.ShotEmbedding{})
+		if err != nil {
+			return fmt.Errorf("inferring shot embedding schema: %w", err)
+		}
 		shotInserter := bq.Dataset(o.dataset).Table(o.shotEmbeddingTable).Inserter()
 		inserted, skipped, err := embedShots(ctx, todoShots, o.model, limiter, insertBatchSize, embedText, func(ictx context.Context, rows []*model.ShotEmbedding) error {
-			return shotInserter.Put(ictx, rows)
+			savers := make([]*bigquery.StructSaver, len(rows))
+			for i, r := range rows {
+				savers[i] = &bigquery.StructSaver{
+					Struct:   r,
+					Schema:   shotSchema,
+					InsertID: r.InsertID(),
+				}
+			}
+			return shotInserter.Put(ictx, savers)
 		})
 		if err != nil {
 			return err
@@ -252,6 +264,58 @@ func run(ctx context.Context, o options) error {
 		log.Printf("inserted %d %s shot text embeddings; skipped %d empty shots", inserted, o.model, skipped)
 	}
 	return nil
+}
+
+func embedBatched[T any, R any](
+	ctx context.Context,
+	todo []T,
+	limiter *rate.Limiter,
+	batchSize int,
+	kindLabel string,
+	itemText func(T) string,
+	itemLabel func(T) string,
+	buildRow func(T, []float64) R,
+	embed func(context.Context, string) ([]float64, error),
+	insert func(context.Context, []R) error,
+) (inserted, skipped int, err error) {
+	pending := make([]R, 0, batchSize)
+	flush := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		// Detach from cancellation so an interrupt still persists the
+		// embeddings that were already computed.
+		if err := insert(context.WithoutCancel(ctx), pending); err != nil {
+			return fmt.Errorf("inserting %d %s (after %d inserted): %w", len(pending), kindLabel, inserted, err)
+		}
+		inserted += len(pending)
+		pending = pending[:0]
+		return nil
+	}
+	for _, item := range todo {
+		text := itemText(item)
+		if text == "" {
+			skipped++
+			continue
+		}
+		if err := limiter.Wait(ctx); err != nil {
+			return inserted, skipped, errors.Join(fmt.Errorf("stopped after %d %s inserted: %w", inserted, kindLabel, err), flush())
+		}
+		values, err := embed(ctx, text)
+		if err != nil {
+			return inserted, skipped, errors.Join(fmt.Errorf("embedding %s: %w", itemLabel(item), err), flush())
+		}
+		pending = append(pending, buildRow(item, values))
+		if len(pending) == batchSize {
+			if err := flush(); err != nil {
+				return inserted, skipped, err
+			}
+		}
+	}
+	if err := flush(); err != nil {
+		return inserted, skipped, err
+	}
+	return inserted, skipped, nil
 }
 
 func embedSegments(
@@ -263,45 +327,22 @@ func embedSegments(
 	embed func(context.Context, string) ([]float64, error),
 	insert func(context.Context, []*model.SegmentEmbedding) error,
 ) (inserted, skipped int, err error) {
-	pending := make([]*model.SegmentEmbedding, 0, batchSize)
-	flush := func() error {
-		if len(pending) == 0 {
-			return nil
-		}
-		// Detach from cancellation so an interrupt still persists the
-		// embeddings that were already computed.
-		if err := insert(context.WithoutCancel(ctx), pending); err != nil {
-			return fmt.Errorf("inserting %d embeddings (after %d inserted): %w", len(pending), inserted, err)
-		}
-		inserted += len(pending)
-		pending = pending[:0]
-		return nil
-	}
-	for _, s := range todo {
-		if strings.TrimSpace(s.Script) == "" {
-			skipped++
-			continue
-		}
-		if err := limiter.Wait(ctx); err != nil {
-			return inserted, skipped, errors.Join(fmt.Errorf("stopped after %d inserted: %w", inserted, err), flush())
-		}
-		values, err := embed(ctx, s.Script)
-		if err != nil {
-			return inserted, skipped, errors.Join(fmt.Errorf("embedding media %s segment %d: %w", s.MediaID, s.SequenceNumber, err), flush())
-		}
-		row := model.NewSegmentEmbedding(s.MediaID, s.SequenceNumber, modelName)
-		row.Embeddings = values
-		pending = append(pending, row)
-		if len(pending) == batchSize {
-			if err := flush(); err != nil {
-				return inserted, skipped, err
+	return embedBatched(ctx, todo, limiter, batchSize, "embeddings",
+		func(s missingSegment) string {
+			if strings.TrimSpace(s.Script) == "" {
+				return ""
 			}
-		}
-	}
-	if err := flush(); err != nil {
-		return inserted, skipped, err
-	}
-	return inserted, skipped, nil
+			return s.Script
+		},
+		func(s missingSegment) string {
+			return fmt.Sprintf("media %s segment %d", s.MediaID, s.SequenceNumber)
+		},
+		func(s missingSegment, values []float64) *model.SegmentEmbedding {
+			row := model.NewSegmentEmbedding(s.MediaID, s.SequenceNumber, modelName)
+			row.Embeddings = values
+			return row
+		},
+		embed, insert)
 }
 
 func embedShots(
@@ -313,53 +354,28 @@ func embedShots(
 	embed func(context.Context, string) ([]float64, error),
 	insert func(context.Context, []*model.ShotEmbedding) error,
 ) (inserted, skipped int, err error) {
-	pending := make([]*model.ShotEmbedding, 0, batchSize)
-	flush := func() error {
-		if len(pending) == 0 {
-			return nil
-		}
-		if err := insert(context.WithoutCancel(ctx), pending); err != nil {
-			return fmt.Errorf("inserting %d shot embeddings (after %d inserted): %w", len(pending), inserted, err)
-		}
-		inserted += len(pending)
-		pending = pending[:0]
-		return nil
-	}
-	for _, sh := range todo {
-		text := model.FormatShotEmbedText(&model.Shot{
-			Description:  sh.Description,
-			People:       sh.People,
-			OnScreenText: sh.OnScreenText,
-		})
-		if text == "" {
-			skipped++
-			continue
-		}
-		if err := limiter.Wait(ctx); err != nil {
-			return inserted, skipped, errors.Join(fmt.Errorf("stopped after %d shot embeddings inserted: %w", inserted, err), flush())
-		}
-		values, err := embed(ctx, text)
-		if err != nil {
-			return inserted, skipped, errors.Join(fmt.Errorf("embedding media %s segment %d shot %d: %w", sh.MediaID, sh.SequenceNumber, sh.ShotIndex, err), flush())
-		}
-		pending = append(pending, &model.ShotEmbedding{
-			MediaId:        sh.MediaID,
-			SequenceNumber: sh.SequenceNumber,
-			ShotIndex:      sh.ShotIndex,
-			Kind:           model.ShotEmbeddingKindText,
-			ModelName:      modelName,
-			Embeddings:     values,
-		})
-		if len(pending) == batchSize {
-			if err := flush(); err != nil {
-				return inserted, skipped, err
+	return embedBatched(ctx, todo, limiter, batchSize, "shot embeddings",
+		func(sh missingShot) string {
+			return model.FormatShotEmbedText(&model.Shot{
+				Description:  sh.Description,
+				People:       sh.People,
+				OnScreenText: sh.OnScreenText,
+			})
+		},
+		func(sh missingShot) string {
+			return fmt.Sprintf("media %s segment %d shot %d", sh.MediaID, sh.SequenceNumber, sh.ShotIndex)
+		},
+		func(sh missingShot, values []float64) *model.ShotEmbedding {
+			return &model.ShotEmbedding{
+				MediaId:        sh.MediaID,
+				SequenceNumber: sh.SequenceNumber,
+				ShotIndex:      sh.ShotIndex,
+				Kind:           model.ShotEmbeddingKindText,
+				ModelName:      modelName,
+				Embeddings:     values,
 			}
-		}
-	}
-	if err := flush(); err != nil {
-		return inserted, skipped, err
-	}
-	return inserted, skipped, nil
+		},
+		embed, insert)
 }
 
 // missingSegments returns the segments that have no embedding for o.model,

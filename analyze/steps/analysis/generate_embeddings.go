@@ -41,46 +41,57 @@ func generate_embeddings(genaiRunConfig *common.GenaiRunConfig) {
 	stepConfig.RunStep()
 }
 
+func loadPersistedMedia(config *common.GenaiStepConfig) (*model.Media, error) {
+	mediaID := getMediaId(config)
+	if mediaID == "" {
+		return nil, errors.New("could not retrieve mediaId from persist step")
+	}
+	bqDataset := config.GenaiRunConfig.CloudConfig.BigQueryDataSource.DatasetName
+	bqMediaTable := config.GenaiRunConfig.CloudConfig.BigQueryDataSource.MediaTable
+	bqClient := config.GenaiRunConfig.BigQueryClient
+
+	fqMediaTableName := strings.Replace(bqClient.Dataset(bqDataset).Table(bqMediaTable).FullyQualifiedName(), ":", ".", -1)
+
+	q := bqClient.Query(fmt.Sprintf("SELECT * FROM `%s` WHERE id = @id", fqMediaTableName))
+	q.Parameters = []bigquery.QueryParameter{
+		{Name: "id", Value: mediaID},
+	}
+
+	it, err := q.Read(config.BasicRunConfig.Ctx)
+	if err != nil {
+		return nil, fmt.Errorf("error reading from BigQuery: %w", err)
+	}
+
+	// Shadow ShotGrammarVocab with NullString so rows persisted before the
+	// column was added (where BigQuery stores NULL) still scan on retry.
+	var row struct {
+		model.Media
+		ShotGrammarVocab bigquery.NullString `bigquery:"shot_grammar_vocab"`
+	}
+	err = it.Next(&row)
+	if errors.Is(err, iterator.Done) {
+		return nil, fmt.Errorf("media with ID %s not found in BigQuery", mediaID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("error iterating BigQuery results: %w", err)
+	}
+	media := row.Media
+	if row.ShotGrammarVocab.Valid {
+		media.ShotGrammarVocab = row.ShotGrammarVocab.StringVal
+	}
+	return &media, nil
+}
+
 func generateEmbeddingsLogicFunc(config *common.GenaiStepConfig) func() (string, error) {
 	return func() (string, error) {
-		mediaID := getMediaId(config)
-		if mediaID == "" {
-			return "", errors.New("could not retrieve mediaId from persist step")
-		}
 		bqDataset := config.GenaiRunConfig.CloudConfig.BigQueryDataSource.DatasetName
-		bqMediaTable := config.GenaiRunConfig.CloudConfig.BigQueryDataSource.MediaTable
 		bqEmbeddingTable := config.GenaiRunConfig.CloudConfig.BigQueryDataSource.EmbeddingTable
 		bqClient := config.GenaiRunConfig.BigQueryClient
 
 		// 1. Query BigQuery for the persisted Media object
-		fqMediaTableName := strings.Replace(bqClient.Dataset(bqDataset).Table(bqMediaTable).FullyQualifiedName(), ":", ".", -1)
-
-		q := bqClient.Query(fmt.Sprintf("SELECT * FROM `%s` WHERE id = @id", fqMediaTableName))
-		q.Parameters = []bigquery.QueryParameter{
-			{Name: "id", Value: mediaID},
-		}
-
-		it, err := q.Read(config.BasicRunConfig.Ctx)
+		media, err := loadPersistedMedia(config)
 		if err != nil {
-			return "", fmt.Errorf("error reading from BigQuery: %w", err)
-		}
-
-		// Shadow ShotGrammarVocab with NullString so rows persisted before the
-		// column was added (where BigQuery stores NULL) still scan on retry.
-		var row struct {
-			model.Media
-			ShotGrammarVocab bigquery.NullString `bigquery:"shot_grammar_vocab"`
-		}
-		err = it.Next(&row)
-		if errors.Is(err, iterator.Done) {
-			return "", fmt.Errorf("media with ID %s not found in BigQuery", mediaID)
-		}
-		if err != nil {
-			return "", fmt.Errorf("error iterating BigQuery results: %w", err)
-		}
-		media := row.Media
-		if row.ShotGrammarVocab.Valid {
-			media.ShotGrammarVocab = row.ShotGrammarVocab.StringVal
+			return "", err
 		}
 
 		// 2. Generate embeddings for each segment
@@ -114,24 +125,6 @@ func generateEmbeddingsLogicFunc(config *common.GenaiStepConfig) func() (string,
 			if err := inserter.Put(config.BasicRunConfig.Ctx, toInsert[b[0]:b[1]]); err != nil {
 				return "", fmt.Errorf("inserting batch %d of embeddings into BigQuery: %w", i+1, err)
 			}
-		}
-
-		// 4. Generate and insert optional shot embeddings (text + visual).
-		if shotEmbedEnabled(config.GenaiRunConfig.CloudConfig) {
-			shotRows, stats, err := generateShotEmbeddings(config, &media, embeddingCfg)
-			if err != nil {
-				return "", err
-			}
-			log.Printf("Shot embeddings: text=%d visual=%d clamped=%d skipped=%d failed=%d mode=%s",
-				stats.text, stats.visual, stats.clamped, stats.skipped, stats.failed, stats.mode)
-			bqShotEmbeddingTable := config.GenaiRunConfig.CloudConfig.BigQueryDataSource.ShotEmbeddingTable
-			shotInserter := bqClient.Dataset(bqDataset).Table(bqShotEmbeddingTable).Inserter()
-			for i, b := range batch.Bounds(len(shotRows), insertBatchSize) {
-				if err := shotInserter.Put(config.BasicRunConfig.Ctx, shotRows[b[0]:b[1]]); err != nil {
-					return "", fmt.Errorf("inserting batch %d of shot embeddings into BigQuery: %w", i+1, err)
-				}
-			}
-			return fmt.Sprintf("generated and persisted embeddings for %d segments and %d shot embeddings", len(toInsert), len(shotRows)), nil
 		}
 
 		return fmt.Sprintf("generated and persisted embeddings for %d segments", len(toInsert)), nil

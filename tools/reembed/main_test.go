@@ -18,12 +18,18 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
+	"cloud.google.com/go/bigquery"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
 	"golang.org/x/time/rate"
+	"google.golang.org/api/option"
 	"google.golang.org/genai"
 )
 
@@ -96,6 +102,28 @@ func TestParseTarget(t *testing.T) {
 	}
 }
 
+func TestEmbedSegmentsBatchingAndFlush(t *testing.T) {
+	limiter := rate.NewLimiter(rate.Inf, 1)
+	todo := []missingSegment{
+		{MediaID: "m1", SequenceNumber: 1, Script: "First segment."},
+		{MediaID: "m1", SequenceNumber: 2, Script: "   "},
+		{MediaID: "m1", SequenceNumber: 3, Script: "Third segment."},
+	}
+	var batchSizes []int
+	inserted, skipped, err := embedSegments(context.Background(), todo, "gemini-embedding-2", limiter, 1,
+		func(_ context.Context, text string) ([]float64, error) { return []float64{float64(len(text))}, nil },
+		func(_ context.Context, rows []*model.SegmentEmbedding) error {
+			batchSizes = append(batchSizes, len(rows))
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("embedSegments error = %v", err)
+	}
+	if inserted != 2 || skipped != 1 || !reflect.DeepEqual(batchSizes, []int{1, 1}) {
+		t.Errorf("got inserted=%d skipped=%d batches=%v, want 2, 1, [1 1]", inserted, skipped, batchSizes)
+	}
+}
+
 func TestEmbedShotsBatchingAndFlush(t *testing.T) {
 	limiter := rate.NewLimiter(rate.Inf, 1)
 	todo := []missingShot{
@@ -160,5 +188,48 @@ func TestEmbedShotsBatchingAndFlush(t *testing.T) {
 	}
 	if flushed != 2 {
 		t.Errorf("flushed = %d, want 2 before error", flushed)
+	}
+}
+
+func TestMissingShotsQuery(t *testing.T) {
+	var gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotQuery = body.Query
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jobComplete":true,"jobReference":{"projectId":"p","jobId":"j1"},"totalRows":"2","schema":{"fields":[{"name":"media_id","type":"STRING"},{"name":"sequence_number","type":"INTEGER"},{"name":"shot_index","type":"INTEGER"},{"name":"description","type":"STRING"},{"name":"people","type":"STRING","mode":"REPEATED"},{"name":"on_screen_text","type":"STRING"}]},"rows":[{"f":[{"v":"m1"},{"v":"1"},{"v":"1"},{"v":"Shot 1"},{"v":[]},{"v":""}]},{"f":[{"v":"m1"},{"v":"1"},{"v":"2"},{"v":"Shot 2"},{"v":[]},{"v":""}]}]}`))
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	bq, err := bigquery.NewClient(ctx, "p",
+		option.WithEndpoint(srv.URL),
+		option.WithHTTPClient(srv.Client()),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bq.Close()
+
+	got, err := missingShots(ctx, bq, options{
+		dataset:            "media_ds",
+		mediaTable:         "media",
+		shotEmbeddingTable: "shot_embeddings",
+		model:              "gemini-embedding-2",
+		dims:               768,
+		limit:              1,
+	})
+	if err != nil {
+		t.Fatalf("missingShots error = %v", err)
+	}
+	if len(got) != 1 || got[0].ShotIndex != 1 {
+		t.Errorf("got = %+v, want 1 row limited by -limit=1", got)
+	}
+	if !strings.Contains(gotQuery, "EXISTS(SELECT 1 FROM UNNEST(sh.people) AS p WHERE TRIM(p) != '')") {
+		t.Errorf("missingShotsQuery missing trimmed-people check:\n%s", gotQuery)
 	}
 }

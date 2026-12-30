@@ -250,14 +250,27 @@ func TestShotsEmbedConfig(t *testing.T) {
 		if cfg.Shots.VisualEmbedding != "" {
 			t.Errorf("Shots.VisualEmbedding = %q, want empty when omitted", cfg.Shots.VisualEmbedding)
 		}
-		if cfg.Shots.MaxVideoEmbedSeconds != 0 {
-			t.Errorf("Shots.MaxVideoEmbedSeconds = %d, want 0 when omitted", cfg.Shots.MaxVideoEmbedSeconds)
-		}
 		if cfg.Shots.EmbedConcurrency != 0 {
 			t.Errorf("Shots.EmbedConcurrency = %d, want 0 when omitted", cfg.Shots.EmbedConcurrency)
 		}
 		if cfg.BigQueryDataSource.ShotEmbeddingTable != "" {
 			t.Errorf("ShotEmbeddingTable = %q, want empty when omitted", cfg.BigQueryDataSource.ShotEmbeddingTable)
+		}
+	})
+
+	t.Run("repo env.toml defaults", func(t *testing.T) {
+		cfg := NewConfig()
+		if _, err := toml.DecodeFile(filepath.Join("..", "..", "configs", ".env.toml"), cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.BigQueryDataSource.ShotEmbeddingTable != "shot_embeddings" ||
+			!cfg.Shots.Embed || cfg.Shots.VisualEmbedding != "frames" || cfg.Shots.EmbedConcurrency != 8 ||
+			cfg.EmbeddingModels["multi-lingual"].MaxRequestsPerMinute != 100 ||
+			cfg.EmbeddingModels["en-us"].MaxRequestsPerMinute != 100 {
+			t.Errorf("repo defaults mismatch: table=%q shots=%+v multiRPM=%d enRPM=%d",
+				cfg.BigQueryDataSource.ShotEmbeddingTable, cfg.Shots,
+				cfg.EmbeddingModels["multi-lingual"].MaxRequestsPerMinute,
+				cfg.EmbeddingModels["en-us"].MaxRequestsPerMinute)
 		}
 	})
 
@@ -269,13 +282,11 @@ shot_embedding_table = "shot_embeddings"
 [shots]
 embed = true
 visual_embedding = "frames"
-max_video_embed_seconds = 120
 embed_concurrency = 8
 `
 		overlay := `
 [shots]
-visual_embedding = "video"
-max_video_embed_seconds = 90
+visual_embedding = "none"
 embed_concurrency = 4
 `
 		for _, src := range []string{base, overlay} {
@@ -289,11 +300,8 @@ embed_concurrency = 4
 		if !cfg.Shots.Embed {
 			t.Error("Shots.Embed = false, want true")
 		}
-		if cfg.Shots.VisualEmbedding != "video" {
-			t.Errorf("Shots.VisualEmbedding = %q, want video", cfg.Shots.VisualEmbedding)
-		}
-		if cfg.Shots.MaxVideoEmbedSeconds != 90 {
-			t.Errorf("Shots.MaxVideoEmbedSeconds = %d, want 90", cfg.Shots.MaxVideoEmbedSeconds)
+		if cfg.Shots.VisualEmbedding != "none" {
+			t.Errorf("Shots.VisualEmbedding = %q, want none", cfg.Shots.VisualEmbedding)
 		}
 		if cfg.Shots.EmbedConcurrency != 4 {
 			t.Errorf("Shots.EmbedConcurrency = %d, want 4", cfg.Shots.EmbedConcurrency)

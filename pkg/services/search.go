@@ -36,6 +36,7 @@ import (
 const (
 	rrfK                 = 60
 	minRRFCandidateK     = 50
+	visualCandidateMult  = 3
 	searchListShotText   = "shot_text"
 	searchListShotVisual = "shot_visual"
 )
@@ -62,6 +63,9 @@ type shotMatchHit struct {
 
 func (s *SearchService) FindSegments(ctx context.Context, query string, maxResults int) (out []*model.SegmentMatchResult, err error) {
 	out = make([]*model.SegmentMatchResult, 0)
+	if maxResults <= 0 {
+		return out, nil
+	}
 
 	// Create contents from query
 	contents := []*genai.Content{
@@ -79,6 +83,9 @@ func (s *SearchService) FindSegments(ctx context.Context, query string, maxResul
 }
 
 func (s *SearchService) findSegmentsByVector(ctx context.Context, values []float32, maxResults int) ([]*model.SegmentMatchResult, error) {
+	if maxResults <= 0 {
+		return make([]*model.SegmentMatchResult, 0), nil
+	}
 	stringArray := make([]string, len(values))
 	for i, f := range values {
 		stringArray[i] = strconv.FormatFloat(float64(f), 'f', -1, 64)
@@ -91,6 +98,7 @@ func (s *SearchService) findSegmentsByVector(ctx context.Context, values []float
 	}
 
 	candidateK := max(minRRFCandidateK, maxResults*5)
+	visualCandidateK := candidateK * visualCandidateMult
 	qctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -126,7 +134,7 @@ func (s *SearchService) findSegmentsByVector(ctx context.Context, values []float
 	}()
 	go func() {
 		defer wg.Done()
-		hits, err := s.queryShots(qctx, vectorLiteral, dims, candidateK, model.VisualShotEmbeddingKinds())
+		hits, err := s.queryShots(qctx, vectorLiteral, dims, visualCandidateK, model.VisualShotEmbeddingKinds())
 		if err != nil {
 			shotVisualErr = err
 			return
@@ -209,26 +217,6 @@ type segKey struct {
 	seq     int
 }
 
-type shotKey struct {
-	mediaID string
-	seq     int
-	shotIdx int
-}
-
-func dedupeShotHits(hits []shotMatchHit) []shotMatchHit {
-	seen := make(map[shotKey]struct{}, len(hits))
-	out := make([]shotMatchHit, 0, len(hits))
-	for _, h := range hits {
-		k := shotKey{mediaID: h.MediaId, seq: h.SequenceNumber, shotIdx: h.ShotIndex}
-		if _, ok := seen[k]; ok {
-			continue
-		}
-		seen[k] = struct{}{}
-		out = append(out, h)
-	}
-	return out
-}
-
 func rrfScore(ranks []int, k int) float64 {
 	sorted := append([]int(nil), ranks...)
 	sort.Ints(sorted)
@@ -240,9 +228,11 @@ func rrfScore(ranks []int, k int) float64 {
 }
 
 // fuseSearchResults combines ranked segment_text, shot_text, and shot_visual
-// lists using reciprocal rank fusion (RRF). Shot hits are deduplicated per
-// (media_id, sequence_number, shot_index) and re-ranked consecutively from 1 so
-// multiple matching frames from the same shot do not penalize subsequent shots.
+// lists using reciprocal rank fusion (RRF). Within each shot list, hits are
+// collapsed to unique segments (first/best shot wins) and assigned consecutive
+// segment ranks 1, 2, 3... so multi-frame hits or a segment with many matching
+// shots do not push down subsequent segments. Each list's winning shot for a
+// segment is attached as matched_shots evidence.
 func fuseSearchResults(segHits []*model.SegmentMatchResult, shotTextHits, shotVisualHits []shotMatchHit, maxResults, k int) []*model.SegmentMatchResult {
 	if maxResults <= 0 {
 		return make([]*model.SegmentMatchResult, 0)
@@ -295,16 +285,17 @@ func fuseSearchResults(segHits []*model.SegmentMatchResult, shotTextHits, shotVi
 	}
 
 	addShotList := func(listName string, hits []shotMatchHit) {
-		deduped := dedupeShotHits(hits)
-		seenSegInList := make(map[segKey]struct{}, len(deduped))
-		for i, h := range deduped {
-			rank := i + 1
+		seenSegInList := make(map[segKey]struct{}, len(hits))
+		rank := 0
+		for _, h := range hits {
 			key := segKey{mediaID: h.MediaId, seq: h.SequenceNumber}
-			acc := getSeg(key)
-			if _, ok := seenSegInList[key]; !ok {
-				seenSegInList[key] = struct{}{}
-				recordListRank(acc, rank)
+			if _, ok := seenSegInList[key]; ok {
+				continue
 			}
+			seenSegInList[key] = struct{}{}
+			rank++
+			acc := getSeg(key)
+			recordListRank(acc, rank)
 			if acc.shots == nil {
 				acc.shots = make(map[int]*shotAcc)
 			}

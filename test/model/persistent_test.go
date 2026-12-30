@@ -442,12 +442,13 @@ func TestShotEmbeddingBigQuerySchemaMatchesModel(t *testing.T) {
 		t.Fatalf("StructSaver.Save(ShotEmbedding) failed: %v", err)
 	}
 
+	assert.Equal(t, "m1/2/3/frame_middle/gemini-embedding-2", row.InsertID())
+
 	kinds := model.VisualShotEmbeddingKinds()
 	assert.Equal(t, []string{
 		model.ShotEmbeddingKindFrameFirst,
 		model.ShotEmbeddingKindFrameMiddle,
 		model.ShotEmbeddingKindFrameLast,
-		model.ShotEmbeddingKindVideo,
 	}, kinds)
 	// Returned slice must not share mutable package state.
 	kinds[0] = "mutated"

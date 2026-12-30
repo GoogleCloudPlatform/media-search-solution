@@ -19,26 +19,29 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"cloud.google.com/go/bigquery"
 	"github.com/GoogleCloudPlatform/media-search-solution/analyze/common"
+	"github.com/GoogleCloudPlatform/media-search-solution/pkg/batch"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/cloud"
 	"github.com/GoogleCloudPlatform/media-search-solution/pkg/model"
 	"golang.org/x/time/rate"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/genai"
 )
 
 const (
 	visualEmbedFrames = "frames"
-	visualEmbedVideo  = "video"
 	visualEmbedNone   = "none"
 
-	defaultMaxVideoEmbedSeconds = 120
 	defaultShotEmbedConcurrency = 8
 	defaultShotEmbedRPM         = 100
+	defaultShotEmbedCallTimeout = 60 * time.Second
 )
 
 // defaultShotEmbedRetryPolicy bounds retries for transient 408/429/5xx,
@@ -57,7 +60,6 @@ type contentEmbedder interface {
 type shotEmbedStats struct {
 	text    int
 	visual  int
-	clamped int
 	skipped int
 	failed  int
 	mode    string
@@ -71,9 +73,6 @@ type shotEmbedTask struct {
 	text        string
 	framePath   string
 	frameTimeMs int64
-	videoURI    string
-	startMs     int64
-	endMs       int64
 }
 
 type shotEmbedOptions struct {
@@ -84,6 +83,7 @@ type shotEmbedOptions struct {
 	expectedDims int
 	rpm          int
 	concurrency  int
+	callTimeout  time.Duration
 	retryPolicy  cloud.RetryPolicy
 	logf         func(string, ...any)
 }
@@ -98,29 +98,12 @@ func normalizeVisualEmbedMode(mode string) (string, error) {
 		return visualEmbedFrames, nil
 	}
 	switch mode {
-	case visualEmbedFrames, visualEmbedVideo, visualEmbedNone:
+	case visualEmbedFrames, visualEmbedNone:
 		return mode, nil
 	default:
-		return "", fmt.Errorf("invalid shots.visual_embedding %q: must be %q, %q, or %q",
-			mode, visualEmbedFrames, visualEmbedVideo, visualEmbedNone)
+		return "", fmt.Errorf("invalid shots.visual_embedding %q: must be %q or %q",
+			mode, visualEmbedFrames, visualEmbedNone)
 	}
-}
-
-func formatShotEmbedText(sh *model.Shot) string {
-	return model.FormatShotEmbedText(sh)
-}
-
-// clampVideoShotEndMs caps a shot's end timestamp so its duration does not
-// exceed maxSeconds (defaulting to defaultMaxVideoEmbedSeconds when <= 0).
-func clampVideoShotEndMs(startMs, endMs int64, maxSeconds int) (int64, bool) {
-	if maxSeconds <= 0 {
-		maxSeconds = defaultMaxVideoEmbedSeconds
-	}
-	maxMs := int64(maxSeconds) * 1000
-	if endMs-startMs > maxMs {
-		return startMs + maxMs, true
-	}
-	return endMs, false
 }
 
 func hasValidShotSpan(media *model.Media) bool {
@@ -140,18 +123,22 @@ func hasValidShotSpan(media *model.Media) bool {
 	return false
 }
 
-func planShotEmbeddingTasks(
-	media *model.Media,
-	mode, localPath, videoURI string,
-	maxVideoSeconds int,
-	logf func(string, ...any),
-) ([]shotEmbedTask, shotEmbedStats) {
-	if logf == nil {
-		logf = log.Printf
+func visualFrameKinds(n int) []string {
+	switch n {
+	case 1:
+		return []string{model.ShotEmbeddingKindFrameMiddle}
+	case 2:
+		return []string{model.ShotEmbeddingKindFrameFirst, model.ShotEmbeddingKindFrameLast}
+	default:
+		return []string{
+			model.ShotEmbeddingKindFrameFirst,
+			model.ShotEmbeddingKindFrameMiddle,
+			model.ShotEmbeddingKindFrameLast,
+		}
 	}
-	if maxVideoSeconds <= 0 {
-		maxVideoSeconds = defaultMaxVideoEmbedSeconds
-	}
+}
+
+func planShotEmbeddingTasks(media *model.Media, mode, localPath string) ([]shotEmbedTask, shotEmbedStats) {
 	stats := shotEmbedStats{mode: mode}
 	if media == nil {
 		return nil, stats
@@ -165,7 +152,7 @@ func planShotEmbeddingTasks(
 			if sh == nil {
 				continue
 			}
-			if text := formatShotEmbedText(sh); text != "" {
+			if text := model.FormatShotEmbedText(sh); text != "" {
 				tasks = append(tasks, shotEmbedTask{
 					mediaID: media.Id,
 					seq:     seg.SequenceNumber,
@@ -180,46 +167,20 @@ func planShotEmbeddingTasks(
 			if mode == visualEmbedNone {
 				continue
 			}
-			if sh.EndMs <= sh.StartMs {
+			tsList := adaptiveFrameTimestampsMs(sh.StartMs, sh.EndMs, describeFramesAdaptive, 3)
+			if len(tsList) == 0 {
 				stats.skipped++
 				continue
 			}
-			switch mode {
-			case visualEmbedFrames:
-				first, middle, last := frameTimestampsMs(sh.StartMs, sh.EndMs)
-				samples := []struct {
-					kind string
-					tsMs int64
-				}{
-					{model.ShotEmbeddingKindFrameFirst, first},
-					{model.ShotEmbeddingKindFrameMiddle, middle},
-					{model.ShotEmbeddingKindFrameLast, last},
-				}
-				for _, s := range samples {
-					tasks = append(tasks, shotEmbedTask{
-						mediaID:     media.Id,
-						seq:         seg.SequenceNumber,
-						shotIdx:     sh.Index,
-						kind:        s.kind,
-						framePath:   localPath,
-						frameTimeMs: s.tsMs,
-					})
-				}
-			case visualEmbedVideo:
-				endMs, clamped := clampVideoShotEndMs(sh.StartMs, sh.EndMs, maxVideoSeconds)
-				if clamped {
-					stats.clamped++
-					logf("Warning: segment %d shot %d duration %.2fs exceeds max_video_embed_seconds (%ds); clamping video embedding to first %ds",
-						seg.SequenceNumber, sh.Index, float64(sh.EndMs-sh.StartMs)/1000, maxVideoSeconds, maxVideoSeconds)
-				}
+			kinds := visualFrameKinds(len(tsList))
+			for i, tsMs := range tsList {
 				tasks = append(tasks, shotEmbedTask{
-					mediaID:  media.Id,
-					seq:      seg.SequenceNumber,
-					shotIdx:  sh.Index,
-					kind:     model.ShotEmbeddingKindVideo,
-					videoURI: videoURI,
-					startMs:  sh.StartMs,
-					endMs:    endMs,
+					mediaID:     media.Id,
+					seq:         seg.SequenceNumber,
+					shotIdx:     sh.Index,
+					kind:        kinds[i],
+					framePath:   localPath,
+					frameTimeMs: tsMs,
 				})
 			}
 		}
@@ -248,10 +209,8 @@ func shotKindOrder(kind string) int {
 		return 2
 	case model.ShotEmbeddingKindFrameLast:
 		return 3
-	case model.ShotEmbeddingKindVideo:
-		return 4
 	default:
-		return 5
+		return 4
 	}
 }
 
@@ -259,6 +218,9 @@ func runShotEmbeddingTasks(ctx context.Context, tasks []shotEmbedTask, opts shot
 	var stats shotEmbedStats
 	if len(tasks) == 0 {
 		return nil, stats, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, stats, err
 	}
 	if opts.logf == nil {
 		opts.logf = log.Printf
@@ -269,6 +231,10 @@ func runShotEmbeddingTasks(ctx context.Context, tasks []shotEmbedTask, opts shot
 	concurrency := opts.concurrency
 	if concurrency <= 0 {
 		concurrency = defaultShotEmbedConcurrency
+	}
+	callTimeout := opts.callTimeout
+	if callTimeout <= 0 {
+		callTimeout = defaultShotEmbedCallTimeout
 	}
 	policy := opts.retryPolicy
 	if policy.Initial <= 0 && policy.Max <= 0 && policy.Budget <= 0 && policy.MaxAttempts <= 0 {
@@ -334,7 +300,9 @@ func runShotEmbeddingTasks(ctx context.Context, tasks []shotEmbedTask, opts shot
 					if werr := limiter.Wait(rctx); werr != nil {
 						return werr
 					}
-					resp, callErr := opts.embedder.EmbedContent(rctx, opts.modelName, contents, opts.embedCfg)
+					callCtx, callCancel := context.WithTimeout(rctx, callTimeout)
+					resp, callErr := opts.embedder.EmbedContent(callCtx, opts.modelName, contents, opts.embedCfg)
+					callCancel()
 					if callErr != nil {
 						return callErr
 					}
@@ -429,24 +397,102 @@ func buildShotEmbedContents(ctx context.Context, task shotEmbedTask, extract fra
 			Role:  genai.RoleUser,
 			Parts: []*genai.Part{genai.NewPartFromBytes(jpeg, "image/jpeg")},
 		}}, nil
-	case model.ShotEmbeddingKindVideo:
-		// Leave FPS unset on VideoMetadata: setting an explicit FPS causes
-		// sub-second shots to sample every frame.
-		return []*genai.Content{{
-			Role: genai.RoleUser,
-			Parts: []*genai.Part{{
-				FileData: &genai.FileData{
-					FileURI:  task.videoURI,
-					MIMEType: common.GENAI_INPUT_FILE_TYPE,
-				},
-				VideoMetadata: &genai.VideoMetadata{
-					StartOffset: time.Duration(task.startMs) * time.Millisecond,
-					EndOffset:   time.Duration(task.endMs) * time.Millisecond,
-				},
-			}},
-		}}, nil
 	default:
 		return nil, fmt.Errorf("unsupported shot embedding kind %q", task.kind)
+	}
+}
+
+func isBigQueryNotFound(err error) bool {
+	var gerr *googleapi.Error
+	return errors.As(err, &gerr) && gerr.Code == http.StatusNotFound
+}
+
+func shotEmbeddingTableExists(ctx context.Context, bq *bigquery.Client, dataset, table string) (bool, error) {
+	if _, err := bq.Dataset(dataset).Table(table).Metadata(ctx); err != nil {
+		if isBigQueryNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func shotEmbeddingSavers(rows []*model.ShotEmbedding) ([]*bigquery.StructSaver, error) {
+	schema, err := bigquery.InferSchema(model.ShotEmbedding{})
+	if err != nil {
+		return nil, err
+	}
+	savers := make([]*bigquery.StructSaver, len(rows))
+	for i, r := range rows {
+		savers[i] = &bigquery.StructSaver{
+			Struct:   r,
+			Schema:   schema,
+			InsertID: r.InsertID(),
+		}
+	}
+	return savers, nil
+}
+
+// generate_shot_embeddings runs SHOT_EMBEDDING_STEP as its own resumable step
+// after EMBEDDING_STEP so a shot-embedding failure never re-inserts segment
+// embeddings on Cloud Run task retry.
+func generate_shot_embeddings(genaiRunConfig *common.GenaiRunConfig) {
+	stepConfig, err := common.NewGenaiStepConfig(common.SHOT_EMBEDDING_STEP, genaiRunConfig, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	stepConfig.StepLogic = generateShotEmbeddingsLogicFunc(stepConfig)
+	stepConfig.RunStep()
+}
+
+func generateShotEmbeddingsLogicFunc(config *common.GenaiStepConfig) func() (string, error) {
+	return func() (string, error) {
+		shotsCfg := config.GenaiRunConfig.CloudConfig.Shots
+		if _, err := normalizeVisualEmbedMode(shotsCfg.VisualEmbedding); err != nil {
+			return "", err
+		}
+
+		bqDataset := config.GenaiRunConfig.CloudConfig.BigQueryDataSource.DatasetName
+		bqShotEmbeddingTable := config.GenaiRunConfig.CloudConfig.BigQueryDataSource.ShotEmbeddingTable
+		bqClient := config.GenaiRunConfig.BigQueryClient
+
+		exists, err := shotEmbeddingTableExists(config.BasicRunConfig.Ctx, bqClient, bqDataset, bqShotEmbeddingTable)
+		if err != nil {
+			return "", fmt.Errorf("checking shot embedding table %s.%s: %w", bqDataset, bqShotEmbeddingTable, err)
+		}
+		if !exists {
+			log.Printf("Warning: BigQuery table %s.%s not found (run terraform apply before enabling shots.embed); skipping shot embeddings",
+				bqDataset, bqShotEmbeddingTable)
+			return "skipped shot embeddings: table not found", nil
+		}
+
+		media, err := loadPersistedMedia(config)
+		if err != nil {
+			return "", err
+		}
+
+		embeddingCfg := config.GenaiRunConfig.CloudConfig.EmbeddingModels["multi-lingual"]
+		shotRows, stats, err := generateShotEmbeddings(config, media, embeddingCfg)
+		if err != nil {
+			return "", err
+		}
+		log.Printf("Shot embeddings: text=%d visual=%d skipped=%d failed=%d mode=%s",
+			stats.text, stats.visual, stats.skipped, stats.failed, stats.mode)
+
+		if len(shotRows) > 0 {
+			savers, err := shotEmbeddingSavers(shotRows)
+			if err != nil {
+				return "", fmt.Errorf("preparing shot embedding rows: %w", err)
+			}
+			shotInserter := bqClient.Dataset(bqDataset).Table(bqShotEmbeddingTable).Inserter()
+			for i, b := range batch.Bounds(len(savers), insertBatchSize) {
+				if err := shotInserter.Put(config.BasicRunConfig.Ctx, savers[b[0]:b[1]]); err != nil {
+					return "", fmt.Errorf("inserting batch %d of shot embeddings into BigQuery: %w", i+1, err)
+				}
+			}
+		}
+
+		return fmt.Sprintf("generated and persisted %d shot embeddings", len(shotRows)), nil
 	}
 }
 
@@ -461,23 +507,15 @@ func generateShotEmbeddings(
 		return nil, shotEmbedStats{}, err
 	}
 
-	var localPath, videoURI string
-	if hasValidShotSpan(media) {
-		switch mode {
-		case visualEmbedFrames:
-			localPath, err = inputPath(config.BasicRunConfig)
-			if err != nil {
-				return nil, shotEmbedStats{}, err
-			}
-		case visualEmbedVideo:
-			// clips.go does not persist clip keyframe origins across steps, so
-			// reference the analyzed proxy GCS URI with exact shot offsets
-			// rather than guessing a segment-clip offset.
-			videoURI = config.GenaiRunConfig.GetInputFileGCSURI()
+	var localPath string
+	if mode == visualEmbedFrames && hasValidShotSpan(media) {
+		localPath, err = inputPath(config.BasicRunConfig)
+		if err != nil {
+			return nil, shotEmbedStats{}, err
 		}
 	}
 
-	tasks, stats := planShotEmbeddingTasks(media, mode, localPath, videoURI, shotsCfg.MaxVideoEmbedSeconds, log.Printf)
+	tasks, stats := planShotEmbeddingTasks(media, mode, localPath)
 	if len(tasks) == 0 {
 		return nil, stats, nil
 	}
@@ -490,6 +528,7 @@ func generateShotEmbeddings(
 		expectedDims: int(embeddingCfg.OutputDimensionality),
 		rpm:          embeddingCfg.MaxRequestsPerMinute,
 		concurrency:  shotsCfg.EmbedConcurrency,
+		callTimeout:  defaultShotEmbedCallTimeout,
 		retryPolicy:  defaultShotEmbedRetryPolicy,
 		logf:         log.Printf,
 	})

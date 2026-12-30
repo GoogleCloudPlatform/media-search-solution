@@ -49,6 +49,9 @@ func main() {
 	get_segment_summaries(genaiRunConfig)
 	persist_analysis_result(genaiRunConfig)
 	generate_embeddings(genaiRunConfig)
+	if shotEmbedEnabled(genaiRunConfig.CloudConfig) {
+		generate_shot_embeddings(genaiRunConfig)
+	}
 	if clipSegments(genaiRunConfig.CloudConfig.Segmentation) {
 		delete_clips(&genaiRunConfig.BasicRunConfig)
 	}

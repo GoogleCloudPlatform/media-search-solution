@@ -229,18 +229,15 @@ type Shots struct {
 	MotionNeighbours int     `toml:"motion_neighbours"`
 	MotionWindowMs   int     `toml:"motion_window_ms"`
 	MotionScore      float64 `toml:"motion_score"`
-	// Embed generates text and visual embeddings for each shot during the
-	// embedding step and stores them in big_query_data_source.shot_embedding_table.
+	// Embed generates text and visual embeddings for each shot during
+	// SHOT_EMBEDDING_STEP and stores them in big_query_data_source.shot_embedding_table.
 	// Requires Enabled, windowed segmentation, and a configured shot embedding
 	// table; defaults to false when omitted.
 	Embed bool `toml:"embed"`
 	// VisualEmbedding controls how each shot is embedded visually: "frames"
-	// (first, middle, and last frame; default when empty), "video" (clipped
-	// video range via VideoMetadata), or "none".
+	// (default when empty; single midpoint frame for shots under 350 ms,
+	// first/middle/last frames for longer shots) or "none".
 	VisualEmbedding string `toml:"visual_embedding"`
-	// MaxVideoEmbedSeconds caps the duration embedded per shot in "video" mode
-	// (default 120 when <= 0).
-	MaxVideoEmbedSeconds int `toml:"max_video_embed_seconds"`
 	// EmbedConcurrency limits parallel shot-embedding requests (default 8 when <= 0).
 	EmbedConcurrency int `toml:"embed_concurrency"`
 }

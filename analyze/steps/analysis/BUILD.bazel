@@ -45,6 +45,7 @@ go_library(
         "//pkg/model",
         "@com_google_cloud_go_bigquery//:bigquery",
         "@com_google_cloud_go_storage//:storage",
+        "@org_golang_google_api//googleapi",
         "@org_golang_google_api//iterator",
         "@org_golang_google_genai//:genai",
         "@org_golang_x_time//rate",
@@ -83,6 +84,8 @@ go_test(
         "//analyze/common",
         "//pkg/cloud",
         "//pkg/model",
+        "@com_google_cloud_go_bigquery//:bigquery",
+        "@org_golang_google_api//option",
         "@org_golang_google_genai//:genai",
     ],
 )

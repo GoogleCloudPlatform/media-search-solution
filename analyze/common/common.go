@@ -29,6 +29,7 @@ const (
 	SEGMENT_SUMMARY_STEP_PREFIX = "ims_segment_summary_"
 	PERSIST_STEP                = "ims_persist"
 	EMBEDDING_STEP              = "ims_generate_embeddings"
+	SHOT_EMBEDDING_STEP         = "ims_shot_embedding"
 	MEDIA_PROBE_STEP            = "ims_media_probe"
 	TRANSCRIPT_STEP             = "ims_transcript"
 	BOUNDARY_CANDIDATES_STEP    = "ims_boundary_candidates"

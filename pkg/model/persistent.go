@@ -17,6 +17,7 @@
 package model
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
@@ -178,16 +179,14 @@ const (
 	ShotEmbeddingKindFrameFirst  = "frame_first"
 	ShotEmbeddingKindFrameMiddle = "frame_middle"
 	ShotEmbeddingKindFrameLast   = "frame_last"
-	ShotEmbeddingKindVideo       = "video"
 )
 
-// VisualShotEmbeddingKinds returns the four visual shot embedding kinds.
+// VisualShotEmbeddingKinds returns the visual shot embedding kinds.
 func VisualShotEmbeddingKinds() []string {
 	return []string{
 		ShotEmbeddingKindFrameFirst,
 		ShotEmbeddingKindFrameMiddle,
 		ShotEmbeddingKindFrameLast,
-		ShotEmbeddingKindVideo,
 	}
 }
 
@@ -199,6 +198,13 @@ type ShotEmbedding struct {
 	Kind           string    `json:"kind" bigquery:"kind"`
 	ModelName      string    `json:"model_name" bigquery:"model_name"`
 	Embeddings     []float64 `json:"embeddings" bigquery:"embeddings"`
+}
+
+// InsertID returns a deterministic BigQuery streaming insert ID so retries
+// de-duplicate on a best-effort basis without deleting against the streaming
+// buffer.
+func (e *ShotEmbedding) InsertID() string {
+	return fmt.Sprintf("%s/%d/%d/%s/%s", e.MediaId, e.SequenceNumber, e.ShotIndex, e.Kind, e.ModelName)
 }
 
 func NewSegmentEmbedding(
